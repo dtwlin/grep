@@ -265,9 +265,13 @@ Requirements: a C11 compiler with `<stdatomic.h>` and POSIX threads (any recent 
 1. Install the build dependencies (Debian/Ubuntu shown; adjust for your distribution):
 
 ```bash
+sudo apt update
 sudo apt install build-essential git autoconf automake autopoint gettext gperf \
-  texinfo pkg-config wget xz-utils libpcre2-dev
+  texinfo pkgconf wget xz-utils libpcre2-dev
 ```
+
+If apt says `Unable to locate package`, its package lists are usually
+missing or out of date, which `sudo apt update` fixes.
 
 2. Clone, build, and install:
 
