@@ -710,7 +710,7 @@ LOSS_LABELS = {"T-28": "sub-scope `kernel mm fs`"}
 
 def sparse_line(f: Facts, sparse: List[str]) -> str:
     ratios = [f.ratio(s, "R0", "G1", 32) for s in sparse]
-    head = (f"     - On sparse tree traversals (`T-01..T-03`), work-stealing parallel directory walking and openat-relative file descriptors keep runtime to "
+    head = (f"     - On sparse tree traversals (`T-01..T-03`), the parallel directory walker keeps runtime to "
             f"**{ms_range([f.med(s, 'G1') for s in sparse])}**")
     rg32 = ms_range([f.med(s, "R0", 32) for s in sparse])
     if min(ratios) > 1:
@@ -747,9 +747,9 @@ def cold_insight(f: Facts, bold: bool, takeaway: bool = False) -> str:
 
 def analysis_t(f: Facts) -> List[str]:
     lines = [
-        f"- **High-Density Output Dominance:** G1 dramatically outclasses ripgrep on scenarios with high match volume (`T-04` dense line numbers: {f.cmp2('T-04', 'R0')}; `T-05` very dense: {f.cmp2('T-05', 'R0')}). Ripgrep serializes line formatting and terminal output through a shared mutex-locked buffer, causing severe thread lock contention when output is dense. G1 uses thread-local output slabs combined with an in-order Sequence Reorder Buffer (ROB) that commits complete file buffers locklessly.",
+        f"- **High-Density Output Dominance:** G1 dramatically outclasses ripgrep on scenarios with high match volume (`T-04` dense line numbers: {f.cmp2('T-04', 'R0')}; `T-05` very dense: {f.cmp2('T-05', 'R0')}). G1 formats output into per-thread buffers and an in-order Sequence Reorder Buffer (ROB) writes each file's complete output at once, so dense output costs little: `T-04` prints 241,783 lines in about the time of the zero-match `T-01` scan.",
         f"- **Count Queries:** In count-per-file queries (`T-08` count: {f.cmp2('T-08', 'R0')}; `T-21` inverted count: {f.cmp2('T-21', 'R0')}), G1 performs line-counting using optimized AVX2 SIMD `nlscan` kernels while skipping all text output serialization. Ripgrep incurs heavy per-file state tracking and formatting overhead.",
-        f"- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **{f.ms('T-09', 'G1')} vs {f.ms('T-09', 'R0')} / {f.ms('T-09', 'R0', 32)}** (**{f.x('T-09', 'R0', 'G1')} / {f.x('T-09', 'R0', 'G1', 32)}** faster than ripgrep). On `T-16` (`-rP` lookaround), G1's structural anchor-pair pre-filter (`struct ` + `;`) eliminates 99.6% of non-matching lines before invoking PCRE2 JIT, finishing in **{f.ms('T-16', 'G1')} vs {f.ms('T-16', 'R0')} / {f.ms('T-16', 'R0', 32)}** (**{f.x('T-16', 'R0', 'G1')} / {f.x('T-16', 'R0', 'G1', 32)}** faster than ripgrep and **{f.x('T-16', 'G0', 'G1')}** faster than stock G0).",
+        f"- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **{f.ms('T-09', 'G1')} vs {f.ms('T-09', 'R0')} / {f.ms('T-09', 'R0', 32)}** (**{f.x('T-09', 'R0', 'G1')} / {f.x('T-09', 'R0', 'G1', 32)}** faster than ripgrep). On `T-16` (`-rP` lookaround), G1's required-literal pre-filter (`struct`) passes only about 6.5% of the kernel's C source lines to PCRE2 JIT, finishing in **{f.ms('T-16', 'G1')} vs {f.ms('T-16', 'R0')} / {f.ms('T-16', 'R0', 32)}** (**{f.x('T-16', 'R0', 'G1')} / {f.x('T-16', 'R0', 'G1', 32)}** faster than ripgrep and **{f.x('T-16', 'G0', 'G1')}** faster than stock G0).",
     ]
     if f.g.has_u0:
         lines.append(competitor_category_bullet(f, "T"))
@@ -857,7 +857,7 @@ def section_7_3(f: Facts, s_r0: Dict) -> List[str]:
         "   - **High-Output & Dense Match Tree Walks (`T-04`, `T-05`, `T-08`, `T-09`, `T-12`, `T-21`):** Increasing `ripgrep` from 12 to 32 threads",
         f"     **degrades** `ripgrep`'s runtime on {len(degraded)} of these {len(dense)} scenarios ("
         + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded[:2]) + ";",
-        "     " + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded[2:]) + ") due to output lock contention.",
+        "     " + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded[2:]) + ").",
         f"     `G1` beats `ripgrep -j 32` by **{ratio_range([f.ratio(s, 'R0', 'G1', 32) for s in dense], ' to ')}**.",
         "   - **Heavy Multi-Pattern & PCRE2 Tree Walks (`M-01..M-05`, `T-16`, `T-17`):** Even at matched 32 threads, `G1` beats `ripgrep -j 32`",
         "     on all multi-pattern sets (" + ", ".join(f"`{s}`: **{f.x(s, 'R0', 'G1', 32)}**" for s in ("M-01", "M-02", "M-03", "M-04", "M-05")) + "),",

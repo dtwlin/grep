@@ -91,7 +91,7 @@ at its default, at thread-matched `ugrep -J 32`, and against `G1` at 12 threads.
        `T-09` case-insensitive: **161.1 ms vs 928.0 ms**, **5.76×**; `T-12` anchored dense regex: **166.0 ms vs 682.1 ms**, **4.11×**;
        `T-16` dense PCRE2: **228.5 ms vs 1.03 s**, **4.51×**; `T-17` rare PCRE2: **155.7 ms vs 225.4 ms**, **1.45×**;
        `T-21` inverted count: **178.3 ms vs 1.44 s**, **8.09×**; `T-23` glob sub-scope: **15.9 ms vs 24.9 ms**, **1.56×**).
-     - On sparse tree traversals (`T-01..T-03`), work-stealing parallel directory walking and openat-relative file descriptors keep runtime to **150.9–198.1 ms** against `ripgrep -j 32` at 157.5–175.4 ms (G1 time ratio 0.81×–1.14×; `T-02` is slower: two of its three runs took about 50 ms longer than the third).
+     - On sparse tree traversals (`T-01..T-03`), the parallel directory walker keeps runtime to **150.9–198.1 ms** against `ripgrep -j 32` at 157.5–175.4 ms (G1 time ratio 0.81×–1.14×; `T-02` is slower: two of its three runs took about 50 ms longer than the third).
    - **Multi-Pattern Dictionary Searches (6/6 Wins at both 12t and `-j 32`, 4.47× geomean vs `-j 32`):** G1 beats `ripgrep -j 32` on
      `M-01` (100 literals: **160.5 ms vs 280.3 ms**, **1.75×**), `M-02` (1,000 literals: **173.3 ms vs 333.4 ms**, **1.92×**),
      `M-03` (10,000 literals: **239.4 ms vs 603.1 ms**, **2.52×**), `M-04` (1,000 literals `-i`: **186.2 ms vs 999.7 ms**, **5.37×**),
@@ -342,9 +342,9 @@ The same 59 scenarios with `ugrep` at its default (12 worker threads) and at `-J
 | `T-28` | sub-scope kernel mm fs | 168.2 ms | 16.0 ms | 19.1 ms | 24.5 ms | **10.54×** | **1.20×** | **1.54×** | 0.17 | 0.16 | 37M | 51M | **PASS** |
 
 #### Architectural Analysis (Category T):
-- **High-Density Output Dominance:** G1 dramatically outclasses ripgrep on scenarios with high match volume (`T-04` dense line numbers: **158.1 ms vs 505.1 ms / 512.6 ms**, **3.19× / 3.24×**; `T-05` very dense: **287.3 ms vs 763.0 ms / 979.0 ms**, **2.66× / 3.41×**). Ripgrep serializes line formatting and terminal output through a shared mutex-locked buffer, causing severe thread lock contention when output is dense. G1 uses thread-local output slabs combined with an in-order Sequence Reorder Buffer (ROB) that commits complete file buffers locklessly.
+- **High-Density Output Dominance:** G1 dramatically outclasses ripgrep on scenarios with high match volume (`T-04` dense line numbers: **158.1 ms vs 505.1 ms / 512.6 ms**, **3.19× / 3.24×**; `T-05` very dense: **287.3 ms vs 763.0 ms / 979.0 ms**, **2.66× / 3.41×**). G1 formats output into per-thread buffers and an in-order Sequence Reorder Buffer (ROB) writes each file's complete output at once, so dense output costs little: `T-04` prints 241,783 lines in about the time of the zero-match `T-01` scan.
 - **Count Queries:** In count-per-file queries (`T-08` count: **151.2 ms vs 1.07 s / 1.44 s**, **7.10× / 9.49×**; `T-21` inverted count: **178.3 ms vs 1.09 s / 1.44 s**, **6.12× / 8.09×**), G1 performs line-counting using optimized AVX2 SIMD `nlscan` kernels while skipping all text output serialization. Ripgrep incurs heavy per-file state tracking and formatting overhead.
-- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **161.1 ms vs 723.7 ms / 928.0 ms** (**4.49× / 5.76×** faster than ripgrep). On `T-16` (`-rP` lookaround), G1's structural anchor-pair pre-filter (`struct ` + `;`) eliminates 99.6% of non-matching lines before invoking PCRE2 JIT, finishing in **228.5 ms vs 2.49 s / 1.03 s** (**10.90× / 4.51×** faster than ripgrep and **120.91×** faster than stock G0).
+- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **161.1 ms vs 723.7 ms / 928.0 ms** (**4.49× / 5.76×** faster than ripgrep). On `T-16` (`-rP` lookaround), G1's required-literal pre-filter (`struct`) passes only about 6.5% of the kernel's C source lines to PCRE2 JIT, finishing in **228.5 ms vs 2.49 s / 1.03 s** (**10.90× / 4.51×** faster than ripgrep and **120.91×** faster than stock G0).
 - **vs ugrep:** Against `ugrep` at its default (12t) / `-J 32`, G1's category geomean is **3.35× / 5.59×** (29 Wins / 0 Ties / 0 Losses at the default; 29 Wins / 0 Ties / 0 Losses at `-J 32`). Largest gap: `T-16` PCRE2 lookaround, dense (**228.5 ms vs 2.58 s**, **11.29×**); smallest: `T-28` sub-scope kernel mm fs (**16.0 ms vs 24.5 ms**, **1.54×**).
 
 ---
@@ -798,7 +798,7 @@ The same 59 scenarios with `ugrep` at its default (12 worker threads) and at `-J
      within a single file. `G1` beats `ripgrep -j 32` on **14/14** `B-*` scenarios (**10.13× geomean**) and by **75.36×** on `M-06`.
    - **High-Output & Dense Match Tree Walks (`T-04`, `T-05`, `T-08`, `T-09`, `T-12`, `T-21`):** Increasing `ripgrep` from 12 to 32 threads
      **degrades** `ripgrep`'s runtime on 5 of these 6 scenarios (`T-05`: `763.0 ms` → `979.0 ms`; `T-08`: `1.07 s` → `1.44 s`;
-     `T-09`: `723.7 ms` → `928.0 ms`; `T-12`: `592.0 ms` → `682.1 ms`; `T-21`: `1.09 s` → `1.44 s`) due to output lock contention.
+     `T-09`: `723.7 ms` → `928.0 ms`; `T-12`: `592.0 ms` → `682.1 ms`; `T-21`: `1.09 s` → `1.44 s`).
      `G1` beats `ripgrep -j 32` by **3.24× to 9.49×**.
    - **Heavy Multi-Pattern & PCRE2 Tree Walks (`M-01..M-05`, `T-16`, `T-17`):** Even at matched 32 threads, `G1` beats `ripgrep -j 32`
      on all multi-pattern sets (`M-01`: **1.75×**, `M-02`: **1.92×**, `M-03`: **2.52×**, `M-04`: **5.37×**, `M-05`: **2.33×**),

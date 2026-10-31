@@ -254,7 +254,7 @@ Everything below lives behind GNU grep's unchanged command-line interface.
 
 ### 💾 I/O
 
-- Per-worker I/O buffers, `mmap` for large files, and many reads in flight at once — which is why cold-cache tree scans finish 27× sooner than with GNU grep.
+- Per-worker I/O buffers, `mmap` for large files, and many reads in flight at once — which is why cold-cache tree scans finish 25× sooner than with GNU grep.
 
 ## 📦 Install
 
@@ -313,7 +313,7 @@ sudo make install         # installs /usr/local/bin/grep
 hash -r && grep --version # last line should start with "Supercharged grep"
 ```
 
-Apple Silicon uses the portable 64-bit SWAR (SIMD within a register) kernels with `CFLAGS='-O3'`. On Intel Macs with AVX2, pass `CFLAGS='-O3 -march=native'` to `./configure`.
+On Apple Silicon (`CFLAGS='-O3'`) the AVX2 kernels are not available, so newline, NUL, and literal scanning fall back to plain C loops and the C library's `memchr`. On Intel Macs with AVX2, pass `CFLAGS='-O3 -march=native'` to `./configure`.
 
 ### 🛠️ Install options
 
@@ -356,7 +356,7 @@ capacities that `src/grep-shrunk` shrinks are in `src/grep-tunables.h`.
 - **CPU and memory for time.** Parallel runs burn more CPU-seconds to finish sooner, and a whole-tree search peaks at ~37–132 MB of resident memory (GNU grep, ripgrep, and ugrep: ≤ 51 MB). Lower `GREP_THREADS` on shared machines.
 - **Thread-matched ripgrep** (`rg -j 32`) wins 4 of the 59 scenarios: one small sub-directory scan (`T-28`, 15.1 ms vs 16.0 ms), the naive invocation where `grep` scans the 6 GB `.git` directory while `rg` skips it (`U-02`, 209 ms vs 236 ms), and two whole-tree scans (`T-02`, `T-18`) where two of Supercharged grep's three timed runs took about 50 ms longer than the third. Supercharged grep wins 52, often by 2–132×; 3 are ties (`L-00`, `T-15`, `T-25a`). In the 1–128-thread sweep of 9 scenarios, `rg -j 48` also beats Supercharged grep at any thread count on the zero-match whole-tree literal (`T-01`, 140 ms vs 151 ms) and ties it on a literal-free regex (`T-15`); Supercharged grep wins the other 7 swept scenarios. ugrep wins none of the 59 at either thread count (`L-00`, the empty `/bin/true` baseline, is a tie).
 - **Piped input is the one place GNU grep itself is not deterministic.** When data read from a pipe contains NUL bytes or encoding errors, GNU grep's output depends on how much each `read` returned. Supercharged grep is deterministic there and matches GNU grep fed by a fast writer; counts, file lists, and exit codes (`-c`, `-l`, `-L`, `-q`) always match.
-- **Linux first; macOS experimental.** Every number above comes from Linux x86-64 with AVX2. The non-Linux code paths compile warning-free, but the fork has not yet been built or tested on a Mac — if you try, please report the result. Without AVX2 (including Apple Silicon) the portable 64-bit "SIMD within a register" kernels are used, and the speedups will be smaller.
+- **Linux first; macOS experimental.** Every number above comes from Linux x86-64 with AVX2. The non-Linux code paths compile warning-free, but the fork has not yet been built or tested on a Mac — if you try, please report the result. Without AVX2 (including Apple Silicon) the AVX2 scanning kernels fall back to plain C loops and `memchr`, so the speedups will be smaller.
 - **You own updates.** `/usr/local/bin/grep` shadows your distribution's grep, so upstream GNU grep fixes reach you only when you rebuild this fork; `sudo make uninstall` restores the distribution binary.
 
 ## 🙏 Credits & license
