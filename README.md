@@ -99,6 +99,141 @@ Setup: the Linux kernel source tree (96,034 files, 1.64 GB) on an AMD EPYC serve
 🔬 Refactors of the C code must not cost speed; the gates that check this
 are in [`benchmarks/refactor/`](benchmarks/refactor/README.md).
 
+## 🧠 How it got faster
+
+GNU grep's matching code was already fast. Its problem was that it used
+one CPU core. Most of the speedup comes from keeping many cores busy
+without changing a single byte of what grep prints. The rest comes from
+not doing work that was never needed.
+
+### 1. One big file, many threads
+
+ripgrep and ugrep give each file to one thread. That works well for a repo
+full of small files, but a single 1.4 GB file is searched by one core while
+the others sit idle.
+
+Supercharged grep maps the file into memory and cuts it into about two
+pieces per thread, each at least 2 MiB. Each cut is moved to the next
+newline, so no line is split between two threads. Every thread searches
+its own piece, and the matches are put back in file order at the end.
+That is why `grep -F kmalloc_array_node linux-all.c` takes 19.7 ms
+instead of 171 ms (ripgrep) or 352 ms (ugrep). On one thread it takes
+236 ms, slower than ripgrep's 176 ms, so the gain comes from the
+splitting. Pipes and `stdin` get the same treatment: the input is read in
+slices, and the slices are searched in parallel.
+
+### 2. Printing in order without slowing the threads down
+
+The hard part of a parallel grep isn't the searching. It's printing the
+results in exactly GNU grep's order while dozens of threads finish in no
+particular order.
+
+Each thread writes the output for a file, or a piece of a file, into its
+own buffer instead of straight to the terminal. One place keeps track of
+what GNU grep would print next: a reorder buffer for files and pieces, and
+a cursor that walks the directory tree for `-r`. When the next item is
+done, its whole buffer is written out at once. Threads touch this shared
+state once per file or piece, not once per line, so heavy output costs
+little: `grep -rn 'static int'` prints 241,783 lines in 158 ms, about the
+same time as a whole-tree search that prints nothing (151 ms).
+
+It also means the output is the same no matter how many threads you use.
+
+### 3. A directory walker built for many threads
+
+Searching a large repo is mostly system calls: listing directories,
+opening files, and reading them. On the kernel tree, about 95% of the CPU
+time is spent inside the kernel, not in grep's own code. So the walker
+keeps many of those calls going at once. All threads take tasks from one
+shared queue: read this directory, or search this batch of files. The
+queue hands out tasks in GNU grep's order as far as it can, so results can
+be printed early and little output waits in memory. The walker follows
+GNU grep's rules for symlinks, `--include`/`--exclude`, directory loops,
+and unreadable files.
+
+The same design helps when the files aren't cached yet. With many reads
+waiting on the disk at once, a cold-cache scan of the whole tree takes
+1.96 s, compared with 4.85 s for ripgrep (at its default 12 threads) and
+49.6 s for GNU grep.
+
+### 4. Don't run the slow engine on lines that can't match
+
+The regex engines that handle back-references (`\1`) and PCRE2 lookarounds
+are much slower than a plain text search. But most patterns contain some
+plain text that every match must include. GNU grep already searches for
+that text first for ordinary regexes. Supercharged grep does it for PCRE2
+(`-P`), back-references, and long lists of regexes too, and hands only the
+lines that pass to the slow engine.
+
+For example, every match of `grep -rP '(?<=\bstruct\s)\w+(?=\s*\*\s*\w+;)'`
+contains `struct`. Only 6.5% of the lines in the kernel's `.c` and `.h`
+files contain that word, so PCRE2 looks at about one line in 15. The
+whole-tree search takes 229 ms, against 1.03 s for `rg -j 32` and 27.6 s
+for GNU grep.
+
+Back-references get a similar check. A line can match
+`\b([a-z]{4,})_\1\b` only if it contains 4 or more characters, a `_`, and
+the same characters again, and that is tested with plain byte comparisons
+before the regex engine runs. A list of regexes (`grep -E -f`, like the
+1,000-pattern benchmark) becomes one multi-string search for the plain
+text that each regex needs.
+
+### 5. Faster inner loops
+
+- Counting newlines, checking for NUL bytes, and searching for literal
+  strings use AVX2 instructions, which look at 32 bytes at a time. Builds
+  without AVX2 (Apple Silicon, or a portable x86-64 build) use plain C and
+  the C library's `memchr` instead, so they gain less.
+- GNU grep slows down a lot with long word lists (`grep -F -f words.txt`).
+  Here, lists of up to 32 words use an AVX2 filter that checks 32 bytes at
+  a time. Longer lists go into one flat lookup table (an Aho-Corasick
+  automaton). When the words are at least 4 characters long, a sampling
+  filter in front of it skips text that can't contain any of them. On one
+  thread, 1,000 words over the kernel tree take 4.07 s instead of GNU
+  grep's 14.0 s; with all threads, 173 ms.
+- GNU grep's `-i` is slow in UTF-8 locales for an odd reason: two
+  non-ASCII letters match plain ones when case is ignored (dotless `ı`
+  matches `i`, and long `ſ` matches `s`). A `-i` pattern containing `i` or
+  `s` therefore makes GNU grep give up its fast fixed-string matcher.
+  Supercharged grep keeps the fast matcher and handles those two letters
+  separately. With 1,000 words and `-i`, GNU grep is 5× slower in UTF-8
+  than in the C locale; Supercharged grep is 3% slower.
+- A pattern that is just one plain string, like `grep -E foo`, goes to the
+  fixed-string matcher. GNU grep does that only when there are two or more
+  patterns.
+
+### 6. Don't pay for threads you don't need
+
+Starting 32 threads takes time, and for a quick search of one small file
+it can cost more than the search itself. So grep searches small inputs
+right away on the main thread and starts the thread pool only when there
+is enough work. A one-file search takes 2.6 ms, the same as GNU grep.
+
+### Isn't it just more threads?
+
+Partly. By default Supercharged grep uses up to 32 threads, while ripgrep
+and ugrep use 12 on the test machine. But with all three on 12 threads it
+is still 2.0× faster than ripgrep and 2.3× faster than ugrep (geometric
+mean of 40 scenarios). With 32 threads, `rg -j 32` is still 2.8× slower on
+average, and ugrep's tree searches get slower with `-J 32`. More threads
+explain part of the lead, not all of it.
+
+### What didn't help
+
+- **Other memory allocators.** jemalloc, tcmalloc, and mimalloc were no
+  faster: tree searches changed by less than 1%, and big-file searches got
+  8–20% slower. Some of them also used far more memory or slowed down
+  start-up, so glibc's `malloc` stays.
+- **Profile-guided optimization.** It made tree searches 0.4% slower and
+  single-threaded searches about 2% faster. Tree searches spend most of
+  their time in the kernel, and the hot loops are already hand-written
+  SIMD, so the compiler has little left to improve. Link-time optimization
+  and loop alignment gained about 1% on tree searches and are what the
+  build instructions use.
+- **More than 32 threads.** On the 128-CPU test machine, tree searches
+  stopped getting faster at about 32 threads and got clearly slower from
+  64 on, so 32 is the default limit.
+
 ## 🔧 What we changed
 
 Everything below lives behind GNU grep's unchanged command-line interface.
