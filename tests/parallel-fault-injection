@@ -62,8 +62,8 @@ $PERL -e '
 '
 GREP_THREADS=1 grep -r 'fd_pressure_match' fd_tree > fd_exp 2> fd_err1
 $PERL -MPOSIX -e 'POSIX::close($_) for 3..1024; exec @ARGV or die $!' \
-  sh -c 'ulimit -n 20 && exec "$@" 0<&-' sh \
-  env GREP_THREADS=2 grep -r 'fd_pressure_match' fd_tree > fd_act 2> fd_err2
+  sh -c 'ulimit -n 20 && GREP_THREADS=2 && export GREP_THREADS && exec "$@" 0<&-' sh \
+  grep -r 'fd_pressure_match' fd_tree > fd_act 2> fd_err2
 compare fd_exp fd_act || fail=1
 compare fd_err1 fd_err2 || fail=1
 

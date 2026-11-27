@@ -53,6 +53,28 @@ PKG_PROG_PKG_CONFIG([0.9.0], [PKG_CONFIG=false])
 gl_cv_func_mbrtowc_empty_input='assume yes'
 gl_cv_func_mbrlen_empty_input='assume yes'
 
+# Reject system regex if it misses the empty match in tests/triple-backref.
+# glibc 2.44 passes gnulib's m4/regex.m4 probes (e.g. "^(.?)(.?).?\\2\\1"
+# matches "a" via the middle ".?"), yet still fails "(.?)(.?)(.?)\\3\\2\\1"
+# on "a" when subexpression registers are requested.  Setting the cache var
+# before gl_INIT makes gl_REGEX select the included lib/regex.c.
+if test -z "$with_included_regex" \
+   && test -z "$gl_cv_func_re_compile_pattern_working"; then
+  AC_RUN_IFELSE(
+    [AC_LANG_PROGRAM(
+      [[#include <regex.h>]],
+      [[regex_t re;
+        regmatch_t pm[4];
+        if (regcomp (&re, "(.?)(.?)(.?)\\\\3\\\\2\\\\1", REG_EXTENDED) != 0)
+          return 1;
+        int rc = regexec (&re, "a", 4, pm, 0);
+        regfree (&re);
+        return rc != 0;]])],
+    [],
+    [gl_cv_func_re_compile_pattern_working=no],
+    [:])
+fi
+
 dnl Checks for typedefs, structures, and compiler characteristics.
 gl_INIT
 

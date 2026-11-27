@@ -109,10 +109,10 @@ pl_route walk-bin-scan - -r -q -F needle tree tree
 
 # The log must not take over a closed standard input: grep must still
 # diagnose "-" exactly as GREP_THREADS=1 src/grep does.
-env GREP_THREADS=1 grep -c 7 s1 s2 - > closed.exp 2>&1 0<&-
+GREP_THREADS=1 grep -c 7 s1 s2 - > closed.exp 2>&1 0<&-
 echo $? >> closed.exp
 rm -f closed.log
-env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/closed.log" pl_bin/shrunk/grep \
+GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/closed.log" pl_bin/shrunk/grep \
   -c 7 s1 s2 - > closed.out 2>&1 0<&-
 echo $? >> closed.out
 sed "s,pl_bin/shrunk/grep,grep," closed.out > closed.got || framework_failure_

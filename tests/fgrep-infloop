@@ -13,7 +13,7 @@ fail=0
 
 for LOC in en_US.UTF-8 $LOCALE_FR_UTF8; do
   out=out1-$LOC
-  LC_ALL=$LOC timeout 10s grep -F "$(encode BC)" in > $out
+  pat=$(encode BC) LC_ALL=$LOC timeout 10s sh -c 'exec grep -F "$pat" in' > $out
   status=$?
   if test $status -eq 0; then
     compare in $out

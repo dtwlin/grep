@@ -76,7 +76,7 @@ fi
 for t in 1 4 32; do
   for how in closed dir null; do
     case $how in
-      closed) env GREP_THREADS=$t grep -c x 0<&- > u_out 2> u_err;;
+      closed) GREP_THREADS=$t grep -c x 0<&- > u_out 2> u_err;;
       dir) env GREP_THREADS=$t grep -c x < . > u_out 2> u_err;;
       null) env GREP_THREADS=$t grep -c x < /dev/null > u_out 2> u_err;;
     esac
@@ -86,7 +86,7 @@ for t in 1 4 32; do
       if test $pl_have_base = yes; then
         bp="$(pl_bin_dir base):$PATH"
         case $how in
-          closed) env PATH="$bp" grep -c x 0<&- > b_out 2> b_err;;
+          closed) PATH="$bp" grep -c x 0<&- > b_out 2> b_err;;
           dir) env PATH="$bp" grep -c x < . > b_out 2> b_err;;
           null) env PATH="$bp" grep -c x < /dev/null > b_out 2> b_err;;
         esac
@@ -108,7 +108,7 @@ for env_ in "GREP_THREADS=1" \
             "GREP_THREADS=32 LD_PRELOAD=$PWD/chaos-shim.so CHAOS_SEED=1 CHAOS_SLEEP=1:2000 CHAOS_YIELD=0.5" \
             "GREP_THREADS=32 LD_PRELOAD=$PWD/chaos-shim.so CHAOS_SEED=2 CHAOS_SLEEP=1:2000 CHAOS_YIELD=0.5" \
             "GREP_THREADS=32 LD_PRELOAD=$PWD/chaos-shim.so CHAOS_SEED=3 CHAOS_SLEEP=1:2000 CHAOS_YIELD=0.5"; do
-  env $env_ grep -c MATCH_ALPHA ops/o01 - ops/o02 0<&- > m_out 2> m_err
+  eval "$env_ grep -c MATCH_ALPHA ops/o01 - ops/o02 0<&- > m_out 2> m_err"
   echo "rc=$?" >> m_out
   if test "$env_" = GREP_THREADS=1; then
     mv m_out m_exp; mv m_err m_experr

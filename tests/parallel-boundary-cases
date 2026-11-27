@@ -157,37 +157,32 @@ done
 # =========================================================================
 # 3. Buffer, slab, and chunk size boundaries
 # =========================================================================
+# Print $2 copies of single character $1 without hitting mawk's 8 KiB sprintf limit.
+repeat_char() {
+  ${AWK-awk} -v ch="$1" -v n="$2" 'BEGIN {
+    c = ch ch ch ch ch ch ch ch;
+    c = c c c c c c c c;
+    c = c c c c c c c c;
+    c = c c c c c c c c;
+    while (n >= 4096) { printf "%s", c; n -= 4096; }
+    while (n >= 64) { printf "%s", substr(c, 1, 64); n -= 64; }
+    if (n > 0) printf "%s", substr(c, 1, n);
+  }'
+}
+
 # 64 KiB slab boundary (65535, 65536, 65537)
-awk 'BEGIN {
-  s = sprintf("%*s", 65528, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_64k_minus_1 || framework_failure_
+{ repeat_char x 65528 && printf 'target\n'; } > in_64k_minus_1 || framework_failure_
 
-awk 'BEGIN {
-  s = sprintf("%*s", 65529, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_64k || framework_failure_
+{ repeat_char x 65529 && printf 'target\n'; } > in_64k || framework_failure_
 
-awk 'BEGIN {
-  s = sprintf("%*s", 65530, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_64k_plus_1 || framework_failure_
+{ repeat_char x 65530 && printf 'target\n'; } > in_64k_plus_1 || framework_failure_
 
 # 96 KiB read buffer boundary (98303, 98304, 98305)
-awk 'BEGIN {
-  s = sprintf("%*s", 98296, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_96k_minus_1 || framework_failure_
+{ repeat_char x 98296 && printf 'target\n'; } > in_96k_minus_1 || framework_failure_
 
-awk 'BEGIN {
-  s = sprintf("%*s", 98297, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_96k || framework_failure_
+{ repeat_char x 98297 && printf 'target\n'; } > in_96k || framework_failure_
 
-awk 'BEGIN {
-  s = sprintf("%*s", 98298, ""); gsub(/ /, "x", s);
-  printf "%starget\n", s;
-}' > in_96k_plus_1 || framework_failure_
+{ repeat_char x 98298 && printf 'target\n'; } > in_96k_plus_1 || framework_failure_
 
 for f in in_64k_minus_1 in_64k in_64k_plus_1 in_96k_minus_1 in_96k in_96k_plus_1; do
   GREP_THREADS=1 grep -c 'target' "$f" > "exp_c_$f" 2>&1
@@ -198,11 +193,7 @@ for f in in_64k_minus_1 in_64k in_64k_plus_1 in_96k_minus_1 in_96k in_96k_plus_1
 done
 
 # Giant line (200 KiB without newline)
-awk 'BEGIN {
-  s1 = sprintf("%*s", 100000, ""); gsub(/ /, "A", s1);
-  s2 = sprintf("%*s", 100000, ""); gsub(/ /, "B", s2);
-  printf "%s_GIANT_TARGET_%s\n", s1, s2;
-}' > in_giant || framework_failure_
+{ repeat_char A 100000 && printf '_GIANT_TARGET_' && repeat_char B 100000 && printf '\n'; } > in_giant || framework_failure_
 
 GREP_THREADS=1 grep -o '_GIANT_TARGET_' in_giant > exp_giant_o 2>&1
 for t in 2 4 8; do
@@ -211,12 +202,14 @@ for t in 2 4 8; do
 done
 
 # 2 MiB parallel chunk boundary and match spanning across chunk boundary
-awk 'BEGIN {
-  s = sprintf("%*s", 2097152 - 3, ""); gsub(/ /, "x", s);
-  printf "%starget_crossing_chunk_boundary\n", s;
-  for (i = 1; i <= 500; i++)
-    printf "tail line %04d filler payload\n", i;
-}' > in_2m_crossing || framework_failure_
+{
+  repeat_char x 2097149 &&
+  printf 'target_crossing_chunk_boundary\n' &&
+  ${AWK-awk} 'BEGIN {
+    for (i = 1; i <= 500; i++)
+      printf "tail line %04d filler payload\n", i;
+  }'
+} > in_2m_crossing || framework_failure_
 
 GREP_THREADS=1 grep -n -b 'target_crossing_chunk_boundary' in_2m_crossing > exp_cross_nb 2>&1
 for t in 2 4 8 16; do
