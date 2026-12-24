@@ -403,6 +403,7 @@ enqueue_single_pass_chunks (struct chunk_file_state *state,
         .chunk_lineno_offset = 0,
         .chunk_free_data = false,
         .is_last_chunk = is_last,
+        .chunk_idx = k,
         .shared_state = state
       };
       work_queue_push_locked (&t);
@@ -601,7 +602,7 @@ chunk_create_state (int fd, bool close_fd, char const *fname,
   atomic_init (&state->chunks_completed, 0);
   atomic_init (&state->total_count, 0);
   atomic_init (&state->has_match, false);
-  atomic_init (&state->early_stop, false);
+  atomic_init (&state->first_match_chunk, SIZE_MAX);
   pthread_mutex_init (&state->done_mutex, NULL);
   pthread_cond_init (&state->done_cv, NULL);
   pthread_mutex_init (&state->match_mutex, NULL);
@@ -762,7 +763,8 @@ chunked_grep_fd (int fd, bool close_fd, char const *fname,
     = chunk_create_state (fd, close_fd, fname, &st, base, total_alloc,
                           data, effective_size);
 
-  if (count_matches || exit_on_match || list_files != LISTFILES_NONE)
+  if (count_matches || exit_on_match || list_files != LISTFILES_NONE
+      || initial_done_on_match)
     {
       GREP_TEST_ROUTE (CHUNK_COUNT, fname);
       enqueue_single_pass_chunks (state, fname, CHUNK_MODE_COUNT);
@@ -903,7 +905,7 @@ stream_read_next_slice (char const *residue_buf, size_t residue_len,
 static inline _GL_ATTRIBUTE_ALWAYS_INLINE bool
 stream_enqueue_slice_task (char *chunk_alloc, char *chunk_data,
                            size_t chunk_len, intmax_t stream_totalcc,
-                           bool chunk_is_last)
+                           bool chunk_is_last, bool synthetic_eol)
 {
   chunk_data[chunk_len] = eolbyte;
   memset (chunk_data + chunk_len + 1, 0, uword_size);
@@ -926,6 +928,7 @@ stream_enqueue_slice_task (char *chunk_alloc, char *chunk_data,
   struct rob_slot *slot = &rob[seq % ROB_CAP];
   slot->is_chunk = true;
   slot->is_last_chunk = chunk_is_last;
+  slot->stream_synthetic_eol = synthetic_eol;
   if (chunk_is_last)
     slot->filename = label ? xstrdup (label) : nullptr;
 
@@ -994,6 +997,7 @@ stream_slicer_stdin (void)
       char *chunk_data = chunk_alloc + 1;
       size_t chunk_len = 0;
       size_t next_residue = 0;
+      bool synthetic_eol = false;
 
       if (read_err != 0)
         {
@@ -1017,6 +1021,7 @@ stream_slicer_stdin (void)
             {
               chunk_data[total_in_buf] = eolbyte;
               total_in_buf++;
+              synthetic_eol = true;
             }
           chunk_len = total_in_buf;
           next_residue = 0;
@@ -1044,7 +1049,8 @@ stream_slicer_stdin (void)
         {
           bool chunk_is_last = (is_eof && read_err == 0);
           if (!stream_enqueue_slice_task (chunk_alloc, chunk_data, chunk_len,
-                                          stream_totalcc, chunk_is_last))
+                                          stream_totalcc, chunk_is_last,
+                                          synthetic_eol))
             break;
           stream_totalcc += chunk_len;
         }
@@ -1206,16 +1212,28 @@ stream_commit_binary (struct rob_slot *slot)
   if (!slot->stream_chunk_data)
     {
       /* A worker searched the slice, which has no null byte, and its
-         count and status hold.  If an earlier slice already matched in
-         binary mode, single-threaded grep would have stopped before
-         this slice, so discard any deferred fatal matcher error.  */
+         count and status hold.  If an earlier slice, or an earlier line
+         in this slice, already matched in binary mode, single-threaded
+         grep would have stopped before any later fatal matcher error.  */
+      if (!count_matches && !slot->status)
+        stream_binary_match = true;
       if (!count_matches && stream_binary_match && slot->fatal_msg)
         {
           free (slot->fatal_msg);
           slot->fatal_msg = nullptr;
         }
-      if (!count_matches && !slot->status)
-        stream_binary_match = true;
+      return;
+    }
+
+  if (stream_binary && !count_matches && stream_binary_match)
+    {
+      free (slot->fatal_msg);
+      slot->fatal_msg = nullptr;
+      free_slice_buf_locked (slot->stream_chunk_alloc);
+      slot->stream_chunk_alloc = nullptr;
+      slot->stream_chunk_data = nullptr;
+      slot->status = true;
+      slot->chunk_nls = 0;
       return;
     }
 
@@ -1234,6 +1252,11 @@ stream_commit_binary (struct rob_slot *slot)
             from = eol + 1;
         }
       stream_binary = true;
+    }
+  if (slot->stream_synthetic_eol && lim - from >= 2 && lim[-2] == '\0')
+    {
+      --lim;
+      --slot->stream_chunk_len;
     }
   zap_nuls (from, lim, eolbyte);
 

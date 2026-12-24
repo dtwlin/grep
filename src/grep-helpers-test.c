@@ -735,6 +735,65 @@ test_pattern_helpers_c (void)
     CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k10, &l10) == E_MATCHER_INDEX,
            "try_fgrep M5 alt -E -x rparen rejects");
     match_lines = false;
+
+    /* R2-C1: -w with -o or --color rejects for 1-pat/alt, converts 2-pat.  */
+    match_words = true;
+    only_matching = true;
+    n_patterns = 1;
+    char k11[] = "foo|!\n";
+    idx_t l11 = (idx_t) (sizeof k11 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k11, &l11) == E_MATCHER_INDEX,
+           "try_fgrep R2-C1 -E -w -o alt rejects");
+
+    char k12[] = "foo\\|!\n";
+    idx_t l12 = (idx_t) (sizeof k12 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k12, &l12) == G_MATCHER_INDEX,
+           "try_fgrep R2-C1 -G -w -o alt rejects");
+
+    n_patterns = 2;
+    char k13[] = "foo\n!\n";
+    idx_t l13 = (idx_t) (sizeof k13 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k13, &l13) == F_MATCHER_INDEX,
+           "try_fgrep R2-C1 2-pat -E -w -o converts");
+
+    only_matching = false;
+    color_option = 1;
+    n_patterns = 1;
+    char k14[] = "foo|!\n";
+    idx_t l14 = (idx_t) (sizeof k14 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k14, &l14) == E_MATCHER_INDEX,
+           "try_fgrep R2-C1 -E -w --color alt rejects");
+    color_option = 0;
+
+    match_lines = true;
+    only_matching = true;
+    n_patterns = 1;
+    char k15[] = "foo\n";
+    idx_t l15 = (idx_t) (sizeof k15 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k15, &l15) == G_MATCHER_INDEX,
+           "try_fgrep R2-C1 -G -w -x -o 1-pat rejects");
+    match_lines = false;
+    only_matching = false;
+    match_words = false;
+
+    /* R2-C2: '\\}' in -G converts as literal '}' (matches upstream BRE).  */
+    n_patterns = 2;
+    char k16[] = "foo\n\\}\\a\n";
+    idx_t l16 = (idx_t) (sizeof k16 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k16, &l16) == F_MATCHER_INDEX
+           && l16 == 6 && memcmp (k16, "foo\n}a", 6) == 0,
+           "try_fgrep R2-C2 2-pat -G escaped rbrace converts");
+
+    match_words = true;
+    only_matching = true;
+    n_patterns = 2;
+    char k17[] = "foo\n\\}\n";
+    idx_t l17 = (idx_t) (sizeof k17 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k17, &l17) == F_MATCHER_INDEX
+           && l17 == 5 && memcmp (k17, "foo\n}", 5) == 0,
+           "try_fgrep R2-C2 2-pat -G -w -o escaped rbrace converts");
+    only_matching = false;
+    match_words = false;
   }
 
   /* Deferred fatal error capture and first-error preservation.  */
@@ -794,6 +853,31 @@ test_pattern_helpers_utf8 (void)
                    F_MATCHER_INDEX, "inside");
   check_try_fgrep ("utf8-icase-e-acute", E_MATCHER_INDEX, "\303\251",
                    true, false, E_MATCHER_INDEX, nullptr);
+
+  /* R2-C1 in UTF-8: 1-pat -E -w -o rejects while 1-pat -E -w converts.  */
+  {
+    match_icase = false;
+    match_words = true;
+    match_lines = false;
+    n_patterns = 1;
+    only_matching = true;
+    char ku1[] = "foo\n";
+    idx_t lu1 = (idx_t) (sizeof ku1 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, ku1, &lu1) == E_MATCHER_INDEX,
+           "try_fgrep R2-C1 utf8 1-pat -E -w -o rejects");
+    only_matching = false;
+    color_option = 1;
+    char ku2[] = "foo|!\n";
+    idx_t lu2 = (idx_t) (sizeof ku2 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, ku2, &lu2) == E_MATCHER_INDEX,
+           "try_fgrep R2-C1 utf8 alt -E -w --color rejects");
+    color_option = 0;
+    char ku3[] = "foo\n";
+    idx_t lu3 = (idx_t) (sizeof ku3 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, ku3, &lu3) == F_MATCHER_INDEX,
+           "try_fgrep R2-C1 utf8 1-pat -E -w without -o/--color converts");
+    match_words = false;
+  }
 
   /* fgrep_to_grep_pattern with invalid & truncated UTF-8 bytes.  */
   {

@@ -118,6 +118,8 @@ struct rob_slot
 
   /* True if the slice has a null byte; the committer then searches it.  */
   bool stream_has_nul;
+  /* True if stream_slicer_stdin appended a synthetic EOF eolbyte.  */
+  bool stream_synthetic_eol;
 
   char inline_out[1024];
 };
@@ -183,7 +185,7 @@ struct chunk_file_state
   _Atomic size_t chunks_completed;
   _Atomic intmax_t total_count;
   _Atomic bool has_match;
-  _Atomic bool early_stop;
+  _Atomic size_t first_match_chunk;
 
   /* Whether some chunk contains a null byte.  Single-threaded grep
      then treats the rest of the file as binary from a point that
@@ -577,7 +579,8 @@ rob_try_commit_locked (void)
         slot = stream_commit_slice_locked (slot);
 
       if (slot->fatal_msg && slot->is_chunk
-          && list_files == LISTFILES_MATCHING && chunk_has_any_match)
+          && (list_files == LISTFILES_MATCHING || initial_done_on_match)
+          && chunk_has_any_match)
         {
           free (slot->fatal_msg);
           slot->fatal_msg = nullptr;
@@ -1144,7 +1147,8 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
     {
       struct chunk_file_state *state = task->shared_state;
       GREP_TEST_DELAY ("chunk_early_stop");
-      if (atomic_load (&state->early_stop))
+      if (atomic_load_explicit (&state->first_match_chunk,
+                                memory_order_relaxed) < task->chunk_idx)
         {
           *status_out = true;
 
@@ -1162,8 +1166,18 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
           if (cnt > 0)
             {
               atomic_store (&state->has_match, true);
-              if (exit_on_match || list_files == LISTFILES_MATCHING)
-                atomic_store (&state->early_stop, true);
+              if (exit_on_match || list_files == LISTFILES_MATCHING
+                  || initial_done_on_match)
+                {
+                  size_t prev = atomic_load_explicit (
+                    &state->first_match_chunk, memory_order_relaxed);
+                  while (task->chunk_idx < prev
+                         && !atomic_compare_exchange_weak_explicit (
+                              &state->first_match_chunk, &prev,
+                              task->chunk_idx, memory_order_relaxed,
+                              memory_order_relaxed))
+                    continue;
+                }
             }
           *status_out = (cnt == 0);
         }

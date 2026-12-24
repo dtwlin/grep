@@ -2115,7 +2115,11 @@ prtext (char *beg, char *lim)
   char eol = eolbyte;
 
   if (!out_quiet && pending > 0)
-    prpending (beg);
+    {
+      prpending (beg);
+      if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+        return;
+    }
 
   char *p = beg;
 
@@ -2149,6 +2153,11 @@ prtext (char *beg, char *lim)
           char *nl = rawmemchr (p, eol);
           nl++;
           prline (p, nl, SEP_CHAR_REJECTED);
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+            {
+              task_had_prtext = true;
+              return;
+            }
           p = nl;
         }
     }
@@ -3442,11 +3451,11 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
               goto fail;
 
             case '\\': case '^': case '$': case '*': case '.':
-            case '[': case ']':
+            case '[': case ']': case '}':
               q++, len--;
               break;
 
-            case '(': case '+': case '?': case '{': case '}': case '|':
+            case '(': case '+': case '?': case '{': case '|':
               /* Pass '\)' to GEAcompile so it can complain.  Otherwise,
                  "grep '\)'" would act like "grep ')'" while "grep '.*\)'"
                  would be an error.  */
@@ -3477,7 +3486,8 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
   if ((n_patterns == 1 || n_alts > 0)
       && (saw_stray_escape
           || (!eolbyte && memchr (new_keys, '\0', p - new_keys) != nullptr)
-          || (saw_unmatched_rparen && (match_words || match_lines))))
+          || (saw_unmatched_rparen && (match_words || match_lines))
+          || (match_words && (only_matching || color_option))))
     goto fail;
 
   if (matcher != F_MATCHER_INDEX && n_patterns + n_alts <= 1
@@ -3510,6 +3520,7 @@ can_chunk_reg_file (struct stat const *st)
 {
   return (S_ISREG (st->st_mode) && CHUNK_FILE_MIN <= st->st_size
           && (!out_invert || (out_before < 0 && out_after < 0))
+          && (eolbyte || !patterns_have_nul)
           && max_count == INTMAX_MAX);
 }
 
@@ -3531,6 +3542,7 @@ classify_stdin_route (struct stat *st)
             ? STDIN_ROUTE_CHUNK : STDIN_ROUTE_QUEUE);
   return (out_before < 0 && out_after < 0 && max_count == INTMAX_MAX
           && !initial_done_on_match && !line_buffered && !possibly_tty
+          && (eolbyte || !patterns_have_nul)
           && binary_files != WITHOUT_MATCH_BINARY_FILES
           ? STDIN_ROUTE_SLICE : STDIN_ROUTE_QUEUE);
 }

@@ -135,12 +135,34 @@ PL_CANDS="$PL_CANDS shrunk:4:delay=stream_commit_slice:$usec"
 pl_check "pipe" "|stdin.txt" -n MATCH_ALPHA
 pl_check "pipe" "|stdin.txt" -n -b MATCH_BETA
 
-# 4. chunk_early_stop (late-NUL chunked file with -l -I / -q).
+# 4. chunk_early_stop (late-NUL chunked file with -l -I / -q, plus P11
+#    early-chunk PCRE2 fatal error racing later-chunk match).
 PL_CANDS="hooks:4:delay=chunk_early_stop:$usec"
 PL_CANDS="$PL_CANDS shrunk:4:delay=chunk_early_stop:$usec"
 pl_check "chunk" - -l -I MATCH_ALPHA bignul.txt
 pl_check "chunk" - -q MATCH_ALPHA bignul.txt
 pl_check "chunk" - -l MATCH_ALPHA big.txt
+
+p11_pcre=no
+if printf '.\n' | env LC_ALL=C GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" \
+     grep -Pq . >/dev/null 2>&1; then
+  $PERL -e 'print (("a" x 25) . "x\n")' \
+    | env LC_ALL=C GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" \
+        grep -P '(*LIMIT_MATCH=100)(a+)+$' >/dev/null 2>&1
+  test $? -eq 2 && p11_pcre=yes
+fi
+if test "$p11_pcre" = yes; then
+  $PERL -e '
+    open my $fh, ">", "p11_fatal.txt" or die $!;
+    print $fh ("miss\n" x 8000) . ("a" x 22) . "x\n"
+              . ("miss\n" x 8000) . ("hit\n" x 550000);
+    close $fh or die $!;
+  ' || framework_failure_
+  PL_CANDS="hooks:8:delay=chunk_early_stop:$usec"
+  PL_CANDS="$PL_CANDS shrunk:8:delay=chunk_early_stop:$usec"
+  pl_check "chunk" - -P -a -l '(*LIMIT_MATCH=100)(a+)+$|hit' p11_fatal.txt
+  pl_check "chunk" - -P -a -q '(*LIMIT_MATCH=100)(a+)+$|hit' p11_fatal.txt
+fi
 
 # 5. walk_reopen & walk_fd_pressure (comb tree on grep-shrunk, WALK_FD_CAP_MAX=4).
 for site in walk_fd_pressure walk_reopen; do
@@ -192,6 +214,12 @@ if test $pl_have_shim = yes; then
   check_delay_chaos walk_fd_pressure - -r MATCH_ALPHA comb
   check_delay_chaos walk_bin_help - -r -q -F MATCH_BIN_NEEDLE bintree
   check_delay_chaos chunk_early_stop - -l -I MATCH_ALPHA bignul.txt
+  if test "$p11_pcre" = yes; then
+    check_delay_chaos chunk_early_stop - -P -a -l \
+      '(*LIMIT_MATCH=100)(a+)+$|hit' p11_fatal.txt
+    check_delay_chaos chunk_early_stop - -P -a -q \
+      '(*LIMIT_MATCH=100)(a+)+$|hit' p11_fatal.txt
+  fi
   check_delay_chaos stream_commit_slice "|stdin.txt" -n -b MATCH_BETA
   check_delay_chaos '*' - -r -n MATCH_ALPHA comb
 fi

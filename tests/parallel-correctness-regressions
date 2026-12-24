@@ -1,6 +1,6 @@
 #! /bin/sh
 # Regression tests for matcher prefilter, CLI option, and parallel engine
-# correctness bugs (M1-M5, C1, P1, P4, P5, P6).
+# correctness bugs (M1-M5, M7-M9, C1, R2-C1..C3, P1, P4-P11).
 #
 # Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 #
@@ -15,9 +15,12 @@ path_prepend_ .
 pl_setup_bins
 pl_have_shrunk=no
 pl_have_bin shrunk && pl_have_shrunk=yes
+pl_have_hooks=no
+pl_have_bin hooks && pl_have_hooks=yes
 
 rel_path="$(pl_bin_dir rel):$PATH"
 shrunk_path="$(pl_bin_dir shrunk):$PATH"
+hooks_path="$(pl_bin_dir hooks):$PATH"
 fail=0
 
 # Probe a UTF-8 locale if available on this host.
@@ -76,6 +79,53 @@ check_exact ()
       *)
         compare "$ce_exp_err" ce_got.err || {
           echo "FAIL [$ce_tag $ce_bin T=$ce_thr]: stderr mismatch" >&2
+          fail=1
+        };;
+    esac
+  done
+}
+
+# Like check_exact, but feed file $6 on a pipe to standard input so
+# stream_slicer_stdin is exercised.
+check_pipe_exact ()
+{
+  cpe_tag=$1 cpe_rc=$2 cpe_exp_out=$3 cpe_exp_err=$4 cpe_loc=$5 cpe_in=$6
+  shift 6
+  for cpe_pair in "rel:1" "rel:4" "shrunk:4"; do
+    cpe_bin=${cpe_pair%%:*}
+    cpe_thr=${cpe_pair#*:}
+    if test "$cpe_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+      continue
+    fi
+    if test "$cpe_bin" = shrunk; then
+      cpe_path=$shrunk_path
+    else
+      cpe_path=$rel_path
+    fi
+    (cat "$cpe_in" 2>/dev/null) \
+      | $pl_timeout env LC_ALL="$cpe_loc" GREP_THREADS="$cpe_thr" \
+          PATH="$cpe_path" grep "$@" > ce_got.out 2> ce_got.err
+    cpe_got_rc=$?
+    if test "$cpe_got_rc" -ne "$cpe_rc"; then
+      echo "FAIL [$cpe_tag $cpe_bin T=$cpe_thr]: rc=$cpe_got_rc expected=$cpe_rc" >&2
+      cat ce_got.err >&2
+      fail=1
+      continue
+    fi
+    compare "$cpe_exp_out" ce_got.out || {
+      echo "FAIL [$cpe_tag $cpe_bin T=$cpe_thr]: stdout mismatch" >&2
+      fail=1
+    }
+    case $cpe_exp_err in
+      -) ;;
+      NONEMPTY)
+        test -s ce_got.err || {
+          echo "FAIL [$cpe_tag $cpe_bin T=$cpe_thr]: expected stderr" >&2
+          fail=1
+        };;
+      *)
+        compare "$cpe_exp_err" ce_got.err || {
+          echo "FAIL [$cpe_tag $cpe_bin T=$cpe_thr]: stderr mismatch" >&2
           fail=1
         };;
     esac
@@ -399,6 +449,411 @@ if test "$have_pcre" = yes; then
     rm -rf p5_dir
   fi
   rm -f p5_probe.txt p5_probe.err
+
+  # =========================================================================
+  # M8: PCRE2 find_must_literal must recognize spaces/tabs inside {min,max}
+  #     quantifiers (supported since PCRE2 10.43 / Perl 5.34).
+  # =========================================================================
+  if printf 'b\n' | env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+       grep -Pq '^.{ 1, 2 }$|(?!)' >/dev/null 2>&1; then
+    printf 'acd\n' > m8_acd.in || framework_failure_
+    printf 'bar\n' > m8_bar.in || framework_failure_
+    printf 'baz\n' > m8_baz.in || framework_failure_
+    tab=$(printf '\t')
+
+    check_exact "M8 -P space bounds" 0 m8_acd.in /dev/null C \
+      -P -- 'ab{ 0, 2 }cd' m8_acd.in
+    check_exact "M8 -P space after comma" 0 m8_acd.in /dev/null C \
+      -P -- 'ab{0, 2}cd' m8_acd.in
+    check_exact "M8 -P tab in bounds" 0 m8_acd.in /dev/null C \
+      -P -- "ab{${tab}0,2}cd" m8_acd.in
+    check_exact "M8 -P group tab bounds" 0 m8_bar.in /dev/null C \
+      -P -- "(?:foo){${tab}0,1}bar" m8_bar.in
+    check_exact "M8 -P lookahead space bounds" 0 m8_baz.in /dev/null C \
+      -P -- '(?=foobar){0, 1}baz' m8_baz.in
+    check_exact "M8 -P escaped lit space bounds" 0 m8_acd.in /dev/null C \
+      -P -- 'a\.{ 0, 1 }cd' m8_acd.in
+    if test -n "$utf8_loc"; then
+      check_exact "M8 -P utf8 space bounds" 0 m8_acd.in /dev/null "$utf8_loc" \
+        -P -- 'ab{ 0, 2 }cd' m8_acd.in
+    fi
+  fi
+
+  # =========================================================================
+  # P8, P9, P10, P11: PCRE2 fatal-error ordering with (*LIMIT_MATCH=100).
+  # =========================================================================
+  $PERL -e 'print (("a" x 25) . "x\n")' > plim_probe.txt || framework_failure_
+  $pl_timeout env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+    grep -P '(*LIMIT_MATCH=100)(a+)+$' plim_probe.txt \
+    > /dev/null 2> plim_probe.err
+  if test $? -eq 2 && test -s plim_probe.err; then
+    # P8: prtext must stop emitting lines and separators after a deferred
+    #     PCRE2 fatal error inside -v -o / --color context printing.
+    printf 'miss\nhit\nmiss\n' > p8_f1.txt || framework_failure_
+    printf 'miss\nhit aaaaaaaaaaaaaaaaaaaaaax\nhit\nmiss\nhit\nmiss\n' \
+      > p8_f2.txt || framework_failure_
+
+    check_parity "P8 2file -v -o -B2" -P -v -o -B 2 \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p8_f1.txt p8_f2.txt
+    test "$(cat cp_ref.rc)" -eq 2 || {
+      echo "FAIL [P8 2file -v -o -B2]: expected rc=2" >&2
+      fail=1
+    }
+    check_parity "P8 2file -v -o -A2" -P -v -o -A 2 \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p8_f1.txt p8_f2.txt
+    check_parity "P8 2file -v --color -C2" -P -v --color=always -C 2 \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p8_f1.txt p8_f2.txt
+
+    mkdir -p p8_dir || framework_failure_
+    $PERL -e '
+      for my $n ("a.txt", "b.txt") {
+        open my $h, ">", "p8_dir/$n" or die $!;
+        print $h "x\n";
+        close $h or die $!;
+      }
+      opendir my $dh, "p8_dir" or die $!;
+      my @ents = grep { $_ ne "." && $_ ne ".." } readdir $dh;
+      closedir $dh;
+      my ($first, $second) = @ents[0, 1];
+      open my $f1, ">", "p8_dir/$first" or die $!;
+      print $f1 "miss\nhit\nmiss\n";
+      close $f1 or die $!;
+      open my $f2, ">", "p8_dir/$second" or die $!;
+      print $f2 "miss\nhit aaaaaaaaaaaaaaaaaaaaaax\nhit\nmiss\nhit\nmiss\n";
+      close $f2 or die $!;
+    ' || framework_failure_
+
+    check_parity "P8 -r -v -o -B2" -r -P -v -o -B 2 \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p8_dir
+    check_parity "P8 -r -v --color -C2" -r -P -v --color=always -C 2 \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p8_dir
+    rm -f p8_f1.txt p8_f2.txt
+    rm -rf p8_dir
+
+    # P9: stream_commit_binary must suppress later slices' PCRE2 fatal errors
+    #     once binary mode already matched in an earlier slice (Case 1) or
+    #     earlier in the same NUL-free slice (Case 2).
+    $PERL -e '
+      my $pad = "miss\n" x 220000; # ~1.1 MiB (> SLICE_BUF_SIZE on release)
+      my $fatal = ("a" x 22) . "x\n";
+      open my $h1, ">", "p9_c1.in" or die $!;
+      binmode $h1;
+      print $h1 "\0hit\n" . $pad . "\0" . $fatal;
+      close $h1 or die $!;
+      open my $h2, ">", "p9_c2.in" or die $!;
+      binmode $h2;
+      print $h2 "\0" . $pad . "hit\n" . $fatal;
+      close $h2 or die $!;
+    ' || framework_failure_
+
+    check_pipe_exact "P9 case1 -P" 0 /dev/null NONEMPTY C p9_c1.in \
+      -P '(*LIMIT_MATCH=100)(a+)+$|hit'
+    grep -q 'binary file matches' ce_got.err || {
+      echo "FAIL [P9 case1 -P]: expected binary file matches" >&2
+      cat ce_got.err >&2
+      fail=1
+    }
+    check_pipe_exact "P9 case1 -P -n" 0 /dev/null NONEMPTY C p9_c1.in \
+      -P -n '(*LIMIT_MATCH=100)(a+)+$|hit'
+    grep -q 'binary file matches' ce_got.err || {
+      echo "FAIL [P9 case1 -P -n]: expected binary file matches" >&2
+      cat ce_got.err >&2
+      fail=1
+    }
+    check_pipe_exact "P9 case2 -P" 0 /dev/null NONEMPTY C p9_c2.in \
+      -P '(*LIMIT_MATCH=100)(a+)+$|hit'
+    grep -q 'binary file matches' ce_got.err || {
+      echo "FAIL [P9 case2 -P]: expected binary file matches" >&2
+      cat ce_got.err >&2
+      fail=1
+    }
+    check_pipe_exact "P9 case2 -P -n" 0 /dev/null NONEMPTY C p9_c2.in \
+      -P -n '(*LIMIT_MATCH=100)(a+)+$|hit'
+    grep -q 'binary file matches' ce_got.err || {
+      echo "FAIL [P9 case2 -P -n]: expected binary file matches" >&2
+      cat ce_got.err >&2
+      fail=1
+    }
+    rm -f p9_c1.in p9_c2.in
+
+    # P10: stdout == /dev/null (initial_done_on_match) on a chunked file with
+    #      -P -n -v must stop after an earlier chunk matches instead of dying
+    #      on a later chunk's PCRE2 fatal line.
+    $PERL -e '
+      open my $fh, ">", "p10_big.txt" or die $!;
+      my $block = ("hit\n" x 1000) . ("a" x 22) . "x\n";
+      print $fh ("miss\n" x 250000) . ($block x 400);
+      close $fh or die $!;
+    ' || framework_failure_
+
+    for p10_pair in "rel:1" "rel:4" "shrunk:4"; do
+      p10_bin=${p10_pair%%:*}
+      p10_thr=${p10_pair#*:}
+      if test "$p10_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+        continue
+      fi
+      if test "$p10_bin" = shrunk; then
+        p10_path=$shrunk_path
+      else
+        p10_path=$rel_path
+      fi
+      for p10_flag in -n -c -l -L; do
+        $pl_timeout env LC_ALL=C GREP_THREADS="$p10_thr" PATH="$p10_path" \
+          grep -P "$p10_flag" -v '(*LIMIT_MATCH=100)(a+)+$|hit' p10_big.txt \
+          > /dev/null 2> p10.err
+        p10_rc=$?
+        if test "$p10_rc" -ne 0; then
+          echo "FAIL [P10 $p10_bin T=$p10_thr $p10_flag]: rc=$p10_rc" >&2
+          cat p10.err >&2
+          fail=1
+        fi
+        compare /dev/null p10.err || fail=1
+      done
+      $pl_timeout env LC_ALL=C GREP_THREADS="$p10_thr" PATH="$p10_path" \
+        grep -P -n -v '(*LIMIT_MATCH=100)(a+)+$|hit' \
+        < p10_big.txt > /dev/null 2> p10.err
+      p10_rc=$?
+      if test "$p10_rc" -ne 0; then
+        echo "FAIL [P10 $p10_bin T=$p10_thr stdin]: rc=$p10_rc" >&2
+        cat p10.err >&2
+        fail=1
+      fi
+      compare /dev/null p10.err || fail=1
+    done
+    rm -f p10_big.txt p10.err
+
+    # P11: Chunked CHUNK_MODE_COUNT early-stop must not skip an earlier chunk
+    #      containing a PCRE2 fatal error when a later chunk matches first.
+    $PERL -e '
+      open my $fh, ">", "p11_f.txt" or die $!;
+      print $fh ("miss\n" x 8000) . ("a" x 22) . "x\n"
+                . ("miss\n" x 8000) . ("hit\n" x 550000);
+      close $fh or die $!;
+    ' || framework_failure_
+
+    check_exact "P11 -P -a -l" 2 /dev/null NONEMPTY C \
+      -P -a -l '(*LIMIT_MATCH=100)(a+)+$|hit' p11_f.txt
+    check_exact "P11 -P -a -q" 2 /dev/null NONEMPTY C \
+      -P -a -q '(*LIMIT_MATCH=100)(a+)+$|hit' p11_f.txt
+
+    if test "$pl_have_hooks" = yes || test "$pl_have_shrunk" = yes; then
+      for p11_bin in hooks shrunk; do
+        if test "$p11_bin" = hooks && test "$pl_have_hooks" != yes; then
+          continue
+        fi
+        if test "$p11_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+          continue
+        fi
+        if test "$p11_bin" = shrunk; then
+          p11_path=$shrunk_path
+        else
+          p11_path=$hooks_path
+        fi
+        for p11_flag in -l -q; do
+          $pl_timeout env LC_ALL=C GREP_THREADS=8 \
+            GREP_DELAY_AT=chunk_early_stop:1000 PATH="$p11_path" \
+            grep -P -a "$p11_flag" '(*LIMIT_MATCH=100)(a+)+$|hit' p11_f.txt \
+            > p11.out 2> p11.err
+          p11_rc=$?
+          if test "$p11_rc" -ne 2; then
+            echo "FAIL [P11 delay $p11_bin $p11_flag]: rc=$p11_rc expected=2" >&2
+            cat p11.err >&2
+            fail=1
+          fi
+          compare /dev/null p11.out || fail=1
+          test -s p11.err || {
+            echo "FAIL [P11 delay $p11_bin $p11_flag]: expected stderr" >&2
+            fail=1
+          }
+        done
+      done
+    fi
+    rm -f p11_f.txt p11.out p11.err
+  fi
+  rm -f plim_probe.txt plim_probe.err
+fi
+
+# =========================================================================
+# R2-C1: try_fgrep_pattern must not promote single-pattern or '|'-split
+#        -E/-G patterns to -F when -w is combined with -o or --color.
+# =========================================================================
+printf 'foo!\n' > r2c1_bang.in || framework_failure_
+printf 'foo\n' > r2c1_foo.exp || framework_failure_
+printf '\033[01;31m\033[Kfoo\033[m\033[K!\n' > r2c1_col.exp \
+  || framework_failure_
+printf '\n' > r2c1_nl.in || framework_failure_
+printf '\n\n' > r2c1_nl2.exp || framework_failure_
+printf 'foo\n' > r2c1_foo.in || framework_failure_
+printf 'foo\n\n' > r2c1_foonl.exp || framework_failure_
+printf '\033[01;31m\033[Kfoo\n\033[m\033[K' > r2c1_wxcol.exp \
+  || framework_failure_
+
+check_exact "R2-C1 -E -w -o C" 0 r2c1_foo.exp /dev/null C \
+  -E -w -o -- 'foo|!' r2c1_bang.in
+check_exact "R2-C1 -G -w -o C" 0 r2c1_foo.exp /dev/null C \
+  -G -w -o -- 'foo\|!' r2c1_bang.in
+check_exact "R2-C1 -E -w --color C" 0 r2c1_col.exp /dev/null C \
+  -E -w --color=always -- 'foo|!' r2c1_bang.in
+check_exact "R2-C1 -G -w --color C" 0 r2c1_col.exp /dev/null C \
+  -G -w --color=always -- 'foo\|!' r2c1_bang.in
+check_exact "R2-C1 -E -w -x -o alt C" 0 r2c1_foonl.exp /dev/null C \
+  -E -w -x -o -- 'foo|bar' r2c1_foo.in
+check_exact "R2-C1 -G -w -x -o alt C" 0 r2c1_foonl.exp /dev/null C \
+  -G -w -x -o -- 'foo\|bar' r2c1_foo.in
+check_exact "R2-C1 -E -w -x --color alt C" 0 r2c1_wxcol.exp /dev/null C \
+  -E -w -x --color=always -- 'foo|bar' r2c1_foo.in
+if test -n "$utf8_loc"; then
+  check_exact "R2-C1 -E -w -o utf8" 0 r2c1_foo.exp /dev/null "$utf8_loc" \
+    -E -w -o -- 'foo|!' r2c1_bang.in
+  check_exact "R2-C1 -E -w --color utf8" 0 r2c1_col.exp /dev/null "$utf8_loc" \
+    -E -w --color=always -- 'foo|!' r2c1_bang.in
+  check_exact "R2-C1 -E -w -x -o empty utf8" 0 r2c1_nl2.exp /dev/null \
+    "$utf8_loc" -E -w -x -o -e '' r2c1_nl.in
+  check_exact "R2-C1 -G -w -x -o empty utf8" 0 r2c1_nl2.exp /dev/null \
+    "$utf8_loc" -G -w -x -o -e '' r2c1_nl.in
+  check_exact "R2-C1 -G -w -x -o foo utf8" 0 r2c1_foonl.exp /dev/null \
+    "$utf8_loc" -G -w -x -o -- 'foo' r2c1_foo.in
+  check_exact "R2-C1 -E -w -x --color foo utf8" 0 r2c1_wxcol.exp /dev/null \
+    "$utf8_loc" -E -w -x --color=always -- 'foo' r2c1_foo.in
+fi
+
+# =========================================================================
+# R2-C2: Multi-pattern -G containing '\}' must still promote to -F to match
+#        upstream e187ca5 parity (no stray warning, matching -w -o/-x).
+# =========================================================================
+printf 'foo\n}a\n' > r2c2_a.in || framework_failure_
+printf 'foo}\n' > r2c2_b.in || framework_failure_
+printf 'foo\n}\n' > r2c2_b.exp || framework_failure_
+printf '}\n' > r2c2_c.in || framework_failure_
+
+check_exact "R2-C2 -G stray warning" 0 r2c2_a.in /dev/null C \
+  -G -e 'foo' -e '\}\a' r2c2_a.in
+check_exact "R2-C2 -G -w -o rbrace" 0 r2c2_b.exp /dev/null C \
+  -G -w -o -e 'foo' -e '\}' r2c2_b.in
+check_exact "R2-C2 -G -w -x -o rbrace" 0 r2c2_c.in /dev/null C \
+  -G -w -x -o -e 'foo' -e '\}' r2c2_c.in
+
+# =========================================================================
+# R2-C3: -z with embedded-NUL patterns must not cross NUL record boundaries
+#        or drop valid records on piped stdin or chunked regular files.
+# =========================================================================
+printf 'a\0b\n' > r2c3_anb.pat || framework_failure_
+printf 'a\0b\nc\n' > r2c3_anbc.pat || framework_failure_
+printf '\0\n' > r2c3_nul.pat || framework_failure_
+printf 'a\0b\n' > r2c3_anb.in || framework_failure_
+printf '\377a\0b\n' > r2c3_enc.in || framework_failure_
+printf 'b\n\0' > r2c3_enc.exp || framework_failure_
+
+check_pipe_exact "R2-C3 pipe -F -z a0b" 1 /dev/null /dev/null C r2c3_anb.in \
+  -F -z -a -f r2c3_anb.pat
+check_pipe_exact "R2-C3 pipe -E -z 2pat" 1 /dev/null /dev/null C r2c3_anb.in \
+  -E -z -a -f r2c3_anbc.pat
+check_pipe_exact "R2-C3 pipe -G -z 2pat" 1 /dev/null /dev/null C r2c3_anb.in \
+  -G -z -a -f r2c3_anbc.pat
+if test -n "$utf8_loc"; then
+  check_pipe_exact "R2-C3 pipe -F -z enc" 0 r2c3_enc.exp NONEMPTY "$utf8_loc" \
+    r2c3_enc.in -F -z -f r2c3_nul.pat
+fi
+
+$PERL -e '
+  open my $fh, ">", "r2c3_big.bin" or die $!;
+  binmode $fh;
+  print $fh ("xxxxxxxxx\0" x 260000) . "a\0b\n";
+  close $fh or die $!;
+' || framework_failure_
+
+check_exact "R2-C3 chunk -F -z a0b" 1 /dev/null /dev/null C \
+  -F -z -a -f r2c3_anb.pat r2c3_big.bin
+check_exact "R2-C3 chunk -E -z 2pat" 1 /dev/null /dev/null C \
+  -E -z -a -f r2c3_anbc.pat r2c3_big.bin
+rm -f r2c3_big.bin
+
+# =========================================================================
+# P7: Piped binary streams ending in '\0' must not synthesize a phantom
+#     extra empty line at EOF after zap_nuls.
+# =========================================================================
+printf 'a\0' > p7_a0.in || framework_failure_
+printf '\0' > p7_0.in || framework_failure_
+printf 'a\nb\0' > p7_ab0.in || framework_failure_
+printf '1\n' > p7_1.exp || framework_failure_
+printf '2\n' > p7_2.exp || framework_failure_
+
+check_pipe_exact "P7 pipe a0 -E ^$" 1 /dev/null /dev/null C p7_a0.in \
+  -E '^$'
+check_pipe_exact "P7 pipe 0 -F -v -c x" 0 p7_1.exp /dev/null C p7_0.in \
+  -F -v -c x
+check_pipe_exact "P7 pipe a0 -F -c empty" 0 p7_1.exp /dev/null C p7_a0.in \
+  -F -c ''
+check_pipe_exact "P7 pipe ab0 -F -c empty" 0 p7_2.exp /dev/null C p7_ab0.in \
+  -F -c ''
+check_pipe_exact "P7 pipe ab0 -E ^$" 1 /dev/null /dev/null C p7_ab0.in \
+  -E '^$'
+
+# =========================================================================
+# M7: Fexecute_with_utf8_quirk must not emit phantom 0-byte matches at
+#     internal line boundaries with -i -w and empty pattern '' + dotless-i
+#     or long-s.
+# =========================================================================
+if test -n "$utf8_loc"; then
+  printf '\304\261foo\nbar\n' > m7_l1.in || framework_failure_
+  printf 'foo\n\304\261bar\n' > m7_l2.in || framework_failure_
+  printf '\305\277foo\nbar\n' > m7_s1.in || framework_failure_
+  printf '\304\261foo\0bar\0' > m7_z.in || framework_failure_
+  printf '0\n' > m7_0.exp || framework_failure_
+
+  check_exact "M7 -F -i -w -c line1" 1 m7_0.exp /dev/null "$utf8_loc" \
+    -F -i -w -c -e '' -e 'xyziz' m7_l1.in
+  check_exact "M7 -F -i -w -n line1" 1 /dev/null /dev/null "$utf8_loc" \
+    -F -i -w -n -e '' -e 'xyziz' m7_l1.in
+  check_exact "M7 -F -i -w -b line1" 1 /dev/null /dev/null "$utf8_loc" \
+    -F -i -w -b -e '' -e 'xyziz' m7_l1.in
+  check_exact "M7 -F -i -w -C1 line1" 1 /dev/null /dev/null "$utf8_loc" \
+    -F -i -w -C 1 -e '' -e 'xyziz' m7_l1.in
+  check_exact "M7 -F -i -w -c line2" 1 m7_0.exp /dev/null "$utf8_loc" \
+    -F -i -w -c -e '' -e 'xyziz' m7_l2.in
+  check_exact "M7 -E -i -w -c long-s" 1 m7_0.exp /dev/null "$utf8_loc" \
+    -E -i -w -c -e '' -e 'xyzsz' m7_s1.in
+  check_exact "M7 -G -i -w -c long-s" 1 m7_0.exp /dev/null "$utf8_loc" \
+    -G -i -w -c -e '' -e 'xyzsz' m7_s1.in
+  check_exact "M7 -F -i -w -z -c" 1 m7_0.exp /dev/null "$utf8_loc" \
+    -F -i -w -z -c -e '' -e 'xyziz' m7_z.in
+fi
+
+# =========================================================================
+# M9: POSIX collating symbols [.].] and equivalence classes [=]=] must not
+#     close [...] early in DFA prefilters across -G, -E, and -X *awk.
+# =========================================================================
+printf ']\n' > m9_rb.in || framework_failure_
+printf 'aaa]\n' > m9_aaa.in || framework_failure_
+printf ']a]a\n' > m9_br.in || framework_failure_
+
+check_exact "M9 -E collating alt" 0 m9_rb.in /dev/null C \
+  -E -- '[[.].]foobar]|zzz' m9_rb.in
+check_exact "M9 -E equiv alt" 0 m9_rb.in /dev/null C \
+  -E -- '[[=]=]foobar]|zzz' m9_rb.in
+check_exact "M9 -G collating alt" 0 m9_rb.in /dev/null C \
+  -G -- '[[.].]foobar]\|zzz' m9_rb.in
+check_exact "M9 -G equiv alt" 0 m9_rb.in /dev/null C \
+  -G -- '[[=]=]foobar]\|zzz' m9_rb.in
+for m in awk gawk posixawk; do
+  check_exact "M9 -X $m collating alt" 0 m9_rb.in /dev/null C \
+    -X "$m" -- '[[.].]foobar]|zzz' m9_rb.in
+  check_exact "M9 -X $m equiv alt" 0 m9_rb.in /dev/null C \
+    -X "$m" -- '[[=]=]foobar]|zzz' m9_rb.in
+done
+check_exact "M9 -G secondary must" 0 m9_aaa.in /dev/null C \
+  -G -- 'aaa.*[[=]=]foobar]' m9_aaa.in
+check_exact "M9 -E secondary must" 0 m9_aaa.in /dev/null C \
+  -E -- 'aaa.*[[.].]foobar]' m9_aaa.in
+check_exact "M9 -E backref" 0 m9_br.in /dev/null C \
+  -E -- '([[.].]]a)\1' m9_br.in
+check_exact "M9 -G backref" 0 m9_br.in /dev/null C \
+  -G -- '\([[.].]]a\)\1' m9_br.in
+if test -n "$utf8_loc"; then
+  check_exact "M9 -E utf8 collating" 0 m9_rb.in /dev/null "$utf8_loc" \
+    -E -- '[[.].]foobar]|zzz' m9_rb.in
+  check_exact "M9 -E utf8 backref" 0 m9_br.in /dev/null "$utf8_loc" \
+    -E -- '([[.].]]a)\1' m9_br.in
 fi
 
 # =========================================================================
