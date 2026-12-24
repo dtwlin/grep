@@ -1,6 +1,6 @@
 #! /bin/sh
 # Regression tests for matcher prefilter, CLI option, and parallel engine
-# correctness bugs (M1-M5, M7-M10, C1, R2-C1..C3, R3-C1..C3, P1, P4-P12).
+# correctness bugs (M1-M5, M7-M11, C1, R2-C1..C3, R3-C1..C3, P1, P4-P14).
 #
 # Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 #
@@ -709,6 +709,60 @@ if test "$have_pcre" = yes; then
         -P --color=always -n -A 1 '(*LIMIT_MATCH=100)hit|(a+)+$' p12_enc.bin
       rm -f p12_enc.bin
     fi
+
+    # P14: CHUNK_LINENO (-P -v -n) Pass-2 PCRE2 fatal error must fall back
+    #      to sequential execution instead of dropping stdout before dying.
+    $PERL -e '
+      open my $fh, ">", "p14_vn.bin" or die $!;
+      my $pad = "miss_pad_line_0123456789abcdef\n";
+      print $fh "hit\n" . ($pad x 7000) . ("a" x 30) . "!\n" . ($pad x 75000);
+      close $fh or die $!;
+    ' || framework_failure_
+
+    check_parity "P14 file -P -v -n" -P -v -n \
+      '(*LIMIT_MATCH=100)hit|(a+)+$' p14_vn.bin
+    test "$(cat cp_ref.rc)" -eq 2 || {
+      echo "FAIL [P14 file -P -v -n]: expected rc=2" >&2
+      fail=1
+    }
+    test "$(wc -c < cp_ref.out)" -gt 200000 || {
+      echo "FAIL [P14 file -P -v -n]: expected >200 KiB stdout before fatal" >&2
+      fail=1
+    }
+
+    # Same fixture via seekable stdin (STDIN_ROUTE_CHUNK).
+    $pl_timeout env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+      grep -P -v -n '(*LIMIT_MATCH=100)hit|(a+)+$' < p14_vn.bin \
+      > cp_ref.out 2> cp_ref.err
+    echo $? > cp_ref.rc
+    test "$(cat cp_ref.rc)" -eq 2 || {
+      echo "FAIL [P14 stdin -P -v -n]: expected rc=2" >&2
+      fail=1
+    }
+    test "$(wc -c < cp_ref.out)" -gt 200000 || {
+      echo "FAIL [P14 stdin -P -v -n]: expected >200 KiB stdout" >&2
+      fail=1
+    }
+    for p14_bin in rel shrunk; do
+      if test "$p14_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+        continue
+      fi
+      if test "$p14_bin" = shrunk; then
+        p14_path=$shrunk_path
+      else
+        p14_path=$rel_path
+      fi
+      $pl_timeout env LC_ALL=C GREP_THREADS=4 PATH="$p14_path" \
+        grep -P -v -n '(*LIMIT_MATCH=100)hit|(a+)+$' < p14_vn.bin \
+        > cp_got.out 2> cp_got.err
+      echo $? > cp_got.rc
+      if ! compare cp_ref.rc cp_got.rc || ! compare cp_ref.out cp_got.out \
+         || ! compare cp_ref.err cp_got.err; then
+        echo "FAIL [P14 stdin $p14_bin T=4 vs T=1]: -P -v -n < p14_vn.bin" >&2
+        fail=1
+      fi
+    done
+    rm -f p14_vn.bin
   fi
   rm -f plim_probe.txt plim_probe.err
 fi
@@ -947,6 +1001,80 @@ check_m10 "M10 -X gawk bang-b-B plus" 1 /dev/null \
   -X gawk -- '!\b(\Bb|b)+' m10_ab.in
 check_m10 "M10 -X gawk bang-b-B plus c" 0 m10_bbc.in \
   -X gawk -- '!\b(\Bb|b)+c' m10_bbc.in
+
+# =========================================================================
+# M11: lib/dfa.c dfaoptimize must drain backward edges queued into
+#      OPT_QUEUED so END constraints propagate into looped leaf states.
+# =========================================================================
+printf '!cb\n!cbb\n!c\n' > m11_cb.in || framework_failure_
+printf '!bc\n!bbc\n' > m11_bc.in || framework_failure_
+
+check_m10 "M11 -E dfaoptimize bang-b-B plus" 0 m11_cb.in \
+  -E -- '^!\b(\Bb|c)+$' m11_cb.in
+check_m10 "M11 -E dfaoptimize bang-lt star" 0 m11_bc.in \
+  -E -- '^!\<(\Bb|\<b)*c$' m11_bc.in
+
+# =========================================================================
+# P13: -q -m N (N >= 2) must not early-exit 0 when a file has fewer than
+#      N matches, preserving later error diagnostics and rc=2 across ROB,
+#      stdin, WALK_FILES (>=16 operands), and WALK_DIRS (-r / -R).
+# =========================================================================
+printf 'hit\n' > p13_f1.txt || framework_failure_
+printf 'hit\nhit\n' > p13_f2.txt || framework_failure_
+
+check_exact "P13 ROB after" 2 /dev/null NONEMPTY C \
+  -q -m 2 hit p13_f1.txt p13_no_such
+check_exact "P13 ROB before" 2 /dev/null NONEMPTY C \
+  -q -m 2 hit p13_no_such p13_f1.txt
+check_exact "P13 ROB pos 2matches" 0 /dev/null /dev/null C \
+  -q -m 2 hit p13_f2.txt p13_no_such
+check_pipe_exact "P13 stdin" 2 /dev/null NONEMPTY C p13_f1.txt \
+  -q -m 2 hit - p13_no_such
+check_pipe_exact "P13 stdin pos 2matches" 0 /dev/null /dev/null C p13_f2.txt \
+  -q -m 2 hit - p13_no_such
+check_exact "P13 WALK_FILES 16+" 2 /dev/null NONEMPTY C \
+  -q -m 2 hit p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt p13_no_such
+check_exact "P13 WALK_FILES pos" 0 /dev/null /dev/null C \
+  -q -m 2 hit p13_f2.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt \
+  p13_f1.txt p13_f1.txt p13_f1.txt p13_f1.txt p13_no_such
+
+# WALK_DIRS (-R with dangling symlink works even as root; also -r chmod 000).
+mkdir -p p13_Rdir p13_Rpos p13_rdir || framework_failure_
+printf 'hit\n' > p13_Rdir/a1.txt || framework_failure_
+ln -s p13_nonexistent_target p13_Rdir/z2_dang || framework_failure_
+check_exact "P13 WALK_DIRS -R" 2 /dev/null NONEMPTY C \
+  -R -q -m 2 hit p13_Rdir
+
+# Positive -R control: place 2-match dir before dangling-symlink dir in
+# directory entry order (no unlink at top level so entry order is preserved).
+$PERL -e '
+  mkdir "p13_Rpos/d1" or die $!;
+  mkdir "p13_Rpos/d2" or die $!;
+  opendir my $dh, "p13_Rpos" or die $!;
+  my @e = grep { $_ ne "." && $_ ne ".." } readdir $dh;
+  closedir $dh;
+  open my $f1, ">", "p13_Rpos/$e[0]/hit.txt" or die $!;
+  print $f1 "hit\nhit\n";
+  close $f1 or die $!;
+  symlink "p13_nonexistent_target", "p13_Rpos/$e[1]/dang" or die $!;
+' || framework_failure_
+check_exact "P13 WALK_DIRS -R pos" 0 /dev/null /dev/null C \
+  -R -q -m 2 hit p13_Rpos
+
+printf 'hit\n' > p13_rdir/a1.txt || framework_failure_
+printf 'hit\n' > p13_rdir/z2_unr.txt || framework_failure_
+chmod 000 p13_rdir/z2_unr.txt || framework_failure_
+if ! test -r p13_rdir/z2_unr.txt; then
+  check_exact "P13 WALK_DIRS -r" 2 /dev/null NONEMPTY C \
+    -r -q -m 2 hit p13_rdir
+fi
+chmod 644 p13_rdir/z2_unr.txt || :
+rm -rf p13_Rdir p13_Rpos p13_rdir p13_f1.txt p13_f2.txt
 
 # =========================================================================
 # R3-C1: fgrep_icase_charlen must reject multibyte characters with uppercase

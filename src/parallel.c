@@ -77,6 +77,7 @@ struct rob_slot
   bool had_prtext;
   bool had_prline;              /* see TASK_HAD_PRLINE */
   bool sep;
+  bool quiet_exit;
 
   char *stdout_buf;
   size_t stdout_len;
@@ -272,6 +273,7 @@ static bool overall_status = true;
 static intmax_t chunk_accumulated_count = 0;
 static bool chunk_has_any_match = false;
 static bool chunk_enc_error = false;
+static bool chunk_quiet_exit = false;
 static intmax_t stream_commit_totalnl = 0;
 
 /* Whether the committed part of standard input read in slices contains
@@ -442,6 +444,7 @@ rob_slot_discard_stdout (struct rob_slot *slot)
   slot->had_prline = false;
   slot->had_prtext = false;
   slot->sep = false;
+  slot->quiet_exit = false;
 }
 
 /* Free all of SLOT's output: its standard output as
@@ -468,6 +471,7 @@ rob_slot_move_output (struct rob_slot *dst, struct rob_slot const *src)
   dst->had_prtext = src->had_prtext;
   dst->had_prline = src->had_prline;
   dst->sep = src->sep;
+  dst->quiet_exit = src->quiet_exit;
   dst->enc_error = src->enc_error;
   if (!src->stdout_buf && src->stdout_len > 0)
     memcpy (dst->inline_out, src->inline_out, src->stdout_len);
@@ -491,6 +495,7 @@ rob_capture_tls_output (struct rob_slot *slot)
   slot->had_prtext = task_had_prtext;
   slot->had_prline = task_had_prline;
   slot->sep = task_sep;
+  slot->quiet_exit = task_quiet_exit;
   if (tls_out.data && tls_out.len <= sizeof slot->inline_out)
     {
       memcpy (slot->inline_out, tls_out.data, tls_out.len);
@@ -593,6 +598,7 @@ rob_try_commit_locked (void)
           if (slot->chunk_count > 0 || !slot->status)
             chunk_has_any_match = true;
           chunk_enc_error |= slot->enc_error;
+          chunk_quiet_exit |= slot->quiet_exit;
 
           if (slot->is_last_chunk)
             {
@@ -604,6 +610,7 @@ rob_try_commit_locked (void)
                     print_listed_file (!chunk_has_any_match);
 
                   slot->status = !chunk_has_any_match;
+                  slot->quiet_exit = chunk_quiet_exit;
                   binary_message = (chunk_enc_error
                                     || (stream_binary_match
                                         && binary_files == BINARY_BINARY_FILES
@@ -612,6 +619,7 @@ rob_try_commit_locked (void)
               chunk_accumulated_count = 0;
               chunk_has_any_match = false;
               chunk_enc_error = false;
+              chunk_quiet_exit = false;
               stream_commit_totalnl = 0;
               stream_binary = stream_binary_match = false;
             }
@@ -652,12 +660,12 @@ rob_try_commit_locked (void)
       if (slot->errseen)
         errseen = true;
 
-      bool matched = !slot->status;
+      bool quiet_exit = slot->quiet_exit;
       rob_free_slot_resources_locked (slot);
       commit_seq++;
       committed_any = true;
 
-      if (exit_on_match && matched)
+      if (exit_on_match && quiet_exit)
         {
           if (line_buffered)
             fflush_errno ();
@@ -1192,8 +1200,7 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
       *enc_error_out = (!tls_fatal_msg && binary_files == BINARY_BINARY_FILES
                         && !out_quiet && encoding_error_output);
     }
-  if (__builtin_expect (tls_fatal_msg != nullptr, 0)
-      && task->mode != CHUNK_MODE_LINE_NUMBER)
+  if (__builtin_expect (tls_fatal_msg != nullptr, 0))
     {
       struct chunk_file_state *state = task->shared_state;
       atomic_store_explicit (&state->has_fatal, true, memory_order_relaxed);
@@ -1220,6 +1227,7 @@ rob_complete_worker_slot_locked (struct work_task const *task, bool status,
   slot->had_prtext = task_had_prtext;
   slot->had_prline = task_had_prline;
   slot->sep = task_sep;
+  slot->quiet_exit = task_quiet_exit;
   slot->chunk_count = chunk_matched_cnt;
   slot->enc_error = enc_error;
   if (tls_big.len)
@@ -1278,8 +1286,8 @@ rob_complete_worker_slot_locked (struct work_task const *task, bool status,
   tls_fatal_msg = nullptr;
 
   slot->state = ROB_SLOT_DONE;
-  if (task->type == TASK_TYPE_CHUNK && task->mode != CHUNK_MODE_LINE_NUMBER)
-    chunk_slot_done_locked (task->shared_state);
+  if (slot->gate)
+    chunk_slot_done_locked (slot->gate);
   rob_try_commit_locked ();
 }
 
@@ -1506,12 +1514,6 @@ producer_enqueue_stdin (void)
 
   bool status = grep_command_line_arg ("-");
   overall_status &= status;
-  if (exit_on_match && !status)
-    {
-      GREP_TEST_DELAY ("quiet_exit");
-      atomic_store (&skip_clean_up_stdout, true);
-      exit (EXIT_SUCCESS);
-    }
 
   out_quiet = initial_out_quiet;
   done_on_match = initial_done_on_match;

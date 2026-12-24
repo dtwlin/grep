@@ -556,6 +556,9 @@ struct membuf
      separator precedes that output depends on what was output              \
      before the task, which only the committer knows.  */                   \
   X (bool, task_sep, task_sep = false)                                      \
+  /* True if the current buffered task met the condition for an early       \
+     -q exit (!outleft || done_on_match).  */                               \
+  X (bool, task_quiet_exit, task_quiet_exit = false)                        \
   X (bool, tls_errseen, tls_errseen = false)                                \
   X (struct membuf, tls_out, membuf_reset (&tls_out))                       \
   X (struct membuf, tls_err, membuf_reset (&tls_err))                       \
@@ -2261,6 +2264,7 @@ grepbuf (char *beg, char const *lim)
                       atomic_store (&skip_clean_up_stdout, true);
                       exit (EXIT_SUCCESS);
                     }
+                  task_quiet_exit = true;
                   break;
                 }
               break;
@@ -2285,11 +2289,15 @@ grep_mark_quiet_match_used (void)
       if (!buffering_enabled)
         global_used = true;
       task_had_prtext = true;
-      if (exit_on_match && !buffering_enabled)
+      if (exit_on_match)
         {
-          GREP_TEST_DELAY ("quiet_exit");
-          atomic_store (&skip_clean_up_stdout, true);
-          exit (EXIT_SUCCESS);
+          if (!buffering_enabled)
+            {
+              GREP_TEST_DELAY ("quiet_exit");
+              atomic_store (&skip_clean_up_stdout, true);
+              exit (EXIT_SUCCESS);
+            }
+          task_quiet_exit = true;
         }
     }
 }
@@ -3018,6 +3026,16 @@ static struct
   { "perl", 0, Pcompile, Pexecute, },
 #endif
 };
+
+static inline bool
+using_pcre_matcher (void)
+{
+#if HAVE_LIBPCRE
+  return matchers[raw_matcher_index].compile == Pcompile;
+#else
+  return false;
+#endif
+}
 
 /* Clone a compiled pattern instance for a worker thread.  */
 void *

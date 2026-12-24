@@ -666,8 +666,14 @@ chunk_enqueue_line_number_pass2 (struct chunk_file_state *state,
   size_t num_chunks = state->num_chunks;
   size_t const *bounds = state->bounds;
   char *data = state->mmap_data;
+  bool gated = using_pcre_matcher ();
 
   pthread_mutex_lock (&pool_mutex);
+  if (gated)
+    {
+      state->chunks_done = 0;
+      state->decided = false;
+    }
   for (size_t k = 0; k < num_chunks; ++k)
     {
       size_t c_beg = bounds[k];
@@ -678,6 +684,12 @@ chunk_enqueue_line_number_pass2 (struct chunk_file_state *state,
       struct rob_slot *slot = &rob[seq % ROB_CAP];
       slot->is_chunk = true;
       slot->is_last_chunk = is_last;
+      if (gated)
+        {
+          slot->gate = state;
+          if (k == 0)
+            state->first_seq = seq;
+        }
       if (is_last)
         {
           slot->cleanup_fn = cleanup_chunk_file_state;
@@ -689,7 +701,10 @@ chunk_enqueue_line_number_pass2 (struct chunk_file_state *state,
         {
           slot->status = true;
           slot->state = ROB_SLOT_DONE;
-          rob_try_commit_locked ();
+          if (gated)
+            chunk_slot_done_locked (state);
+          else
+            rob_try_commit_locked ();
           continue;
         }
 
@@ -702,6 +717,11 @@ chunk_enqueue_line_number_pass2 (struct chunk_file_state *state,
           if (!slot->filename)
             slot->filename = xstrdup (fname);
           slot->state = ROB_SLOT_DONE;
+          if (gated)
+            {
+              state->num_chunks = k + 1;
+              chunk_slot_done_locked (state);
+            }
           break;
         }
 

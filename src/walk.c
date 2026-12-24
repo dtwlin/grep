@@ -84,6 +84,7 @@ struct walk_ent
   bool used;                    /* prtext was called */
   bool had_prline;              /* see TASK_HAD_PRLINE */
   bool sep;                     /* see TASK_SEP */
+  bool quiet_exit;              /* see TASK_QUIET_EXIT */
   bool defer;                   /* the output file; see TLS_MAY_DEFER */
   bool post_grep;               /* emit -c/-l/-L output in walk_commit_ent */
   atomic_bool done;             /* the entry can be committed */
@@ -938,6 +939,7 @@ walk_search (struct walk_dir *d, int dfd, struct walk_ent *e, bool may_defer)
   e->used = task_had_prtext;
   e->had_prline = task_had_prline;
   e->sep = task_sep;
+  e->quiet_exit = task_quiet_exit;
   e->fatal_msg = tls_fatal_msg;
   tls_fatal_msg = nullptr;
   if (tls_deferred)
@@ -1381,7 +1383,7 @@ walk_search_files (struct walk_task *t)
 
       /* With -q, a match may end the search; do not wait for the rest
          of the batch before committing it.  */
-      if (exit_on_match && !e->status)
+      if (exit_on_match && e->quiet_exit)
         walk_commit ();
       walk_maybe_recruit ();
 
@@ -1507,7 +1509,7 @@ walk_commit_ent (struct walk_dir *d, struct walk_ent *e)
   overall_status &= e->status;
   if (e->errseen)
     errseen = true;
-  if (exit_on_match && !e->status)
+  if (exit_on_match && e->quiet_exit)
     {
       GREP_TEST_DELAY ("quiet_exit");
       atomic_store (&skip_clean_up_stdout, true);
