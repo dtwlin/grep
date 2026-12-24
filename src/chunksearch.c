@@ -26,7 +26,6 @@ struct retained_mmap_entry
   size_t size;
 };
 
-enum { MAX_RETAINED_MMAPS = 8 };
 static struct retained_mmap_entry retained_mmaps[MAX_RETAINED_MMAPS];
 static size_t retained_mmaps_count = 0;
 static uint64_t retained_mmap_bytes = 0;
@@ -45,11 +44,13 @@ cleanup_chunk_file_state (void *arg)
 
   if (map_addr && map_addr != MAP_FAILED)
     {
-      if (state->mmap_size >= (16 << 20) && map_size <= (2ULL << 30))
+      if (state->mmap_size >= RETAINED_MMAP_MIN
+          && map_size <= RETAINED_MMAP_BYTES_MAX)
         {
           while (retained_mmaps_count > 0
                  && (retained_mmaps_count >= MAX_RETAINED_MMAPS
-                     || retained_mmap_bytes + map_size > (2ULL << 30)))
+                     || (retained_mmap_bytes + map_size
+                         > RETAINED_MMAP_BYTES_MAX)))
             {
               retained_mmaps_count--;
               munmap (retained_mmaps[retained_mmaps_count].addr,
@@ -156,6 +157,7 @@ chunk_slot_done_locked (struct chunk_file_state *state)
       GREP_TEST_ROUTE (CHUNK_NUL_RESEARCH, state->fname);
       struct rob_slot *result = xzalloc (sizeof *result);
       pthread_mutex_unlock (&pool_mutex);
+      GREP_TEST_DELAY ("chunk_nul_research");
       chunk_search_to_slot (state, result);
       pthread_mutex_lock (&pool_mutex);
 
@@ -274,6 +276,7 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
       GREP_TEST_ROUTE (CHUNK_ENC_SEQUENTIAL, fname);
       task_reset ();
       pthread_mutex_unlock (&pool_mutex);
+      GREP_TEST_DELAY ("chunk_enc_seq");
       status = chunk_search_sequentially (state, fname);
       pthread_mutex_lock (&pool_mutex);
     }
@@ -1257,6 +1260,7 @@ stream_commit_slice_locked (struct rob_slot *slot)
                              first_lbeg);
 
       pthread_mutex_unlock (&pool_mutex);
+      GREP_TEST_DELAY ("stream_commit_slice");
       intmax_t mcnt = grepbuf (first_lbeg, slice_lim);
       bool had_enc_err = (binary_files == BINARY_BINARY_FILES
                           && !out_quiet && encoding_error_output);

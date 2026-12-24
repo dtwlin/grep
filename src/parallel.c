@@ -1068,6 +1068,7 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
   if (task->mode == CHUNK_MODE_COUNT)
     {
       struct chunk_file_state *state = task->shared_state;
+      GREP_TEST_DELAY ("chunk_early_stop");
       if (atomic_load (&state->early_stop))
         {
           *status_out = true;

@@ -505,6 +505,7 @@ walk_reopen_locked (struct walk_dir *d)
   if (0 <= fd)
     return fd;
 
+  GREP_TEST_DELAY ("walk_reopen");
   /* CHAIN[0] is D, and CHAIN[N - 1] the topmost directory to open,
      either the root or a child of the open directory BASE.  */
   struct walk_dir **chain = nullptr;
@@ -574,6 +575,7 @@ walk_dir_fd (struct walk_dir *d)
 static void
 walk_relieve_fd_pressure (struct walk_dir *keep)
 {
+  GREP_TEST_DELAY ("walk_fd_pressure");
   pthread_mutex_lock (&walk.fd_mu);
   for (struct walk_dir *d = walk.fd_list, *next; d; d = next)
     {
@@ -1410,6 +1412,7 @@ walk_run_task (struct walk_task *t)
 static void
 walk_search_deferred (struct walk_dir *d, struct walk_ent *e)
 {
+  GREP_TEST_DELAY ("walk_defer");
   bool saved_buffering = buffering_enabled;
   buffering_enabled = true;
   e->defer = false;
@@ -1595,6 +1598,7 @@ walk_help_bin_job (struct walk_bin_job *job, bool *published)
     {
       if (published && !*published)
         walk_try_publish_bin_job (job, published);
+      GREP_TEST_DELAY ("walk_bin_help");
       size_t off = atomic_fetch_add (&job->next_offset, slice);
       if (off >= job->size)
         break;

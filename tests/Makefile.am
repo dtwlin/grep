@@ -156,9 +156,9 @@ TESTS =						\
   parallel-env-limits				\
   parallel-exhaustive-gaps			\
   parallel-fault-injection			\
-  parallel-io-faults				\
   parallel-flag-pairwise			\
   parallel-gcov-branches			\
+  parallel-io-faults				\
   parallel-kwset-ac				\
   parallel-matrix				\
   parallel-multithread-cases			\

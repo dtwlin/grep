@@ -2287,7 +2287,7 @@ grep_try_fast_binary_mmap (int fd, struct stat *st, idx_t residue,
 {
   if (st->st_size < 0)
     fstat (fd, st);
-  if (!S_ISREG (st->st_mode) || st->st_size < 2 * 1024 * 1024)
+  if (!S_ISREG (st->st_mode) || st->st_size < FAST_BIN_MMAP_MIN)
     return false;
 
   if (walk_cur_task)

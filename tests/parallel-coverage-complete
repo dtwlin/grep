@@ -12,6 +12,13 @@
 
 fail=0
 
+if test -z "${PCRE_WORKS+set}"; then
+  PCRE_WORKS=0
+  if err=$(echo . | grep -Pq . 2>&1) && test -z "$err"; then
+    PCRE_WORKS=1
+  fi
+fi
+
 # Helper: compare GREP_THREADS=1 against GREP_THREADS=2,4 for stdout, stderr, and exit code.
 check_threads ()
 {
@@ -524,13 +531,15 @@ with open("big_ac_in.txt", "w") as f:
 
   # 10. System-level correctness regressions: brace quantifiers, UTF-8 quantifiers,
   #     NUL patterns, > 1 MiB pipe line growth, -I -q 96 KiB NUL check, chunk-spanning line
-  printf 'abc{defx\nabc{ghix\nghi}x\nabcd\nabccd\nabcccd\nab:ghijklmnop\ndef:]ghijklmnop\nabXghijklmnop\n' > pcre_brace.txt || framework_failure_
-  check_threads pcre_brace_nonq grep -P 'abc{def|ghi}x' pcre_brace.txt
-  check_threads pcre_brace_q02 grep -P 'abc{,2}d' pcre_brace.txt
-  check_threads pcre_brace_empty grep -P 'abc{}d' pcre_brace.txt
-  check_threads pcre_cclass_colon grep -P 'ab[[:]|def:]gh[i]jklmnop' pcre_brace.txt
-  check_threads pcre_cclass_posix grep -P 'ab[[:alpha:]]ghijklmnop' pcre_brace.txt
-  rm -f pcre_brace.txt || framework_failure_
+  if test "$PCRE_WORKS" = 1; then
+    printf 'abc{defx\nabc{ghix\nghi}x\nabcd\nabccd\nabcccd\nab:ghijklmnop\ndef:]ghijklmnop\nabXghijklmnop\n' > pcre_brace.txt || framework_failure_
+    check_threads pcre_brace_nonq grep -P 'abc{def|ghi}x' pcre_brace.txt
+    check_threads pcre_brace_q02 grep -P 'abc{,2}d' pcre_brace.txt
+    check_threads pcre_brace_empty grep -P 'abc{}d' pcre_brace.txt
+    check_threads pcre_cclass_colon grep -P 'ab[[:]|def:]gh[i]jklmnop' pcre_brace.txt
+    check_threads pcre_cclass_posix grep -P 'ab[[:alpha:]]ghijklmnop' pcre_brace.txt
+    rm -f pcre_brace.txt || framework_failure_
+  fi
 
   printf 'foo_axyz\nfoo}xyz\nabbar{b\nfoo12xyz\nfoo123xyz\nfoo{}xyz\nfooaaxyz\n' > dfa_brace.txt || framework_failure_
   check_threads ere_brace_must2 grep -E 'foo.{a|foo}xyz' dfa_brace.txt
@@ -606,14 +615,16 @@ with open("span_chunk.txt", "wb") as f:
   #     escaped ']' in [...], {,} / \{,\} interval quantifiers, sparse regular stdin
   #     at non-zero offset, -n -T stdin offset_width after small file, -C 0 encoding
   #     error in chunked file, and UTF-8 -F -i -w -o / --color quirk normalization)
-  printf 'gv}xy\ngv>xy\ngv'\''xy\nkv}xy\nkv>xy\nkv'\''xy\n' > pcre_gk_cclass.txt || framework_failure_
-  check_threads pcre_g_brace grep -P '[\g{a]*gv}[]bcdef]*xy' pcre_gk_cclass.txt
-  check_threads pcre_g_angle grep -P '[\g<a>*gv>[]bcdef]*xy' pcre_gk_cclass.txt
-  check_threads pcre_g_quote grep -P "[\g'a'*gv'[]bcdef]*xy" pcre_gk_cclass.txt
-  check_threads pcre_k_brace grep -P '[\k{a}*kv}[]bcdef]*xy' pcre_gk_cclass.txt
-  check_threads pcre_k_angle grep -P '[\k<a>*kv>[]bcdef]*xy' pcre_gk_cclass.txt
-  check_threads pcre_k_quote grep -P "[\k'a'*kv'[]bcdef]*xy" pcre_gk_cclass.txt
-  rm -f pcre_gk_cclass.txt || framework_failure_
+  if test "$PCRE_WORKS" = 1; then
+    printf 'gv}xy\ngv>xy\ngv'\''xy\nkv}xy\nkv>xy\nkv'\''xy\n' > pcre_gk_cclass.txt || framework_failure_
+    check_threads pcre_g_brace grep -P '[\g{a]*gv}[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_g_angle grep -P '[\g<a>*gv>[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_g_quote grep -P "[\g'a'*gv'[]bcdef]*xy" pcre_gk_cclass.txt
+    check_threads pcre_k_brace grep -P '[\k{a}*kv}[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_k_angle grep -P '[\k<a>*kv>[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_k_quote grep -P "[\k'a'*kv'[]bcdef]*xy" pcre_gk_cclass.txt
+    rm -f pcre_gk_cclass.txt || framework_failure_
+  fi
 
   printf 'xy\nabcdefabcdef\n' > bref_edge.txt || framework_failure_
   check_threads bref_unmatched_rparen grep -E '(abcdef)\1)|xy' bref_edge.txt
@@ -728,7 +739,7 @@ for th, out_f, err_f in [("1", "exp_sparse_out", "exp_sparse_err"), ("4", "out_s
   chmod 755 unread_slash_dir || framework_failure_
   rm -rf unread_slash_dir exp_urs_out out_urs_out exp_urs_err out_urs_err || framework_failure_
 
-  python3 -c '
+  U8_LOC="$u8_loc" python3 -c '
 import os, subprocess, tempfile, socket, struct, select
 
 with tempfile.TemporaryDirectory() as td:
@@ -751,7 +762,8 @@ with tempfile.TemporaryDirectory() as td:
             outs.append((r.stdout, r.stderr, r.returncode))
         assert outs[0] == outs[1], f"walk_bin_scan mismatch for {flag}: {outs}"
 
-    # 12b. Chunked >2 MiB file with context (-C1), invalid UTF-8 byte, and -m1 followed by second file
+    # 12b. Chunked >2 MiB file with context (-C1), invalid UTF-8 byte, and -m1/-m2 followed by second file
+    u8_loc = os.environ.get("U8_LOC", "")
     f_enc1 = os.path.join(td, "enc1.txt")
     f_enc2 = os.path.join(td, "enc2.txt")
     with open(f_enc1, "wb") as f:
@@ -760,14 +772,20 @@ with tempfile.TemporaryDirectory() as td:
         f.write(b"bad_utf8_\xff_match_target\nafter_bad\n")
     with open(f_enc2, "wb") as f:
         f.write(b"before2\nmatch_target\nafter2\n")
-    for flags in [["-C1", "-m1"], ["-C1", "-n"]]:
+    for flags in [["-C1", "-m1"], ["-C1", "-m2"], ["-C1", "-n"]]:
         outs = []
         for th in ["1", "4"]:
             env = os.environ.copy()
             env["GREP_THREADS"] = th
+            if u8_loc:
+                env["LC_ALL"] = u8_loc
             r = subprocess.run(["grep"] + flags + ["match_target", f_enc1, f_enc2], capture_output=True, env=env)
             outs.append((r.stdout, r.stderr, r.returncode))
         assert outs[0] == outs[1], f"chunk_context_enc mismatch for {flags}: {outs}"
+        if u8_loc and flags != ["-C1", "-m1"]:
+            assert outs[0][2] == 0, f"expected rc=0 for {flags}: {outs[0]}"
+            assert outs[0][1], f"expected encoding-error diagnostic on stderr for {flags}: {outs[0]}"
+            assert b"bad_utf8_" not in outs[0][0], f"expected encoding-error line omitted for {flags}: {outs[0]}"
 
     # 12c. Stream slicer >2 MiB pipe followed by second file with -C1 (group separator)
     f_pipe = os.path.join(td, "pipe_src.txt")

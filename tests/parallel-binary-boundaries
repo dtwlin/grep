@@ -140,6 +140,17 @@ mk ctxnul.txt 2558:N 2560:M 2562:M
 pl_route chunk-nul-sequential - -C2 MATCH ctxnul.txt
 mk ctxenc.txt 2559:E 2560:M
 pl_route chunk-context - -C1 MATCH ctxenc.txt
+path_prepend_ .
+utf8_loc=
+for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
+  test -n "$loc" && test "$loc" != none || continue
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [3456]) utf8_loc=$loc; break;;
+  esac
+done
+if test -n "$utf8_loc"; then
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 MATCH ctxenc.txt
+fi
 # Context options with the counting modes (ripgrep r693).
 for opts in '-c' '-l' '-L' '-q'; do
   pl_route file-chunk - -C1 $opts MATCH ctx_2_1.txt text.txt

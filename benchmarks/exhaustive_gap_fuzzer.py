@@ -573,22 +573,37 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
         for t in ("1", "4"):
             wdir = os.path.join(td, f"wdefer_{mode_flag[1]}_{t}")
             os.makedirs(os.path.join(wdir, "sub1"), exist_ok=True)
-            os.makedirs(os.path.join(wdir, "sub2"), exist_ok=True)
-            for idx in range(6):
+            # Build a multi-branch comb tree where every directory has >= 2
+            # tasks (a file + a subdir) so each registers on walk.fd_list and
+            # exceeds grep-shrunk's WALK_FD_CAP_MAX=4, forcing FD eviction and
+            # multi-hop walk_reopen_locked inside walk_search_deferred.
+            for idx in range(8):
                 sd = os.path.join(wdir, f"dir_{idx}")
-                os.makedirs(sd, exist_ok=True)
+                os.makedirs(os.path.join(sd, "child"), exist_ok=True)
                 with open(os.path.join(sd, "f.txt"), "wb") as f:
                     f.write(f"DEFER_WALK_HIT dir_{idx}\n".encode("ascii"))
-            out_inside = os.path.join(wdir, "sub2", "zz_out.txt")
+                with open(os.path.join(sd, "child", "g.txt"), "wb") as f:
+                    f.write(f"DEFER_WALK_HIT child_{idx}\n".encode("ascii"))
+            deep = os.path.join(wdir, "sub2")
+            for lvl in range(1, 7):
+                os.makedirs(deep, exist_ok=True)
+                with open(os.path.join(deep, "lvl.txt"), "wb") as f:
+                    f.write(f"DEFER_WALK_HIT lvl_{lvl}\n".encode("ascii"))
+                deep = os.path.join(deep, f"l{lvl}")
+            os.makedirs(os.path.join(deep, "leaf"), exist_ok=True)
+            with open(os.path.join(deep, "leaf", "c.txt"), "wb") as f:
+                f.write(b"DEFER_WALK_HIT leaf\n")
+            out_inside = os.path.join(deep, "zz_out.txt")
             with open(out_inside, "wb") as f:
                 f.write(b"DEFER_WALK_HIT initial_seed\n")
             if mode_flag == "-R":
-                os.symlink(os.path.join("..", "sub2", "zz_out.txt"), os.path.join(wdir, "sub1", "aa_link_to_out.txt"))
+                sub1 = os.path.join(wdir, "sub1")
+                rel_out = os.path.relpath(out_inside, sub1)
+                os.symlink(rel_out, os.path.join(sub1, "aa_link_to_out.txt"))
 
             bin_use = shrunk_grep if (shrunk_grep and t != "1") else src_grep
             env = os.environ.copy()
             env["GREP_THREADS"] = t
-            env["GREP_TEST_WALK_MAX_DIR_FDS"] = "1"
             with open(out_inside, "ab") as out_fh:
                 p = subprocess.run(
                     [bin_use, mode_flag, "-m", "1", "DEFER_WALK_HIT", "."],

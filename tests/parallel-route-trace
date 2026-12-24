@@ -82,12 +82,15 @@ pl_route quiet-mmap - -q -F needle bin.dat
 pl_route walk-bin-scan - -r -q -F needle tree s1
 exempt=
 path_prepend_ .
-case $(get-mb-cur-max en_US.UTF-8) in
-  [3456]) utf8=yes;;
-  *) utf8=no;;
-esac
-if test $utf8 = yes; then
-  PL_ENV=LC_ALL=en_US.UTF-8 pl_route chunk-enc-sequential - -C1 needle enc.txt
+utf8_loc=
+for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
+  test -n "$loc" && test "$loc" != none || continue
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [3456]) utf8_loc=$loc; break;;
+  esac
+done
+if test -n "$utf8_loc"; then
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 needle enc.txt
 else
   exempt=chunk-enc-sequential
 fi

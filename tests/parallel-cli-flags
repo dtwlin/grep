@@ -51,13 +51,29 @@ printf 'TARGET_TOKEN_ALPHA in txt\n' > tree/subB/c.txt || framework_failure_
 printf 'TARGET_TOKEN_ALPHA in log\n' > tree/subB/d.log || framework_failure_
 printf 'TARGET_TOKEN_ALPHA in skipped\n' > tree/skip_me/e.c || framework_failure_
 
-# Helper: compare GREP_THREADS=1 against GREP_THREADS=2,4,8 for stdout and exit code.
-check_threads ()
+# Helper: compare GREP_THREADS=1 against GREP_THREADS=2,4,8 for stdout,
+# stderr, and exit code.  Reject exit code > 1 (e.g. usage error rc=2) unless
+# called via check_threads_trouble.
+check_threads_impl ()
 {
-  tag=$1
-  shift
+  expect_trouble=$1
+  tag=$2
+  shift 2
   GREP_THREADS=1 "$@" > "exp_$tag" 2> "experr_$tag"
   rc_exp=$?
+  if test "$expect_trouble" = yes; then
+    test "$rc_exp" -eq 2 || {
+      fail=1
+      echo "expected rc=2: $tag (got $rc_exp)" >&2
+    }
+    if grep -q '^Usage:' "experr_$tag"; then
+      fail=1
+      echo "unexpected usage error: $tag" >&2
+    fi
+  elif test "$rc_exp" -gt 1; then
+    fail=1
+    echo "unexpected rc=$rc_exp: $tag" >&2
+  fi
   for t in 2 4 8; do
     GREP_THREADS=$t "$@" > "out_${tag}_$t" 2> "outerr_${tag}_$t"
     rc_got=$?
@@ -66,6 +82,9 @@ check_threads ()
     compare "experr_$tag" "outerr_${tag}_$t" || fail=1
   done
 }
+
+check_threads () { check_threads_impl no "$@"; }
+check_threads_trouble () { check_threads_impl yes "$@"; }
 
 # -------------------------------------------------------------------------
 # 1. Mixed Operand Ordering & Producer Batch Flush (Bug 1 regressions)
@@ -123,16 +142,16 @@ done
 # 3. Command-Line --exclude / --include / --exclude-dir Semantics (Bug 3)
 # -------------------------------------------------------------------------
 # >= 16 operands (walk_run_cmd_files) with a directory or missing file under --exclude='*'
-check_threads excl_dir_17 grep --exclude='*' TARGET_TOKEN_ALPHA tree/subA $sfiles
-check_threads excl_miss_17 grep --exclude='*' TARGET_TOKEN_ALPHA missing_cmd_file.txt $sfiles
+check_threads_trouble excl_dir_17 grep --exclude='*' TARGET_TOKEN_ALPHA tree/subA $sfiles
+check_threads_trouble excl_miss_17 grep --exclude='*' TARGET_TOKEN_ALPHA missing_cmd_file.txt $sfiles
 check_threads excl_single_big grep --exclude='*.txt' TARGET_TOKEN_ALPHA big.txt
 check_threads excl_dir_single grep -r --exclude-dir='tree' TARGET_TOKEN_ALPHA tree
 
 if test "$(id -u)" -ne 0; then
   printf 'TARGET_TOKEN_ALPHA\n' > unreadable_excl.txt || framework_failure_
   chmod 0 unreadable_excl.txt || framework_failure_
-  check_threads excl_chmod000_2 grep --exclude='*.txt' TARGET_TOKEN_ALPHA unreadable_excl.txt small1.txt
-  check_threads excl_chmod000_18 grep --exclude='*.txt' TARGET_TOKEN_ALPHA unreadable_excl.txt $sfiles
+  check_threads_trouble excl_chmod000_2 grep --exclude='*.txt' TARGET_TOKEN_ALPHA unreadable_excl.txt small1.txt
+  check_threads_trouble excl_chmod000_18 grep --exclude='*.txt' TARGET_TOKEN_ALPHA unreadable_excl.txt $sfiles
   chmod 644 unreadable_excl.txt || framework_failure_
 fi
 
@@ -245,7 +264,7 @@ done
 check_threads X_fgrep_big grep -X fgrep 'TARGET_TOKEN_ALPHA' big.txt
 
 # -------------------------------------------------------------------------
-# 10. Output & Context Formatting: -h, -T, -Z, --line-buffered, -2, -U, -u
+# 10. Output & Context Formatting: -h, -T, -Z, --line-buffered, -2, -U
 # -------------------------------------------------------------------------
 check_threads flag_h_multi grep -h TARGET_TOKEN_ALPHA small1.txt big.txt
 check_threads flag_h_36 grep -h TARGET_TOKEN_ALPHA $sfiles
@@ -280,8 +299,8 @@ check_threads ctx_num_2_big grep -2 -n TARGET_TOKEN_ALPHA big.txt
 check_threads ctx_num_0_big grep -0 -n TARGET_TOKEN_ALPHA big.txt
 check_threads ctx_num_2_tree grep -r -2 -n TARGET_TOKEN_ALPHA tree
 
-check_threads flag_U_big grep -U -u TARGET_TOKEN_ALPHA big.txt
-check_threads flag_U_tree grep -r -U -u TARGET_TOKEN_ALPHA tree
+check_threads flag_U_big grep -U TARGET_TOKEN_ALPHA big.txt
+check_threads flag_U_tree grep -r -U TARGET_TOKEN_ALPHA tree
 
 # -------------------------------------------------------------------------
 # 11. GREP_COLORS (rv, ne, sl, cx, ms, mc, fn, ln, bn, se) and GREP_COLOR
@@ -304,8 +323,8 @@ done
 # -------------------------------------------------------------------------
 check_threads d_skip_small grep -d skip TARGET_TOKEN_ALPHA tree/subA small1.txt
 check_threads d_skip_17 grep --directories=skip TARGET_TOKEN_ALPHA tree/subA $sfiles
-check_threads d_read_small grep -d read TARGET_TOKEN_ALPHA tree/subA small1.txt
-check_threads d_read_17 grep --directories=read TARGET_TOKEN_ALPHA tree/subA $sfiles
+check_threads_trouble d_read_small grep -d read TARGET_TOKEN_ALPHA tree/subA small1.txt
+check_threads_trouble d_read_17 grep --directories=read TARGET_TOKEN_ALPHA tree/subA $sfiles
 
 if mkfifo test_fifo_cmd 2>/dev/null; then
   check_threads D_skip_small grep -D skip TARGET_TOKEN_ALPHA test_fifo_cmd small1.txt

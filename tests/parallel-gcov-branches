@@ -232,13 +232,27 @@ check_vs_serial -s -F 'early_match_line' unreadable_2m.bin kw_in.txt
 chmod 600 unreadable_2m.bin
 
 # (i) chunked_fallback_enqueue on STDIN_FILENO (producer_enqueue_stdin):
-GREP_THREADS=1 grep -F 'early_match_line' - kw_in.txt < mid_nul.bin > stdin_fb1 2> stdin_err1
-rc1=$?
-GREP_THREADS=4 grep -F 'early_match_line' - kw_in.txt < mid_nul.bin > stdin_fb4 2> stdin_err4
-rc4=$?
-test "$rc1" -eq "$rc4" || fail=1
-compare stdin_fb1 stdin_fb4 || fail=1
-compare stdin_err1 stdin_err4 || fail=1
+# Early NUL (< 96 KiB) triggers chunk_mmap_file_with_sentinels fallback on
+# STDIN_FILENO; mid_nul.bin (NUL at 1.6 MiB) also exercises CHUNK_NUL_RESEARCH.
+$PERL -e '
+  open my $fh, ">", "early_nul.bin" or die;
+  my $line = ("a" x 99) . "\n";
+  for (1..100) { print $fh $line; }
+  print $fh "early_match_line\n";
+  print $fh "early_nul\0byte\n";
+  for (1..26000) { print $fh $line; }
+  print $fh "late_match_line\n";
+  close $fh;
+'
+for stdin_bin in early_nul.bin mid_nul.bin; do
+  GREP_THREADS=1 grep -F 'early_match_line' - kw_in.txt < "$stdin_bin" > stdin_fb1 2> stdin_err1
+  rc1=$?
+  GREP_THREADS=4 grep -F 'early_match_line' - kw_in.txt < "$stdin_bin" > stdin_fb4 2> stdin_err4
+  rc4=$?
+  test "$rc1" -eq "$rc4" || fail=1
+  compare stdin_fb1 stdin_fb4 || fail=1
+  compare stdin_err1 stdin_err4 || fail=1
+done
 
 # (j) retained_mmaps eviction (>8 invocations of >= 16 MiB file in one command):
 check_vs_serial -F 'needle' \

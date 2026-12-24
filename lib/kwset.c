@@ -578,7 +578,10 @@ compute_simd_byte_mask (char const *trans, uint8_t target_byte,
 
 /* The dense automaton is not built if it would need more than this
    many transitions.  */
-enum { DFA_MAX_ENTRIES = 1 << 27 };
+#ifndef KWS_DFA_MAX_ENTRIES
+# define KWS_DFA_MAX_ENTRIES (1 << 27)
+#endif
+enum { DFA_MAX_ENTRIES = KWS_DFA_MAX_ENTRIES };
 
 /* The sampling filter loads this many bytes at a time, so its q-grams
    are at most this long.  */

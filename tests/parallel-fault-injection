@@ -130,18 +130,39 @@ mmap64 (void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 EOF
 
 if ${CC:-cc} -shared -fPIC -O2 fail_mmap.c -o fail_mmap.so -ldl 2>/dev/null; then
-  # Mode 1: fail initial MAP_ANONYMOUS reservation in chunked_grep_fd
-  FAIL_MMAP_MODE=1 LD_PRELOAD=./fail_mmap.so GREP_THREADS=4 \
-    grep -F -n 'OVERFLOW_TOK' overflow_3a.txt > mmap_m1_out 2> mmap_m1_err
-  if test $? -eq 0 && test -s mmap_m1_out; then
-    GREP_THREADS=1 grep -F -n 'OVERFLOW_TOK' overflow_3a.txt > mmap_exp
-    compare mmap_exp mmap_m1_out || fail=1
-  fi
-  # Mode 2: fail second MAP_FIXED file mapping in chunked_grep_fd
-  FAIL_MMAP_MODE=2 LD_PRELOAD=./fail_mmap.so GREP_THREADS=4 \
-    grep -F -n 'OVERFLOW_TOK' overflow_3a.txt > mmap_m2_out 2> mmap_m2_err
-  if test $? -eq 0 && test -s mmap_m2_out; then
-    compare mmap_exp mmap_m2_out || fail=1
+  # Probe that LD_PRELOAD works (fails under ASan/TSan or macOS SIP).
+  if test -z "$ASAN_OPTIONS" && test -z "$TSAN_OPTIONS" \
+     && test "$(echo ok | env LD_PRELOAD=./fail_mmap.so grep ok 2>/dev/null)" = ok
+  then
+    hooks_bin="$abs_top_builddir/src/grep-hooks"
+    if test -x "$hooks_bin" \
+       && test "$(env GREP_DELAY_AT=probe "$hooks_bin" x </dev/null)" = grep-test-hooks
+    then
+      mmap_bin=$hooks_bin
+      have_route=yes
+    else
+      mmap_bin=grep
+      have_route=no
+    fi
+    GREP_THREADS=1 grep -F -n 'OVERFLOW_TOK' overflow_3a.txt > mmap_exp || fail=1
+    # Mode 1: fail initial MAP_ANONYMOUS reservation in chunked_grep_fd
+    # Mode 2: fail second MAP_FIXED file mapping in chunked_grep_fd
+    for mode in 1 2; do
+      rm -f "mmap_m${mode}.route"
+      FAIL_MMAP_MODE=$mode LD_PRELOAD=./fail_mmap.so GREP_THREADS=4 \
+        GREP_ROUTE_LOG="$PWD/mmap_m${mode}.route" \
+        "$mmap_bin" -F -n 'OVERFLOW_TOK' overflow_3a.txt \
+        > "mmap_m${mode}_out" 2> "mmap_m${mode}_err" || fail=1
+      compare mmap_exp "mmap_m${mode}_out" || fail=1
+      compare /dev/null "mmap_m${mode}_err" || fail=1
+      if test $have_route = yes; then
+        awk -F '\t' '$1 == "chunk-fallback" { f = 1 } END { exit !f }' \
+          "mmap_m${mode}.route" || {
+            echo "FAIL: FAIL_MMAP_MODE=$mode did not trigger chunk-fallback" >&2
+            fail=1
+          }
+      fi
+    done
   fi
 fi
 

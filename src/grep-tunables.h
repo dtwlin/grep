@@ -57,6 +57,30 @@ static_assert (1 <= STREAM_MAX_INFLIGHT);
 enum { CHUNK_FILE_MIN = GREP_CHUNK_FILE_MIN };
 enum { CHUNK_MIN_SIZE = GREP_CHUNK_MIN_SIZE };
 
+/* Regular files of at least FAST_BIN_MMAP_MIN bytes searched in quiet
+   fixed-string mode are scanned directly via mmap; see
+   grep_try_fast_binary_mmap.  */
+#ifndef GREP_FAST_BIN_MMAP_MIN
+# define GREP_FAST_BIN_MMAP_MIN (2 * 1024 * 1024) /* grep-shrunk: 128 KiB */
+#endif
+enum { FAST_BIN_MMAP_MIN = GREP_FAST_BIN_MMAP_MIN };
+
+/* Chunked files of at least RETAINED_MMAP_MIN bytes retain their
+   mapping across cleanup, up to MAX_RETAINED_MMAPS entries and
+   RETAINED_MMAP_BYTES_MAX bytes total; see cleanup_chunk_file_state.  */
+#ifndef GREP_MAX_RETAINED_MMAPS
+# define GREP_MAX_RETAINED_MMAPS 8        /* grep-shrunk: 3 */
+#endif
+#ifndef GREP_RETAINED_MMAP_MIN
+# define GREP_RETAINED_MMAP_MIN (16 << 20) /* grep-shrunk: 64 KiB */
+#endif
+#ifndef GREP_RETAINED_MMAP_BYTES_MAX
+# define GREP_RETAINED_MMAP_BYTES_MAX (2ULL << 30) /* grep-shrunk: 512 KiB */
+#endif
+enum { MAX_RETAINED_MMAPS = GREP_MAX_RETAINED_MMAPS };
+enum { RETAINED_MMAP_MIN = GREP_RETAINED_MMAP_MIN };
+#define RETAINED_MMAP_BYTES_MAX ((uint64_t) (GREP_RETAINED_MMAP_BYTES_MAX))
+
 /* Chunk tasks search in pieces of about this many bytes, so that the
    check for null bytes reads each piece while the search has left it in
    cache.  */
@@ -86,13 +110,16 @@ enum { PRODUCER_BATCH_SIZE = GREP_PRODUCER_BATCH_SIZE };
 
 /* A task of the recursive walker searches at most this many files.  */
 #ifndef GREP_WALK_BATCH
-# define GREP_WALK_BATCH 32               /* grep-shrunk: 2 */
+# define GREP_WALK_BATCH 32               /* grep-shrunk: 8 */
 #endif
 enum { WALK_BATCH = GREP_WALK_BATCH };
 
 /* gnulib fts reads at most this many entries of a directory at a time,
    and sorts a batch by inode number if it has more than
-   WALK_INODE_SORT_MIN entries.  */
+   WALK_INODE_SORT_MIN entries.  grep-shrunk keeps WALK_READDIR_BATCH
+   below WALK_INODE_SORT_MIN so walk_sort exercises its batch loop
+   without changing entry order relative to gnulib fts (threshold
+   10000).  */
 #ifndef GREP_WALK_READDIR_BATCH
 # define GREP_WALK_READDIR_BATCH 100000   /* grep-shrunk: 8 */
 #endif

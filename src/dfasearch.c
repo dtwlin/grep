@@ -393,6 +393,7 @@ compile_pattern_lines (struct dfa_comp *dc, char *pattern, idx_t size,
       buf = xirealloc (buf, buflen + prevlen);
       memcpy (buf + buflen, prev, prevlen);
       buflen += prevlen;
+      bufalloc = buflen ? buflen : 1;
     }
   else
     {
