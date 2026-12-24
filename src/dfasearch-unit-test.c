@@ -518,9 +518,59 @@ test_regex_shrink_and_bref_multiline (void)
   sbuf = make_search_buf (S ("foo1 foo\n"), '\n', &raw);
   char const *mptr = sbuf;
   idx_t mlen = 3;
-  bool ok = regex_shrink_to_word_boundaries (dc, 0, sbuf, sbuf + 9, sbuf,
+  bool ok = regex_shrink_to_word_boundaries (dc, 0, sbuf, sbuf + 9,
                                              sbuf + 2, &mptr, &mlen);
   check_cond ("shrink-best-bound", !ok);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+
+  /* Regression M12: when start_ptr > beg (2nd+ -w -o/--color match on a
+     line), re_match must receive size match + len - beg rather than
+     match + len - ptr so shrinking "a!" to "a" succeeds.  */
+  pat = make_pat (S ("a!|a"));
+  dc = GEAcompile (pat, 4, RE_SYNTAX_EGREP, true);
+  sbuf = make_search_buf (S ("a a!b\n"), '\n', &raw);
+  off = EGexecute (dc, sbuf, 6, &msz, sbuf);
+  check_cond ("m12-first-match", off == 0 && msz == 1);
+  off = EGexecute (dc, sbuf, 6, &msz, sbuf + 1);
+  check_cond ("m12-second-shrink", off == 2 && msz == 1);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+
+  /* Regression M13: shrinking a non-word-bounded match ("!") to a valid
+     0-byte match ("") must succeed (0 <= shorter_len), while a line with
+     no valid word-bounded 0-byte match ("abc\n") must terminate cleanly.  */
+  pat = make_pat (S ("\n!"));
+  dc = GEAcompile (pat, 2, RE_SYNTAX_EGREP, true);
+  sbuf = make_search_buf (S ("!c\n"), '\n', &raw);
+  off = EGexecute (dc, sbuf, 3, &msz, sbuf);
+  check_cond ("m13-empty-shrink-exact", off == 0 && msz == 0);
+  off = EGexecute (dc, sbuf, 3, &msz, nullptr);
+  check_cond ("m13-empty-shrink-line", off == 0 && msz == 3);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+
+  pat = make_pat (S ("a*|!"));
+  dc = GEAcompile (pat, 4, RE_SYNTAX_EGREP, true);
+  sbuf = make_search_buf (S ("!c\n"), '\n', &raw);
+  off = EGexecute (dc, sbuf, 3, &msz, sbuf);
+  check_cond ("m13-astar-bang-exact", off == 0 && msz == 0);
+  off = EGexecute (dc, sbuf, 3, &msz, nullptr);
+  check_cond ("m13-astar-bang-line", off == 0 && msz == 3);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+
+  pat = make_pat (S ("a*|a"));
+  dc = GEAcompile (pat, 4, RE_SYNTAX_EGREP, true);
+  sbuf = make_search_buf (S ("abc\n"), '\n', &raw);
+  off = EGexecute (dc, sbuf, 4, &msz, sbuf);
+  check_cond ("m13-astar-nomatch-exact", off == -1);
+  off = EGexecute (dc, sbuf, 4, &msz, nullptr);
+  check_cond ("m13-astar-nomatch-line", off == -1);
   free (raw);
   free_dfa_comp (dc);
   free (pat);

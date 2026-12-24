@@ -1,6 +1,6 @@
 #! /bin/sh
 # Regression tests for matcher prefilter, CLI option, and parallel engine
-# correctness bugs (M1-M5, M7-M11, C1, R2-C1..C3, R3-C1..C3, P1, P4-P14).
+# correctness bugs (M1-M5, M7-M13, C1, R2-C1..C3, R3-C1..C3, P1, P4-P14).
 #
 # Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 #
@@ -1013,6 +1013,70 @@ check_m10 "M11 -E dfaoptimize bang-b-B plus" 0 m11_cb.in \
   -E -- '^!\b(\Bb|c)+$' m11_cb.in
 check_m10 "M11 -E dfaoptimize bang-lt star" 0 m11_bc.in \
   -E -- '^!\<(\Bb|\<b)*c$' m11_bc.in
+
+# =========================================================================
+# M12: src/dfasearch.c regex_shrink_to_word_boundaries must pass
+#      match + len - beg (not match + len - ptr) to re_match when
+#      start_ptr > beg (2nd+ -o / --color match on a line under -w).
+# =========================================================================
+printf 'a a!b\n' > m12_a.in || framework_failure_
+printf 'a\na\n' > m12_a.exp || framework_failure_
+printf '\033[01;31m\033[Ka\033[m\033[K \033[01;31m\033[Ka\033[m\033[K!b\n' \
+  > m12_col.exp || framework_failure_
+
+check_exact "M12 -E -w -o C" 0 m12_a.exp /dev/null C \
+  -E -w -o -- 'a!|a' m12_a.in
+check_exact "M12 -E -w --color C" 0 m12_col.exp /dev/null C \
+  -E -w --color=always -- 'a!|a' m12_a.in
+check_exact "M12 -G -w -o C" 0 m12_a.exp /dev/null C \
+  -G -w -o -- 'a!\|a' m12_a.in
+for m in awk gawk posixawk; do
+  check_exact "M12 -X $m -w -o C" 0 m12_a.exp /dev/null C \
+    -X "$m" -w -o -- 'a!|a' m12_a.in
+done
+if test -n "$utf8_loc"; then
+  printf 'i i!b\n' > m12_i.in || framework_failure_
+  printf 'i\ni\n' > m12_i.exp || framework_failure_
+  check_exact "M12 -G -i -w -o utf8" 0 m12_i.exp /dev/null "$utf8_loc" \
+    -G -i -w -o -e 'i!' -e 'i' m12_i.in
+  check_exact "M12 -E -i -w -o utf8" 0 m12_i.exp /dev/null "$utf8_loc" \
+    -E -i -w -o -e 'i!' -e 'i' m12_i.in
+fi
+
+# =========================================================================
+# M13: src/dfasearch.c regex_shrink_to_word_boundaries must accept valid
+#      0-byte shrunk matches (0 <= shorter_len) under -w while still
+#      advancing and terminating when len == 0 fails word boundaries.
+# =========================================================================
+printf '!c\n' > m13_bang.in || framework_failure_
+printf 'abc\n' > m13_abc.in || framework_failure_
+
+check_exact "M13 -E -w empty alt C" 0 m13_bang.in /dev/null C \
+  -E -w -e '' -e '!' m13_bang.in
+check_exact "M13 -E -w astar alt C" 0 m13_bang.in /dev/null C \
+  -E -w -- 'a*|!' m13_bang.in
+check_exact "M13 -E -w backref empty C" 0 m13_bang.in /dev/null C \
+  -E -w -- '(z)\1|!|' m13_bang.in
+check_exact "M13 -E -w backref astar C" 0 m13_bang.in /dev/null C \
+  -E -w -- '(z)\1|!|a*' m13_bang.in
+check_exact "M13 -G -w backref empty C" 0 m13_bang.in /dev/null C \
+  -G -w -- '\(z\)\1\|!\|' m13_bang.in
+check_exact "M13 -E -w term C" 1 /dev/null /dev/null C \
+  -E -w -- 'a*|a' m13_abc.in
+check_exact "M13 -E -w backref term C" 1 /dev/null /dev/null C \
+  -E -w -- '(z)\1|a*|a' m13_abc.in
+if test -n "$utf8_loc"; then
+  check_exact "M13 -G -i -w i-empty utf8" 0 m13_bang.in /dev/null "$utf8_loc" \
+    -G -i -w -e 'i' -e '' -e '!' m13_bang.in
+  check_exact "M13 -E -w astar alt utf8" 0 m13_bang.in /dev/null "$utf8_loc" \
+    -E -w -- 'a*|!' m13_bang.in
+  check_exact "M13 -G -i -w regex utf8" 0 m13_bang.in /dev/null "$utf8_loc" \
+    -G -i -w -e 'i.' -e '' -e '!' m13_bang.in
+  check_exact "M13 -E -i -w regex utf8" 0 m13_bang.in /dev/null "$utf8_loc" \
+    -E -i -w -e 'i.' -e '' -e '!' m13_bang.in
+  check_exact "M13 -E -w term utf8" 1 /dev/null /dev/null "$utf8_loc" \
+    -E -w -- 'a*|a' m13_abc.in
+fi
 
 # =========================================================================
 # P13: -q -m N (N >= 2) must not early-exit 0 when a file has fewer than

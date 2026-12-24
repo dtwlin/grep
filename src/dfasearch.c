@@ -716,7 +716,7 @@ dfa_narrow_candidate_line (struct dfa_comp *dc, char const *buf,
 static inline _GL_ATTRIBUTE_ALWAYS_INLINE bool
 regex_shrink_to_word_boundaries (struct dfa_comp *dc, idx_t pat_idx,
                                  char const *beg, char const *end,
-                                 char const *ptr, char const *best_match,
+                                 char const *best_match,
                                  char const **match_inout, idx_t *len_inout)
 {
   char const *match = *match_inout;
@@ -724,7 +724,7 @@ regex_shrink_to_word_boundaries (struct dfa_comp *dc, idx_t pat_idx,
 
   while (match <= best_match)
     {
-      regoff_t shorter_len = 0;
+      regoff_t shorter_len = -1;
       if (!wordchar_next (match + len, end - 1)
           && !wordchar_prev (beg, match, end - 1))
         {
@@ -737,11 +737,11 @@ regex_shrink_to_word_boundaries (struct dfa_comp *dc, idx_t pat_idx,
           --len;
           dc->patterns[pat_idx].not_eol = 1;
           shorter_len = re_match (&dc->patterns[pat_idx], beg,
-                                  match + len - ptr, match - beg, &dc->regs);
+                                  match + len - beg, match - beg, &dc->regs);
           if (shorter_len < -1)
             xalloc_die ();
         }
-      if (0 < shorter_len)
+      if (0 <= shorter_len)
         len = shorter_len;
       else
         {
@@ -837,7 +837,7 @@ EGexecute (void *vdc, char const *buf, idx_t size, idx_t *match_size,
                   goto assess_pattern_match;
                 }
               if (!match_lines && match_words
-                  && regex_shrink_to_word_boundaries (dc, i, beg, end, ptr,
+                  && regex_shrink_to_word_boundaries (dc, i, beg, end,
                                                       best_match, &match,
                                                       &len))
                 goto assess_pattern_match;
