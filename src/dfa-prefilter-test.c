@@ -162,6 +162,8 @@ run_c_locale_tests (void)
   reg_syntax_t ere = RE_SYNTAX_EGREP;
   reg_syntax_t bre = RE_SYNTAX_GREP;
   reg_syntax_t awk = RE_SYNTAX_AWK;
+  reg_syntax_t gawk = RE_SYNTAX_GNU_AWK;
+  reg_syntax_t paw = RE_SYNTAX_POSIX_AWK;
 
   /* Phase 22: bracket '|' does not split; BRE '\|' splits unless limited.  */
   check_branches_2 ("p22-bracket-pipe-single", S ("[a|b]"), ere, false, false,
@@ -218,6 +220,151 @@ run_c_locale_tests (void)
                     false, false, 2, "ef", false, "ab", false);
   check_branches_2 ("p31-bre-unmatched-rparen", S ("ef.*gh\\|ab\\)cd"), bre,
                     false, false, -1, nullptr, false, nullptr, false);
+
+  /* Regression M5: under -w/-x, top-level unmatched ')' in RE_NO_BK_PARENS
+     syntaxes closes wrap_word_or_line_motif's '(', so bail out; balanced
+     '()' and escaped '\)' remain accepted.  */
+  check_branches_2 ("m5-ere-words-unmatched-rparen", S ("a)b|foo.*"), ere,
+                    false, true, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m5-awk-words-unmatched-rparen", S ("a)b|cd"), awk,
+                    false, true, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m5-gawk-words-unmatched-rparen", S ("a)b|foo.*"), gawk,
+                    false, true, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m5-paw-words-unmatched-rparen", S ("a)b|foo.*"), paw,
+                    false, true, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m5-ere-words-esc-rparen", S ("a\\)b|foo.*"), ere,
+                    false, true, 2, "a)b", false, "foo", false);
+  check_branches_2 ("m5-ere-words-balanced-paren", S ("(ab)cd|foo.*"), ere,
+                    false, true, 2, "cd", false, "foo", false);
+
+  /* Regression M2: '\n' is only an alternation separator under
+     RE_NEWLINE_ALT; awk/gawk/posixawk must bail out on multi-line input.  */
+  check_branches_2 ("m2-awk-nl-no-alt", S ("foo|qux\nbar"), awk,
+                    false, false, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m2-gawk-nl-no-alt", S ("foo|qux\nbar"), gawk,
+                    false, false, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m2-paw-nl-no-alt", S ("foo|qux\nbar"), paw,
+                    false, false, -1, nullptr, false, nullptr, false);
+  check_branches_2 ("m2-awk-vbar-only", S ("foo|bar.*"), awk,
+                    false, false, 2, "foo", true, "bar", false);
+  check_branches_2 ("m2-awk-braces-lit", S ("ab{2}cd|ef.*"), awk,
+                    false, false, 2, "ab{2}cd", true, "ef", false);
+
+  /* Regression M1: back-reference prefilter must bail out under
+     RE_NO_BK_REFS (RE_SYNTAX_AWK), while staying active for gawk/posixawk.  */
+  check_backref ("m1-awk-no-bk-refs", S ("(ab)\\1"), awk, false,
+                 false, 0, nullptr);
+  check_backref ("m1-awk-no-bk-refs-sep", S ("(a)_\\1"), awk, false,
+                 false, 0, nullptr);
+  check_backref ("m1-gawk-bk-refs", S ("(ab)\\1"), gawk, false,
+                 true, 2, nullptr);
+  check_backref ("m1-paw-bk-refs", S ("(ab)_\\1"), paw, false,
+                 true, 2, "_");
+
+  /* Syntax-bit matrix coverage: RE_LIMITED_OPS, !RE_INTERVALS,
+     RE_NO_BK_BRACES, RE_BK_PLUS_QM, escaped literals, and '\n' in
+     find_first_capture_group.  */
+  reg_syntax_t min_bre = RE_SYNTAX_POSIX_MINIMAL_BASIC;
+  reg_syntax_t min_bre_nl = min_bre | RE_NEWLINE_ALT;
+  reg_syntax_t ere_lim = ere | RE_LIMITED_OPS;
+  reg_syntax_t ere_noiv = ere & ~RE_INTERVALS;
+
+  check_branches_2 ("syn-lim-bre-nl-pq", S ("ab+cd\nef?gh"), min_bre_nl,
+                    false, false, 2, "ab+cd", true, "ef?gh", true);
+  check_branches_2 ("syn-lim-bre-nl-skip", S ("a*bc\\+d\ne*fg\\?h"),
+                    min_bre_nl, false, false, 2, "bc+d", false, "fg?h", false);
+  check_branches_2 ("syn-lim-ere-nl", S ("ab+cd|x\nef?gh"), ere_lim,
+                    false, false, 2, "ab+cd|x", true, "ef?gh", true);
+  check_branches_2 ("syn-ere-all-esc-lits",
+                    S ("a\\^b\\[c\\$d\\\\e\\(f\\)g\\|h\\?i\\{j\\}k|xyz"),
+                    ere, false, false, 2, "a^b[c$d\\e(f)g|h?i{j}k", true,
+                    "xyz", true);
+  check_branches_2 ("syn-awk-esc-braces", S ("a\\{b\\}c|d\\?e"), awk,
+                    false, false, 2, "a{b}c", true, "d?e", true);
+  check_branches_2 ("syn-bre-esc-braces", S ("ab\\{cd\\}ef\\|gh\\(i\\)jk"),
+                    bre, false, false, 2, "ab", false, "gh", false);
+  check_branches_2 ("syn-ere-meta-pq-caret", S ("^ab|+cd?ef"), ere,
+                    false, false, 2, "ab", false, "ef", false);
+
+  check_must2 ("syn-must2-lim-bre", S ("ab.*cd+ef"), min_bre, false,
+               "ab", "cd+ef");
+  check_must2 ("syn-must2-lim-ere", S ("ab.*cd|ef?gh"), ere_lim, false,
+               "ab", "cd|ef?gh");
+  check_must2 ("syn-must2-ere-pq-rbrace", S ("ab.*c+d?ef"), ere, false,
+               "ab", "ef");
+  check_must2 ("syn-must2-ere-rbrace-bail", S ("ab.*cd}ef"), ere, false,
+               "ab", nullptr);
+  check_must2 ("syn-must2-bre-esc-rbrace-bail", S ("ab.*cd\\}ef"), bre,
+               false, "ab", nullptr);
+  check_must2 ("syn-must2-bre-esc-rparen-bail", S ("ab.*cd\\)ef"), bre,
+               false, "ab", nullptr);
+
+  check_backref ("syn-bref-nl-alt", S ("(ab)\\1\ncd"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-nl-no-alt", S ("(ab)\n\\1"), gawk, false,
+                 true, 2, "\n");
+  check_backref ("syn-bref-lim-bre-ok", S ("\\(ab\\)\\1"), min_bre, false,
+                 true, 2, nullptr);
+  check_backref ("syn-bref-lim-bre-vbar", S ("\\(a\\|b\\)\\1"), min_bre,
+                 false, false, 0, nullptr);
+  check_backref ("syn-bref-lim-bre-after", S ("\\(ab\\)\\1\\+"), min_bre,
+                 false, true, 2, nullptr);
+  check_backref ("syn-bref-lim-ere-vbar", S ("(a|b)\\1"), ere_lim, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-lim-ere-after", S ("(ab)\\1+"), ere_lim, false,
+                 true, 2, nullptr);
+  check_backref ("syn-bref-noiv-after", S ("(ab)\\1{2}"), ere_noiv, false,
+                 true, 2, nullptr);
+  check_backref ("syn-bref-noiv-inside", S ("(a{2}b)\\1"), ere_noiv, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-inner-alt-ere", S ("(ab|cd)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-inner-alt-bre", S ("\\(ab\\|cd\\)\\1"), bre,
+                 false, false, 0, nullptr);
+  check_backref ("syn-bref-two-groups-ere", S ("(ab)\\1(cd)"), ere, false,
+                 true, 2, nullptr);
+  check_backref ("syn-bref-two-groups-bre", S ("\\(ab\\)\\1\\(cd\\)"), bre,
+                 false, true, 2, nullptr);
+  check_backref ("syn-bref-esc-rejects", S ("(\\+ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-qmark", S ("(\\?ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-lbrace", S ("(\\{ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-rbrace", S ("(\\}ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-lparen", S ("(\\(ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-rparen", S ("(\\)ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-vbar", S ("(\\|ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-esc-digit", S ("(\\1ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-meta-lbrace", S ("({ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-meta-rbrace", S ("(}ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-caret", S ("(ab)^\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-dollar", S ("(ab)$\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-dot", S ("(ab).\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-lbrk", S ("(ab)[x]\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-rbrk", S ("(ab)]\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-star", S ("(ab)*\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-plus", S ("(ab)+\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-qmark", S ("(ab)?\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-lbrace", S ("(ab){\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("syn-bref-sep-meta-rbrace", S ("(ab)}\\1"), ere, false,
+                 false, 0, nullptr);
   check_branches_2 ("bounds-trailing-bs", S ("ef.*gh|abc\\"), ere, false,
                     false, 2, "ef", false, "abc", false);
   check_branches_2 ("bounds-trunc-bracket", S ("ef.*gh|abc[[:"), ere, false,
@@ -452,12 +599,15 @@ run_c_locale_tests (void)
   check_line_match ("sep2-multi-hit", &bf_sep2, "xxab:cd::efab::abzz", true);
   check_line_match ("sep2-multi-miss", &bf_sep2, "xxab:ab:cd::efzz", false);
 
-  /* Exact min length, q_min > line (sep near right end), sep_len==0 overlap,
-     and high-bit byte separator.  */
+  /* Exact min length, q_min > line (sep near right end), pos - line < rem
+     (sep near left end, regression M6), sep_len==0 overlap, and high-bit
+     byte separator.  */
   struct backref_filter bf_m2s1 = { true, 2, 1, "_" };
   check_line_match ("qmin-right-hit", &bf_m2s1, "zzzzzzab_ab", true);
   check_line_match ("qmin-right-miss", &bf_m2s1, "zzzzzzab_cd", false);
   check_line_match ("qmin-right-short", &bf_m2s1, "zzzzzzab_a", false);
+  check_line_match ("m6-left-sep-hit", &bf_m2s1, "ab_abzzzzzzzz", true);
+  check_line_match ("m6-left-sep-miss", &bf_m2s1, "ab_cdzzzzzzzz", false);
   check_line_match ("exact-minlen-hit", &bf_m2s1, "ab_ab", true);
   check_line_match ("exact-minlen-miss", &bf_m2s1, "ab_ac", false);
 

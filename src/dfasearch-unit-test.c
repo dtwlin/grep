@@ -416,6 +416,77 @@ test_narrow_status_and_kwsmusts (void)
       free (pat);
     }
   eolbyte = '\n';
+
+  /* Regression M3: under -z (eolbyte == '\0'), kwsmusts_multi must not
+     extract a NUL-containing literal that can match across record ends.  */
+  eolbyte = '\0';
+  pat = make_pat (S ("foo\0bar|xyz.*"));
+  dc = GEAcompile (pat, 13, RE_SYNTAX_EGREP, false);
+  check_cond ("m3-nul-multi-no-kwset", dc->kwset == nullptr);
+  char const zdata[] = "foo\0bar\0";
+  sbuf = make_search_buf (zdata, 8, '\0', &raw);
+  idx_t msz_z = 0;
+  ptrdiff_t off_z = EGexecute (dc, sbuf, 8, &msz_z, nullptr);
+  check_cond ("m3-nul-multi-no-cross-match", off_z == -1);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+  eolbyte = '\n';
+
+  /* Regression M2: awk/gawk/posixawk do not set RE_NEWLINE_ALT, so
+     multi-line patterns must not split into exact kwsmusts_multi hits.  */
+  reg_syntax_t const awk_syns[3] = {
+    RE_SYNTAX_AWK, RE_SYNTAX_GNU_AWK, RE_SYNTAX_POSIX_AWK
+  };
+  for (int si = 0; si < 3; si++)
+    {
+      pat = make_pat (S ("foo|qux\nbar"));
+      dc = GEAcompile (pat, 11, awk_syns[si], false);
+      check_cond ("m2-awk-no-kwset", dc->kwset == nullptr);
+      sbuf = make_search_buf (S ("qux\nbar\n"), '\n', &raw);
+      idx_t msz_a = 0;
+      check_cond ("m2-awk-no-false-pos",
+                  EGexecute (dc, sbuf, 8, &msz_a, nullptr) == -1);
+      free (raw);
+      sbuf = make_search_buf (S ("foo\n"), '\n', &raw);
+      check_cond ("m2-awk-first-branch",
+                  EGexecute (dc, sbuf, 4, &msz_a, nullptr) == 0 && msz_a == 4);
+      free (raw);
+      free_dfa_comp (dc);
+      free (pat);
+    }
+
+  /* Regression M1: RE_SYNTAX_AWK sets RE_NO_BK_REFS, so '(ab)\1' matches
+     literal "ab1" even when EGexecute uses the regex path (start_ptr != 0
+     or -w in UTF-8).  */
+  suppress_dfawarn = true;
+  pat = make_pat (S ("(ab)\\1"));
+  dc = GEAcompile (pat, 6, RE_SYNTAX_AWK, true);
+  suppress_dfawarn = false;
+  check_cond ("m1-awk-bref-disabled",
+              dc->pcount >= 1 && !dc->bref_filters[dc->pcount - 1].enabled);
+  sbuf = make_search_buf (S ("ab1\n"), '\n', &raw);
+  idx_t msz_m1 = 0;
+  ptrdiff_t off_m1 = EGexecute (dc, sbuf, 4, &msz_m1, sbuf);
+  check_cond ("m1-awk-exact-ab1", off_m1 == 0 && msz_m1 == 3);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+
+  /* Regression M5: -x/-w with top-level unmatched ')' must not let
+     kwsmusts_multi reject lines matched by wrap_word_or_line_motif.  */
+  match_lines = true;
+  pat = make_pat (S ("a)b|foo.*"));
+  dc = GEAcompile (pat, 9, RE_SYNTAX_EGREP, false);
+  check_cond ("m5-x-rparen-no-kwset", dc->kwset == nullptr);
+  sbuf = make_search_buf (S ("ab\n"), '\n', &raw);
+  idx_t msz_m5 = 0;
+  check_cond ("m5-x-rparen-matches-ab",
+              EGexecute (dc, sbuf, 3, &msz_m5, nullptr) == 0 && msz_m5 == 3);
+  free (raw);
+  free_dfa_comp (dc);
+  free (pat);
+  match_lines = false;
 }
 
 static void

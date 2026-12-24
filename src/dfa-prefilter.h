@@ -90,8 +90,7 @@ backref_line_can_match (struct backref_filter const *bf, char const *line,
           char const *after = pos + bf->sep_len;
           idx_t rem = line + len - after;
           char const *q_lim = pos - bf->min_len;
-          char const *q_min = pos - rem;
-          char const *q = q_min > line ? q_min : line;
+          char const *q = (pos - line > rem) ? (pos - rem) : line;
 
           while (q <= q_lim)
             {

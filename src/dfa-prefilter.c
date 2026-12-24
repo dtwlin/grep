@@ -30,7 +30,7 @@ parse_dfa_interval (char const *p, char const *lim, reg_syntax_t syntax_bits,
 {
   if (!(syntax_bits & RE_INTERVALS))
     return false;
-  int flags = (((syntax_bits & RE_NO_BK_VBAR) ? 0 : REGEX_IV_BACKSLASH)
+  int flags = (((syntax_bits & RE_NO_BK_BRACES) ? 0 : REGEX_IV_BACKSLASH)
                | REGEX_IV_ALLOW_EMPTY_MIN | REGEX_IV_ALLOW_EMPTY_BOTH);
   return regex_parse_interval (p, lim, flags, out);
 }
@@ -40,17 +40,16 @@ is_quantifier (char const *p, char const *lim, reg_syntax_t syntax_bits)
 {
   if (p >= lim)
     return false;
-  struct regex_interval iv;
-  if (syntax_bits & RE_NO_BK_VBAR) /* ERE */
-    return (*p == '*' || *p == '+' || *p == '?'
-            || parse_dfa_interval (p, lim, syntax_bits, &iv));
-  /* BRE */
   if (*p == '*')
     return true;
-  if (lim - p >= 2 && *p == '\\')
-    return (p[1] == '+' || p[1] == '?'
-            || parse_dfa_interval (p, lim, syntax_bits, &iv));
-  return false;
+  struct regex_interval iv;
+  if (parse_dfa_interval (p, lim, syntax_bits, &iv))
+    return true;
+  if (syntax_bits & RE_LIMITED_OPS)
+    return false;
+  if (syntax_bits & RE_BK_PLUS_QM)
+    return lim - p >= 2 && *p == '\\' && (p[1] == '+' || p[1] == '?');
+  return *p == '+' || *p == '?';
 }
 
 static char const * _GL_ATTRIBUTE_PURE
@@ -59,28 +58,21 @@ skip_quantifiers (char const *p, char const *lim, reg_syntax_t syntax_bits)
   struct regex_interval iv;
   while (p < lim)
     {
-      if (syntax_bits & RE_NO_BK_VBAR) /* ERE */
-        {
-          if (*p == '*' || *p == '+' || *p == '?')
-            p++;
-          else if (parse_dfa_interval (p, lim, syntax_bits, &iv))
-            p = iv.end;
-          else
-            break;
-        }
-      else /* BRE */
-        {
-          if (*p == '*')
-            p++;
-          else if (lim - p >= 2 && *p == '\\'
-                   && (p[1] == '+' || p[1] == '?'))
-            p += 2;
-          else if (lim - p >= 2 && *p == '\\'
-                   && parse_dfa_interval (p, lim, syntax_bits, &iv))
-            p = iv.end;
-          else
-            break;
-        }
+      if (*p == '*')
+        p++;
+      else if (parse_dfa_interval (p, lim, syntax_bits, &iv))
+        p = iv.end;
+      else if (!(syntax_bits & RE_LIMITED_OPS)
+               && !(syntax_bits & RE_BK_PLUS_QM)
+               && (*p == '+' || *p == '?'))
+        p++;
+      else if (!(syntax_bits & RE_LIMITED_OPS)
+               && (syntax_bits & RE_BK_PLUS_QM)
+               && lim - p >= 2 && *p == '\\'
+               && (p[1] == '+' || p[1] == '?'))
+        p += 2;
+      else
+        break;
     }
   return p;
 }
@@ -123,7 +115,8 @@ struct branch_slice
    in *NBRANCHES_OUT, or return nullptr if RAW_PAT cannot be split cleanly.  */
 static struct branch_slice *
 split_top_level_branches (char const *raw_pat, idx_t raw_size,
-                          reg_syntax_t syntax_bits, idx_t *nbranches_out)
+                          reg_syntax_t syntax_bits, bool words_or_lines,
+                          idx_t *nbranches_out)
 {
   char const *p = raw_pat;
   char const *lim = raw_pat + raw_size;
@@ -143,7 +136,8 @@ split_top_level_branches (char const *raw_pat, idx_t raw_size,
           continue;
         }
 
-      if (*p == '\n' && paren_depth != 0)
+      if (*p == '\n'
+          && (!(syntax_bits & RE_NEWLINE_ALT) || paren_depth != 0))
         goto fail;
 
       /* Top-level branch separators.  */
@@ -152,10 +146,11 @@ split_top_level_branches (char const *raw_pat, idx_t raw_size,
           idx_t sep_len = 0;
           if (*p == '\n')
             sep_len = 1;
-          else if ((syntax_bits & RE_NO_BK_VBAR) && *p == '|')
+          else if (!(syntax_bits & RE_LIMITED_OPS)
+                   && (syntax_bits & RE_NO_BK_VBAR) && *p == '|')
             sep_len = 1;
-          else if (!(syntax_bits & RE_NO_BK_VBAR)
-                   && !(syntax_bits & RE_LIMITED_OPS)
+          else if (!(syntax_bits & RE_LIMITED_OPS)
+                   && !(syntax_bits & RE_NO_BK_VBAR)
                    && *p == '\\' && p + 1 < lim && p[1] == '|')
             sep_len = 2;
 
@@ -186,7 +181,15 @@ split_top_level_branches (char const *raw_pat, idx_t raw_size,
             }
           if (*p == ')')
             {
-              if (paren_depth > 0)
+              if (paren_depth == 0)
+                {
+                  /* Under -w/-x, wrap_word_or_line_motif encloses the
+                     pattern in (...), so a top-level ')' closes the
+                     wrapper instead of matching literally.  */
+                  if (words_or_lines)
+                    goto fail;
+                }
+              else
                 paren_depth--;
               p++;
               continue;
@@ -341,10 +344,19 @@ extract_branch_best_literal (struct branch_slice slice,
       if (*bp == '\\')
         {
           char c = bp + 1 < blim ? bp[1] : '\0';
-          char const *lit_escapes = (syntax_bits & RE_NO_BK_VBAR)
-                                    ? "^.[$()|*+?{}\\"
-                                    : "^.[$*\\";
-          if (c != '\0' && strchr (lit_escapes, c) != nullptr)
+          bool is_lit_esc
+            = (c != '\0'
+               && (c == '^' || c == '.' || c == '[' || c == '$'
+                   || c == '*' || c == '\\'
+                   || ((c == '(' || c == ')')
+                       && (syntax_bits & RE_NO_BK_PARENS))
+                   || (c == '|' && (syntax_bits & RE_NO_BK_VBAR))
+                   || ((c == '+' || c == '?')
+                       && !(syntax_bits & RE_BK_PLUS_QM))
+                   || ((c == '{' || c == '}')
+                       && (!(syntax_bits & RE_INTERVALS)
+                           || (syntax_bits & RE_NO_BK_BRACES)))));
+          if (is_lit_esc)
             {
               if (is_quantifier (bp + 2, blim, syntax_bits))
                 {
@@ -376,11 +388,14 @@ extract_branch_best_literal (struct branch_slice slice,
           continue;
         }
 
-      bool is_meta = (syntax_bits & RE_NO_BK_VBAR)
-                     ? (*bp == '^' || *bp == '$' || *bp == '.' || *bp == '*'
-                        || *bp == '+' || *bp == '?' || *bp == '{' || *bp == '}'
-                        || *bp == '|')
-                     : (*bp == '^' || *bp == '$' || *bp == '.' || *bp == '*');
+      bool is_meta
+        = (*bp == '^' || *bp == '$' || *bp == '.' || *bp == '*'
+           || ((syntax_bits & RE_NO_BK_VBAR) && !(syntax_bits & RE_LIMITED_OPS)
+               && *bp == '|')
+           || (!(syntax_bits & RE_BK_PLUS_QM) && !(syntax_bits & RE_LIMITED_OPS)
+               && (*bp == '+' || *bp == '?'))
+           || ((syntax_bits & RE_NO_BK_BRACES)
+               && (*bp == '{' || *bp == '}')));
       if (is_meta)
         {
           flush_branch_literal (best_lit, &best_len, cur_lit, &cur_len,
@@ -432,7 +447,8 @@ prefilter_branch_literals (char const *pat, idx_t size,
   *out = nullptr;
   idx_t nbranches = 0;
   struct branch_slice *slices
-    = split_top_level_branches (pat, size, syntax_bits, &nbranches);
+    = split_top_level_branches (pat, size, syntax_bits, words_or_lines,
+                                &nbranches);
   if (!slices)
     return -1;
 
@@ -478,19 +494,25 @@ prefilter_secondary_must (char const *pat, idx_t size,
                                  lim, syntax_bits);
           continue;
         }
-      bool is_meta = (*bp == '\n' || *bp == '^' || *bp == '$'
-                      || *bp == '.' || *bp == '*' || *bp == '\\'
-                      || ((syntax_bits & RE_NO_BK_VBAR)
-                          && (*bp == '|' || *bp == '+' || *bp == '?'
-                              || *bp == '{' || *bp == '}'
-                              || *bp == '(' || *bp == ')')));
+      bool is_meta
+        = (*bp == '\n' || *bp == '^' || *bp == '$'
+           || *bp == '.' || *bp == '*' || *bp == '\\'
+           || ((syntax_bits & RE_NO_BK_VBAR) && !(syntax_bits & RE_LIMITED_OPS)
+               && *bp == '|')
+           || (!(syntax_bits & RE_BK_PLUS_QM) && !(syntax_bits & RE_LIMITED_OPS)
+               && (*bp == '+' || *bp == '?'))
+           || ((syntax_bits & RE_NO_BK_BRACES) && (*bp == '{' || *bp == '}'))
+           || ((syntax_bits & RE_NO_BK_PARENS) && (*bp == '(' || *bp == ')')));
       idx_t clen = !is_meta && utf8 ? utf8_byte_run_len (bp, lim) : 1;
       if (is_meta || is_quantifier (bp + clen, lim, syntax_bits))
         {
           if (*bp == '\n'
               || ((syntax_bits & RE_NO_BK_VBAR)
-                  && (*bp == '|' || *bp == '(' || *bp == ')'
-                      || *bp == '{' || *bp == '}'))
+                  && !(syntax_bits & RE_LIMITED_OPS) && *bp == '|')
+              || ((syntax_bits & RE_NO_BK_PARENS)
+                  && (*bp == '(' || *bp == ')'))
+              || ((syntax_bits & RE_NO_BK_BRACES)
+                  && (*bp == '{' || *bp == '}'))
               || (*bp == '\\' && bp + 1 < lim
                   && (bp[1] == '|' || bp[1] == '(' || bp[1] == ')'
                       || bp[1] == '{' || bp[1] == '}')))
@@ -539,6 +561,8 @@ find_first_capture_group (char const *p, char const *lim,
                           char const **g1_start_out, char const **g1_end_out)
 {
   bool no_bk_parens = (syntax_bits & RE_NO_BK_PARENS) != 0;
+  bool no_bk_vbar = (syntax_bits & RE_NO_BK_VBAR) != 0;
+  bool limited = (syntax_bits & RE_LIMITED_OPS) != 0;
   int depth = 0;
   char const *g1_start = nullptr;
   char const *g1_end = nullptr;
@@ -550,6 +574,8 @@ find_first_capture_group (char const *p, char const *lim,
           s = skip_bracket_expr (s, lim, syntax_bits) - 1;
           continue;
         }
+      if (*s == '\n' && (syntax_bits & RE_NEWLINE_ALT))
+        return false;
       if (*s == '\\')
         {
           s++;
@@ -571,9 +597,9 @@ find_first_capture_group (char const *p, char const *lim,
                   if (depth == 0 && g1_start && !g1_end)
                     g1_end = s - 1;
                 }
-              else if (*s == '|' && depth == 0)
-                return false;
             }
+          if (!limited && !no_bk_vbar && *s == '|' && depth == 0)
+            return false;
           continue;
         }
 
@@ -593,9 +619,9 @@ find_first_capture_group (char const *p, char const *lim,
               if (depth == 0 && g1_start && !g1_end)
                 g1_end = s;
             }
-          else if (*s == '|' && depth == 0)
-            return false;
         }
+      if (!limited && no_bk_vbar && *s == '|' && depth == 0)
+        return false;
     }
 
   if (depth != 0 || !g1_start || !g1_end)
@@ -613,11 +639,13 @@ find_first_capture_group (char const *p, char const *lim,
           s++;
           if (s >= g1_end)
             break;
-          if (!no_bk_parens && (*s == '(' || *s == ')' || *s == '|'))
+          if ((!no_bk_parens && (*s == '(' || *s == ')'))
+              || (!limited && !no_bk_vbar && *s == '|'))
             return false;
           continue;
         }
-      if (no_bk_parens && (*s == '(' || *s == ')' || *s == '|'))
+      if ((no_bk_parens && (*s == '(' || *s == ')'))
+          || (!limited && no_bk_vbar && *s == '|'))
         return false;
     }
 
@@ -627,16 +655,30 @@ find_first_capture_group (char const *p, char const *lim,
 }
 
 static bool _GL_ATTRIBUTE_PURE
-is_backref_quantifier_start (char const *s, char const *lim, bool no_bk_parens)
+is_backref_quantifier_start (char const *s, char const *lim,
+                             reg_syntax_t syntax_bits)
 {
   if (s >= lim)
     return false;
   if (*s == '*')
     return true;
-  if (no_bk_parens)
-    return *s == '?' || *s == '+' || *s == '{';
-  return (*s == '\\' && lim - s >= 2
-          && (s[1] == '?' || s[1] == '+' || s[1] == '{'));
+  if (!(syntax_bits & RE_LIMITED_OPS))
+    {
+      if (syntax_bits & RE_BK_PLUS_QM)
+        {
+          if (lim - s >= 2 && *s == '\\' && (s[1] == '?' || s[1] == '+'))
+            return true;
+        }
+      else if (*s == '?' || *s == '+')
+        return true;
+    }
+  if (syntax_bits & RE_INTERVALS)
+    {
+      if (syntax_bits & RE_NO_BK_BRACES)
+        return *s == '{';
+      return lim - s >= 2 && *s == '\\' && s[1] == '{';
+    }
+  return false;
 }
 
 /* Parse an optional quantifier starting at *SP (bounded by G1_END) and
@@ -646,7 +688,9 @@ static bool
 parse_group_quantifier (char const **sp, char const *g1_end,
                         reg_syntax_t syntax_bits, idx_t *qmin_out)
 {
-  bool no_bk_parens = (syntax_bits & RE_NO_BK_PARENS) != 0;
+  bool limited = (syntax_bits & RE_LIMITED_OPS) != 0;
+  bool bk_pq = (syntax_bits & RE_BK_PLUS_QM) != 0;
+  bool no_bk_braces = (syntax_bits & RE_NO_BK_BRACES) != 0;
   char const *s = *sp;
   idx_t qmin = 1;
   bool had_quant = false;
@@ -659,22 +703,23 @@ parse_group_quantifier (char const **sp, char const *g1_end,
           had_quant = true;
           s++;
         }
-      else if (no_bk_parens && (*s == '?' || *s == '+'))
+      else if (!limited && !bk_pq && (*s == '?' || *s == '+'))
         {
           qmin = (*s == '+') ? 1 : 0;
           had_quant = true;
           s++;
         }
-      else if (!no_bk_parens && *s == '\\' && s + 1 < g1_end
+      else if (!limited && bk_pq && *s == '\\' && s + 1 < g1_end
                && (s[1] == '?' || s[1] == '+'))
         {
           qmin = (s[1] == '+') ? 1 : 0;
           had_quant = true;
           s += 2;
         }
-      else if ((no_bk_parens && *s == '{')
-               || (!no_bk_parens && *s == '\\'
-                   && s + 1 < g1_end && s[1] == '{'))
+      else if ((syntax_bits & RE_INTERVALS)
+               && ((no_bk_braces && *s == '{')
+                   || (!no_bk_braces && *s == '\\'
+                       && s + 1 < g1_end && s[1] == '{')))
         {
           struct regex_interval iv;
           if (!parse_dfa_interval (s, g1_end, syntax_bits, &iv)
@@ -685,7 +730,7 @@ parse_group_quantifier (char const **sp, char const *g1_end,
           had_quant = true;
         }
 
-      if (had_quant && is_backref_quantifier_start (s, g1_end, no_bk_parens))
+      if (had_quant && is_backref_quantifier_start (s, g1_end, syntax_bits))
         return false;
     }
 
@@ -702,6 +747,9 @@ prefilter_backref_filter (char const *pat, idx_t len,
   bf->enabled = false;
   bf->min_len = 0;
   bf->sep_len = 0;
+
+  if (syntax_bits & RE_NO_BK_REFS)
+    return;
 
   if (!utf8 && MB_CUR_MAX > 1)
     return;
@@ -788,7 +836,7 @@ prefilter_backref_filter (char const *pat, idx_t len,
   if (lim - bref < 2 || bref[0] != '\\' || bref[1] != '1')
     return;
 
-  if (is_backref_quantifier_start (bref + 2, lim, no_bk_parens))
+  if (is_backref_quantifier_start (bref + 2, lim, syntax_bits))
     return;
 
   if (bf->min_len >= 2 || (bf->sep_len >= 1 && bf->min_len >= 1))

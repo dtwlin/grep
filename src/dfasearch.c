@@ -96,6 +96,11 @@ static void
 kwsmusts_multi (struct dfa_comp *dc, char const *raw_pat, idx_t raw_size,
                 reg_syntax_t syntax_bits)
 {
+  /* Under -z (eolbyte == '\0'), a literal containing NUL would allow
+     kwsexec to match across separate NUL-terminated records.  */
+  if (eolbyte == '\0' && memchr (raw_pat, '\0', raw_size) != nullptr)
+    return;
+
   struct prefilter_branch *branches;
   ptrdiff_t nbranches
     = prefilter_branch_literals (raw_pat, raw_size, syntax_bits,
