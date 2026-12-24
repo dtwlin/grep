@@ -24,6 +24,8 @@ int grep_main (int argc, char **argv);
 #include "grep.c"
 #undef main
 
+#include <sys/wait.h>
+
 #if defined __SANITIZE_ADDRESS__
 # include <sanitizer/lsan_interface.h>
 # define LSAN_DISABLE() __lsan_disable ()
@@ -829,8 +831,11 @@ test_pattern_helpers_c (void)
 
   /* setup_ok_fold / fgrep_icase_available in C locale.  */
   setup_ok_fold ();
-  CHECK (fgrep_icase_available (S ("Hello_World_123")),
+  bool c_quirk = false;
+  CHECK (fgrep_icase_available (S ("Hello_World_123"), &c_quirk) && !c_quirk,
          "fgrep_icase_available C");
+  CHECK (fgrep_icase_available (S ("Hello_World_123"), nullptr),
+         "fgrep_icase_available C null used_quirk");
 }
 
 static void
@@ -839,20 +844,76 @@ test_pattern_helpers_utf8 (void)
   init_localeinfo (&localeinfo);
   setup_ok_fold ();
 
-  CHECK (ok_fold['i'] == 1 && ok_fold['I'] == 1, "ok_fold utf8 i/I");
-  CHECK (ok_fold['s'] == 1 && ok_fold['S'] == 1, "ok_fold utf8 s/S");
+  CHECK (ok_fold['i'] == 2 && ok_fold['I'] == 2, "ok_fold utf8 i/I == 2");
+  CHECK (ok_fold['s'] == 2 && ok_fold['S'] == 2, "ok_fold utf8 s/S == 2");
   CHECK (ok_fold['a'] == 1 && ok_fold['k'] == 1, "ok_fold utf8 ascii");
-  CHECK (fgrep_icase_available (S ("inside")), "fgrep_icase utf8 i/s");
-  CHECK (fgrep_icase_available (S ("\344\270\255")),
+  bool q = false;
+  CHECK (fgrep_icase_available (S ("inside"), &q) && q,
+         "fgrep_icase utf8 i/s sets used_quirk");
+  CHECK (fgrep_icase_available (S ("inside"), nullptr),
+         "fgrep_icase utf8 i/s null used_quirk");
+  q = false;
+  CHECK (fgrep_icase_available (S ("abc"), &q) && !q,
+         "fgrep_icase utf8 ascii no quirk");
+  q = false;
+  CHECK (fgrep_icase_available (S ("\344\270\255"), &q) && !q,
          "fgrep_icase utf8 non-folding CJK");
-  CHECK (!fgrep_icase_available (S ("\303\251")),
+  CHECK (!fgrep_icase_available (S ("\303\251"), nullptr),
          "fgrep_icase utf8 reject folding e-acute");
-  CHECK (!fgrep_icase_available (S ("\377")),
+  CHECK (!fgrep_icase_available (S ("\377"), nullptr),
          "fgrep_icase utf8 reject invalid byte");
   check_try_fgrep ("utf8-icase-is", E_MATCHER_INDEX, "inside", true, false,
                    F_MATCHER_INDEX, "inside");
   check_try_fgrep ("utf8-icase-e-acute", E_MATCHER_INDEX, "\303\251",
                    true, false, E_MATCHER_INDEX, nullptr);
+
+  /* R3-C2: multi-pattern -E -i/-G -i with UTF-8 quirk enforces all 4
+     parity guards (stray escape, -z NUL, unmatched ')' with -w/-x,
+     and -w with -o/--color).  */
+  {
+    match_icase = true;
+    n_patterns = 2;
+
+    char q1[] = "i\n\\-\n";
+    idx_t lq1 = (idx_t) (sizeof q1 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, q1, &lq1) == E_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -E -i quirk stray escape rejects");
+
+    char q2[] = "s\n\\a\n";
+    idx_t lq2 = (idx_t) (sizeof q2 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, q2, &lq2) == G_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -G -i quirk stray escape rejects");
+
+    match_lines = true;
+    char q3[] = "a)b\ni\n";
+    idx_t lq3 = (idx_t) (sizeof q3 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, q3, &lq3) == E_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -E -i -x quirk rparen rejects");
+    match_lines = false;
+
+    eolbyte = '\0';
+    char q4[] = "a\0b\ni\n";
+    idx_t lq4 = (idx_t) (sizeof q4 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, q4, &lq4) == E_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -E -i -z quirk NUL rejects");
+    eolbyte = '\n';
+
+    match_words = true;
+    only_matching = true;
+    char q5[] = "\ni\n";
+    idx_t lq5 = (idx_t) (sizeof q5 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, q5, &lq5) == E_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -E -i -w -o quirk rejects");
+    only_matching = false;
+    color_option = 1;
+    char q6[] = "foo\ns\n";
+    idx_t lq6 = (idx_t) (sizeof q6 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, q6, &lq6) == G_MATCHER_INDEX,
+           "try_fgrep R3-C2 2-pat -G -i -w --color quirk rejects");
+    color_option = 0;
+    match_words = false;
+    match_icase = false;
+  }
 
   /* R2-C1 in UTF-8: 1-pat -E -w -o rejects while 1-pat -E -w converts.  */
   {
@@ -899,14 +960,60 @@ test_pattern_helpers_utf8 (void)
       setup_ok_fold ();
       CHECK (ok_fold['i'] == -1 && ok_fold['I'] == -1,
              "ok_fold tr_TR rejects i/I");
-      CHECK (!fgrep_icase_available (S ("istanbul")),
+      CHECK (!fgrep_icase_available (S ("istanbul"), nullptr),
              "fgrep_icase tr_TR rejects i");
       check_try_fgrep ("tr-icase-i", E_MATCHER_INDEX, "istanbul", true, false,
                        E_MATCHER_INDEX, nullptr);
     }
+
   setlocale (LC_ALL, saved_loc);
   free (saved_loc);
   init_localeinfo (&localeinfo);
+}
+
+/* R3-C1: GB18030 uppercase ASCII trail bytes (e.g. \x81\x41) must be
+   rejected by fgrep_icase_charlen under -i.  Run in a forked child
+   before the parent calls mbrtoc32(), which caches is_locale_utf8()
+   for the process under GNULIB_WCHAR_SINGLE_LOCALE.  */
+static void
+test_pattern_helpers_gb18030 (void)
+{
+  fflush (stdout);
+  fflush (stderr);
+  pid_t pid = fork ();
+  CHECK (pid >= 0, "fork gb18030");
+  if (pid < 0)
+    return;
+  if (pid == 0)
+    {
+      if (setlocale (LC_ALL, "zh_CN.GB18030")
+          || setlocale (LC_ALL, "zh_CN.gb18030"))
+        {
+          init_localeinfo (&localeinfo);
+          setup_ok_fold ();
+          CHECK (!localeinfo.using_utf8 && localeinfo.multibyte,
+                 "gb18030 locale active");
+          CHECK (!fgrep_icase_available (S ("\201A"), nullptr),
+                 "fgrep_icase gb18030 rejects uppercase trail byte");
+          CHECK (!fgrep_icase_available (S ("\201a"), nullptr),
+                 "fgrep_icase gb18030 rejects lowercase trail byte");
+          CHECK (fgrep_icase_available (S ("\201@"), nullptr),
+                 "fgrep_icase gb18030 allows non-case trail byte");
+          check_try_fgrep ("gb18030-upper-trail", G_MATCHER_INDEX, "\201A",
+                           true, false, G_MATCHER_INDEX, nullptr);
+          check_try_fgrep ("gb18030-upper-trail-e", E_MATCHER_INDEX,
+                           "\201A|foo", true, false, E_MATCHER_INDEX,
+                           nullptr);
+          check_try_fgrep ("gb18030-noncase-trail", G_MATCHER_INDEX, "\201@",
+                           true, false, F_MATCHER_INDEX, "\201@");
+        }
+      fflush (stderr);
+      _exit (failures ? EXIT_FAILURE : EXIT_SUCCESS);
+    }
+  int status = 0;
+  CHECK (waitpid (pid, &status, 0) == pid
+         && WIFEXITED (status) && WEXITSTATUS (status) == 0,
+         "gb18030 child test");
 }
 
 /* 5. Pure formatting, encoding, pattern-table, color, exclude, separator,
@@ -1164,6 +1271,7 @@ main (int argc, char **argv)
 {
   if (argc == 2 && STREQ (argv[1], "--utf8"))
     {
+      test_pattern_helpers_gb18030 ();
       if ((!setlocale (LC_ALL, "en_US.UTF-8") || MB_CUR_MAX <= 1)
           && (!setlocale (LC_ALL, "C.UTF-8") || MB_CUR_MAX <= 1))
         {

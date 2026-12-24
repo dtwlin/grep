@@ -1,6 +1,6 @@
 #! /bin/sh
 # Regression tests for matcher prefilter, CLI option, and parallel engine
-# correctness bugs (M1-M5, M7-M9, C1, R2-C1..C3, P1, P4-P11).
+# correctness bugs (M1-M5, M7-M10, C1, R2-C1..C3, R3-C1..C3, P1, P4-P12).
 #
 # Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 #
@@ -29,6 +29,14 @@ for loc in en_US.UTF-8 en_US.utf8 "${LOCALE_FR_UTF8-}" C.UTF-8 C.utf8; do
   test -n "$loc" && test "$loc" != none || continue
   case $(get-mb-cur-max "$loc" 2>/dev/null) in
     [3456]) utf8_loc=$loc; break;;
+  esac
+done
+
+# Probe a GB18030 locale if available on this host.
+gb18030_loc=
+for loc in zh_CN.GB18030 zh_CN.gb18030; do
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [234]) gb18030_loc=$loc; break;;
   esac
 done
 
@@ -133,12 +141,12 @@ check_pipe_exact ()
 }
 
 # Compare GREP_THREADS=1 against GREP_THREADS=4 (and grep-shrunk if built)
-# for exact parity on stdout, stderr, and exit status.
-check_parity ()
+# for exact parity on stdout, stderr, and exit status under locale $2.
+check_parity_loc ()
 {
-  cp_tag=$1
-  shift 1
-  $pl_timeout env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+  cp_tag=$1 cp_loc=$2
+  shift 2
+  $pl_timeout env LC_ALL="$cp_loc" GREP_THREADS=1 PATH="$rel_path" \
     grep "$@" > cp_ref.out 2> cp_ref.err
   echo $? > cp_ref.rc
   for cp_bin in rel shrunk; do
@@ -150,7 +158,7 @@ check_parity ()
     else
       cp_path=$rel_path
     fi
-    $pl_timeout env LC_ALL=C GREP_THREADS=4 PATH="$cp_path" \
+    $pl_timeout env LC_ALL="$cp_loc" GREP_THREADS=4 PATH="$cp_path" \
       grep "$@" > cp_got.out 2> cp_got.err
     echo $? > cp_got.rc
     if ! compare cp_ref.rc cp_got.rc || ! compare cp_ref.out cp_got.out \
@@ -159,6 +167,13 @@ check_parity ()
       fail=1
     fi
   done
+}
+
+check_parity ()
+{
+  cp_c_tag=$1
+  shift 1
+  check_parity_loc "$cp_c_tag" C "$@"
 }
 
 # =========================================================================
@@ -669,6 +684,31 @@ if test "$have_pcre" = yes; then
       done
     fi
     rm -f p11_f.txt p11.out p11.err
+
+    # P12: format_context_matches_to_rob must still fall back to sequential
+    #      re-search when both encoding_error_output and tls_fatal_msg are set.
+    if test -n "$utf8_loc"; then
+      $PERL -e '
+        open my $fh, ">", "p12_enc.bin" or die $!;
+        binmode $fh;
+        print $fh "LINE0\n" . ("miss\n" x 30000)
+                  . "\377\376bad\n\377\376hit\nAFTER\nhit "
+                  . ("a" x 22) . "x\n" . ("miss\n" x 450000);
+        close $fh or die $!;
+      ' || framework_failure_
+
+      check_parity_loc "P12 -P --color -A1" "$utf8_loc" \
+        -P --color=always -A 1 '(*LIMIT_MATCH=100)hit|(a+)+$' p12_enc.bin
+      test "$(cat cp_ref.rc)" -eq 2 || {
+        echo "FAIL [P12 -P --color -A1]: expected rc=2" >&2
+        fail=1
+      }
+      check_parity_loc "P12 -P --color -C1" "$utf8_loc" \
+        -P --color=always -C 1 '(*LIMIT_MATCH=100)hit|(a+)+$' p12_enc.bin
+      check_parity_loc "P12 -P --color -n -A1" "$utf8_loc" \
+        -P --color=always -n -A 1 '(*LIMIT_MATCH=100)hit|(a+)+$' p12_enc.bin
+      rm -f p12_enc.bin
+    fi
   fi
   rm -f plim_probe.txt plim_probe.err
 fi
@@ -854,6 +894,143 @@ if test -n "$utf8_loc"; then
     -E -- '[[.].]foobar]|zzz' m9_rb.in
   check_exact "M9 -E utf8 backref" 0 m9_br.in /dev/null "$utf8_loc" \
     -E -- '([[.].]]a)\1' m9_br.in
+fi
+
+# =========================================================================
+# M10: lib/dfa.c reorder_tokens must handle backward follow edges to
+#      skipped nodes without leaving uninitialized slots in d->follows[].
+# =========================================================================
+printf 'abc\n' > m10_abc.in || framework_failure_
+printf '!bbc\n!bc\n' > m10_bbc.in || framework_failure_
+printf 'ab\n' > m10_ab.in || framework_failure_
+
+check_m10 ()
+{
+  m10_tag=$1 m10_rc=$2 m10_exp=$3
+  shift 3
+  for m10_pair in "rel:1" "rel:4" "shrunk:4"; do
+    m10_bin=${m10_pair%%:*}
+    m10_thr=${m10_pair#*:}
+    if test "$m10_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+      continue
+    fi
+    if test "$m10_bin" = shrunk; then
+      m10_path=$shrunk_path
+    else
+      m10_path=$rel_path
+    fi
+    $pl_timeout env MALLOC_PERTURB_=42 LC_ALL=C GREP_THREADS="$m10_thr" \
+      PATH="$m10_path" grep "$@" > ce_got.out 2> ce_got.err
+    m10_got_rc=$?
+    if test "$m10_got_rc" -ne "$m10_rc"; then
+      echo "FAIL [$m10_tag $m10_bin T=$m10_thr]: rc=$m10_got_rc expected=$m10_rc" >&2
+      cat ce_got.err >&2
+      fail=1
+      continue
+    fi
+    compare "$m10_exp" ce_got.out || {
+      echo "FAIL [$m10_tag $m10_bin T=$m10_thr]: stdout mismatch" >&2
+      fail=1
+    }
+    compare /dev/null ce_got.err || {
+      echo "FAIL [$m10_tag $m10_bin T=$m10_thr]: stderr mismatch" >&2
+      fail=1
+    }
+  done
+}
+
+check_m10 "M10 -E dollar-lt plus" 1 /dev/null -E -- '$(\<a|a)+' m10_abc.in
+check_m10 "M10 -E dollar-lt star" 0 m10_abc.in -E -- '$(\<a|a)*' m10_abc.in
+check_m10 "M10 -E bang-b-B plus c" 0 m10_bbc.in -E -- '!\b(\Bb|b)+c' m10_bbc.in
+check_m10 "M10 -E a-b-B plus" 1 /dev/null -E -- 'a\b(\Bb|b)+' m10_ab.in
+check_m10 "M10 -X gawk bang-b-B plus" 1 /dev/null \
+  -X gawk -- '!\b(\Bb|b)+' m10_ab.in
+check_m10 "M10 -X gawk bang-b-B plus c" 0 m10_bbc.in \
+  -X gawk -- '!\b(\Bb|b)+c' m10_bbc.in
+
+# =========================================================================
+# R3-C1: fgrep_icase_charlen must reject multibyte characters with uppercase
+#        ASCII trail bytes (e.g. GB18030 \201A vs \201a) under -i.
+# =========================================================================
+if test -n "$gb18030_loc"; then
+  printf '\201a\n\201A\n' > r3c1.in || framework_failure_
+  printf '\201A\n' > r3c1.exp || framework_failure_
+  printf '\201A\n' > r3c1_1.pat || framework_failure_
+  printf '\201A|foo\n' > r3c1_ealt.pat || framework_failure_
+  printf '\201A\\|foo\n' > r3c1_galt.pat || framework_failure_
+
+  check_exact "R3-C1 gb18030 -G -i" 0 r3c1.exp /dev/null "$gb18030_loc" \
+    -G -i -f r3c1_1.pat r3c1.in
+  check_exact "R3-C1 gb18030 -E -i" 0 r3c1.exp /dev/null "$gb18030_loc" \
+    -E -i -f r3c1_1.pat r3c1.in
+  check_exact "R3-C1 gb18030 -F -i" 0 r3c1.exp /dev/null "$gb18030_loc" \
+    -F -i -f r3c1_1.pat r3c1.in
+  check_exact "R3-C1 gb18030 -E -i alt" 0 r3c1.exp /dev/null "$gb18030_loc" \
+    -E -i -f r3c1_ealt.pat r3c1.in
+  check_exact "R3-C1 gb18030 -G -i alt" 0 r3c1.exp /dev/null "$gb18030_loc" \
+    -G -i -f r3c1_galt.pat r3c1.in
+fi
+
+# =========================================================================
+# R3-C2 & R3-C3: UTF-8 quirk-folded i/s patterns in multi-pattern -E/-G -i
+#                (R3-C2) and pure -F -i (R3-C3) must preserve upstream
+#                warning, unmatched ')', -z NUL, and -w -x -o/--color parity.
+# =========================================================================
+if test -n "$utf8_loc"; then
+  printf -- '-\n' > r3c2_dash.in || framework_failure_
+  printf 'a\n' > r3c2_a.in || framework_failure_
+  printf 'a)b\nab)\n' > r3c2_rp.in || framework_failure_
+  printf 'ab)\n' > r3c2_rp.exp || framework_failure_
+  printf 'a\0b\0' > r3c2_z.in || framework_failure_
+  printf 'a\0b\ni\n' > r3c2_z.pat || framework_failure_
+  printf 'i\0b\0' > r3c3_z.in || framework_failure_
+  printf 'i\0b\n' > r3c3_z.pat || framework_failure_
+  printf 'i\n' > r3c3_i.in || framework_failure_
+  printf 'i\n\n' > r3c3_inl.exp || framework_failure_
+  printf '\033[01;31m\033[Ki\n\033[m\033[K' > r3c3_icol.exp \
+    || framework_failure_
+
+  # R3-C2: multi-pattern -E -i / -G -i with i or s
+  check_exact "R3-C2 -E -i stray warn" 0 r3c2_dash.in NONEMPTY "$utf8_loc" \
+    -E -i -e 'i' -e '\-' r3c2_dash.in
+  grep -q 'stray \\ before -' ce_got.err || {
+    echo "FAIL [R3-C2 -E -i stray warn]: missing expected warning text" >&2
+    cat ce_got.err >&2
+    fail=1
+  }
+  check_exact "R3-C2 -G -i stray warn" 0 r3c2_a.in NONEMPTY "$utf8_loc" \
+    -G -i -e 's' -e '\a' r3c2_a.in
+  grep -q 'stray \\ before a' ce_got.err || {
+    echo "FAIL [R3-C2 -G -i stray warn]: missing expected warning text" >&2
+    cat ce_got.err >&2
+    fail=1
+  }
+  check_exact "R3-C2 -E -i -x rparen" 0 r3c2_rp.exp /dev/null "$utf8_loc" \
+    -E -i -x -e 'a)b' -e 'i' r3c2_rp.in
+  check_exact "R3-C2 -E -i -w rparen" 1 /dev/null /dev/null "$utf8_loc" \
+    -E -i -w -e 'a)b' -e 's' r3c2_rp.in
+  check_exact "R3-C2 -E -i -z NUL" 1 /dev/null /dev/null "$utf8_loc" \
+    -E -i -z -a -f r3c2_z.pat r3c2_z.in
+  check_exact "R3-C2 -G -i -z NUL" 1 /dev/null /dev/null "$utf8_loc" \
+    -G -i -z -a -f r3c2_z.pat r3c2_z.in
+  check_exact "R3-C2 -E -i -w -x -o empty" 0 r2c1_nl2.exp /dev/null \
+    "$utf8_loc" -E -i -w -x -o -e '' -e 'i' r2c1_nl.in
+  check_exact "R3-C2 -G -i -w -x -o foo" 0 r2c1_foonl.exp /dev/null \
+    "$utf8_loc" -G -i -w -x -o -e 'foo' -e 's' r2c1_foo.in
+  check_exact "R3-C2 -E -i -w -x --color foo" 0 r2c1_wxcol.exp /dev/null \
+    "$utf8_loc" -E -i -w -x --color=always -e 'foo' -e 'i' r2c1_foo.in
+
+  # R3-C3: pure -F -i with i or s
+  check_exact "R3-C3 -F -i -w -x -o empty" 0 r2c1_nl2.exp /dev/null \
+    "$utf8_loc" -F -i -w -x -o -e '' -e 'i' r2c1_nl.in
+  check_exact "R3-C3 -F -i -w -x -o i" 0 r3c3_inl.exp /dev/null \
+    "$utf8_loc" -F -i -w -x -o -e 'i' r3c3_i.in
+  check_exact "R3-C3 -F -i -w -x --color i" 0 r3c3_icol.exp /dev/null \
+    "$utf8_loc" -F -i -w -x --color=always -e 'i' r3c3_i.in
+  check_exact "R3-C3 -F -i -z NUL 1pat" 1 /dev/null /dev/null "$utf8_loc" \
+    -F -i -z -a -f r3c3_z.pat r3c3_z.in
+  check_exact "R3-C3 -F -i -z NUL 2pat" 1 /dev/null /dev/null "$utf8_loc" \
+    -F -i -z -a -f r3c2_z.pat r3c2_z.in
 fi
 
 # =========================================================================

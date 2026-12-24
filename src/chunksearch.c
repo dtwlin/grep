@@ -281,8 +281,7 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
     prpending (buflim);
 
   bool status = false;
-  if (!tls_fatal_msg && (0 <= out_before || 0 <= out_after)
-      && encoding_error_output)
+  if ((0 <= out_before || 0 <= out_after) && encoding_error_output)
     {
       /* After omitting a line with an encoding error, single-threaded
          grep prints context lines that depend on where its read buffers

@@ -3228,7 +3228,8 @@ contains_encoding_error (char const *pat, idx_t patlen)
 
 /* When ignoring case and (-E or -F or -G), then for each single-byte
    character I, ok_fold[I] is 1 if every case folded counterpart of I
-   is also single-byte, and is -1 otherwise.  */
+   is also single-byte, 2 if the only multibyte counterpart is a UTF-8
+   quirk handled by Fexecute (U+0131 or U+017F), and -1 otherwise.  */
 static signed char ok_fold[NCHAR];
 static void
 setup_ok_fold (void)
@@ -3254,7 +3255,10 @@ setup_ok_fold (void)
                 {
                   if ((folded[n] == 0x0131 && (i == 'i' || i == 'I'))
                       || (folded[n] == 0x017F && (i == 's' || i == 'S')))
-                    continue;
+                    {
+                      ok = 2;
+                      continue;
+                    }
                 }
               ok = -1;
               break;
@@ -3267,17 +3271,26 @@ setup_ok_fold (void)
 /* Return the number of bytes in the initial character of PAT, of size
    PATLEN, if Fcompile can handle that character.  Return -1 if
    Fcompile cannot handle it.  MBS is the multibyte conversion state.
-   PATLEN must be nonzero.  */
+   If USED_QUIRK is nonnull and the character relies on Fexecute's
+   UTF-8 quirk folding, set *USED_QUIRK to true.  PATLEN must be nonzero.  */
 
 static ptrdiff_t
-fgrep_icase_charlen (char const *pat, idx_t patlen, mbstate_t *mbs)
+fgrep_icase_charlen (char const *pat, idx_t patlen, mbstate_t *mbs,
+                     bool *used_quirk)
 {
   unsigned char pat0 = pat[0];
 
   /* If PAT starts with a single-byte character, Fcompile works if
-     every case folded counterpart is also single-byte.  */
+     every case folded counterpart is also single-byte (or a UTF-8
+     quirk handled by Fexecute).  */
   if (localeinfo.sbctowc[pat0] != WEOF)
-    return ok_fold[pat0];
+    {
+      if (ok_fold[pat0] < 0)
+        return -1;
+      if (ok_fold[pat0] == 2 && used_quirk)
+        *used_quirk = true;
+      return 1;
+    }
 
   char32_t wc;
   size_t wn = mbrtoc32 (&wc, pat, patlen, mbs);
@@ -3287,15 +3300,15 @@ fgrep_icase_charlen (char const *pat, idx_t patlen, mbstate_t *mbs)
     return -1;
 
   /* PAT starts with a multibyte character.  Fcompile works if the
-     character has no case folded counterparts and toupper translates
-     none of its encoding's bytes.  */
+     character has no case folded counterparts and neither toupper nor
+     tolower translates any of its encoding's trail bytes.  */
   char32_t folded[CASE_FOLDED_BUFSIZE];
   if (case_folded_counterparts (wc, folded))
     return -1;
   for (idx_t i = wn; 0 < --i; )
     {
       unsigned char c = pat[i];
-      if (toupper (c) != c)
+      if (toupper (c) != c || tolower (c) != c)
         return -1;
     }
   return wn;
@@ -3303,17 +3316,18 @@ fgrep_icase_charlen (char const *pat, idx_t patlen, mbstate_t *mbs)
 
 /* Return true if the -F patterns PAT, of size PATLEN, contain only
    single-byte characters that case-fold only to single-byte
-   characters, or multibyte characters not subject to case folding,
+   characters (or UTF-8 quirks handled by Fexecute, setting *USED_QUIRK
+   when nonnull), or multibyte characters not subject to case folding,
    and so can be processed by Fcompile.  */
 
 static bool
-fgrep_icase_available (char const *pat, idx_t patlen)
+fgrep_icase_available (char const *pat, idx_t patlen, bool *used_quirk)
 {
   mbstate_t mbs; mbszero (&mbs);
 
   for (idx_t i = 0; i < patlen; )
     {
-      int n = fgrep_icase_charlen (pat + i, patlen - i, &mbs);
+      int n = fgrep_icase_charlen (pat + i, patlen - i, &mbs, used_quirk);
       if (n < 0)
         return false;
       i += n;
@@ -3385,6 +3399,7 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
   idx_t n_alts = 0;
   bool saw_stray_escape = false;
   bool saw_unmatched_rparen = false;
+  bool used_utf8_quirk = false;
 
   while (len != 0)
     {
@@ -3474,7 +3489,8 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
         }
 
       ptrdiff_t clen = (match_icase
-                        ? fgrep_icase_charlen (q, len, &mb_state)
+                        ? fgrep_icase_charlen (q, len, &mb_state,
+                                               &used_utf8_quirk)
                         : mb_clen (q, len, &mb_state));
       if (clen < 0)
         goto fail;
@@ -3483,7 +3499,7 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
       len -= clen;
     }
 
-  if ((n_patterns == 1 || n_alts > 0)
+  if ((n_patterns == 1 || n_alts > 0 || used_utf8_quirk)
       && (saw_stray_escape
           || (!eolbyte && memchr (new_keys, '\0', p - new_keys) != nullptr)
           || (saw_unmatched_rparen && (match_words || match_lines))
@@ -3753,10 +3769,18 @@ compile_matcher_and_patterns (int matcher, char *keys, idx_t keycc)
          for -iF.  */
       if (matcher == F_MATCHER_INDEX)
         {
+          bool used_utf8_quirk = false;
           if (! localeinfo.multibyte
               ? n_patterns == 1 && match_words
               : (contains_encoding_error (keys, keycc)
-                 || (match_icase && !fgrep_icase_available (keys, keycc))))
+                 || (match_icase
+                     && (!fgrep_icase_available (keys, keycc, &used_utf8_quirk)
+                         || (used_utf8_quirk
+                             && ((match_words && match_lines
+                                  && (only_matching || color_option))
+                                 || (!eolbyte
+                                     && memchr (keys, '\0', keycc)
+                                        != nullptr)))))))
             {
               fgrep_to_grep_pattern (&pattern_array, &keycc);
               keys = pattern_array;
