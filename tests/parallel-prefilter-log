@@ -1,0 +1,145 @@
+#! /bin/sh
+# Verify GREP_PREFILTER_LOG extraction tracing in src/grep-hooks
+# (init_test_prefilter and grep_test_prefilter in src/grep-test-hooks.c),
+# and verify the release src/grep binary ignores GREP_PREFILTER_LOG.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin hooks || skip_ "src/grep-hooks is not built"
+
+hooks="pl_bin/hooks/grep"
+fail=0
+
+# 1. Release src/grep must ignore GREP_PREFILTER_LOG.
+env GREP_PREFILTER_LOG="$PWD/rel_pf.log" grep -E '^alpha_lit' /dev/null
+test -e rel_pf.log && {
+  echo "FAIL: release src/grep created GREP_PREFILTER_LOG" >&2
+  fail=1
+}
+
+# 2. Empty GREP_PREFILTER_LOG is a no-op; unwritable path exits with 2.
+env GREP_PREFILTER_LOG="" "$hooks" -E '^alpha_lit' /dev/null
+rc=$?
+test "$rc" -eq 1 || fail=1
+
+returns_ 2 env GREP_PREFILTER_LOG="$PWD/no_such_dir/pf.log" \
+  "$hooks" -E '^alpha_lit' /dev/null 2> bad_pf.err || fail=1
+test -s bad_pf.err || fail=1
+
+# Helper: run hooks with GREP_PREFILTER_LOG on a fresh log file and assert
+# that an exact line (KIND<TAB>PAT<TAB>FIELDS) appears in the log.
+pf_run ()
+{
+  rm -f pf.log
+  env GREP_PREFILTER_LOG="$PWD/pf.log" "$hooks" "$@" < /dev/null > /dev/null
+  pf_rc=$?
+  test "$pf_rc" -le 1 || {
+    echo "FAIL: hooks exited $pf_rc for: $*" >&2
+    fail=1
+  }
+}
+
+pf_has ()
+{
+  WANT="$1" awk 'BEGIN { want = ENVIRON["WANT"] }
+    $0 == want { f = 1 } END { exit !f }' pf.log || {
+    echo "FAIL: missing prefilter log line: [$1]" >&2
+    cat pf.log >&2
+    fail=1
+  }
+}
+
+pf_lacks_kind ()
+{
+  awk -F '\t' -v k="$1" '$1 == k { f = 1 } END { exit f }' pf.log || {
+    echo "FAIL: unexpected kind '$1' in prefilter log" >&2
+    cat pf.log >&2
+    fail=1
+  }
+}
+
+tab=$(printf '\t')
+
+# 3. DFA exact single literal with begline=1.
+pf_run -E '^alpha_lit'
+pf_has "dfa-pat${tab}^alpha_lit${tab}dm=1"
+pf_has "dfa-kws${tab}\\x0aalpha_lit${tab}exact=1"
+pf_has "dfa-done${tab}${tab}exact_matches=1 begline=1"
+
+# 4. DFA non-exact primary + secondary must2 literal.
+pf_run -E 'alpha_one.*beta_two'
+pf_has "dfa-pat${tab}alpha_one.*beta_two${tab}dm=1"
+pf_has "dfa-kws${tab}alpha_one${tab}exact=0"
+pf_has "dfa-done${tab}beta_two${tab}exact_matches=0 begline=0"
+
+# 5. DFA multi-branch kwsmusts_multi (one exact branch, one non-exact branch).
+pf_run -E 'alpha|xyzq[0-9]+'
+pf_has "dfa-pat${tab}alpha|xyzq[0-9]+${tab}dm=0"
+pf_has "dfa-kws${tab}alpha${tab}exact=1"
+pf_has "dfa-kws${tab}xyzq${tab}exact=0"
+pf_has "dfa-done${tab}${tab}exact_matches=1 begline=0"
+
+# 6. Back-reference prefilter enabled=1 and enabled=0.
+pf_run -E '([a-z]{4,})--\1'
+pf_has "backref-pat${tab}([a-z]{4,})--\\x5c1${tab}enabled=1 min_len=4 sep_len=2"
+pf_has "backref-sep${tab}--${tab}enabled=1"
+
+pf_run -E '(a|b)\1'
+pf_has "backref-pat${tab}(a|b)\\x5c1${tab}enabled=0 min_len=0 sep_len=0"
+pf_has "backref-sep${tab}${tab}enabled=0"
+
+# 7. Byte escaping (\xHH for space, tab, backslash, high byte) & long pattern.
+pat_esc=$(printf '^a b\t\\.c\377')
+pf_run -E "$pat_esc"
+pf_has "dfa-pat${tab}^a\\x20b\\x09\\x5c.c\\xff${tab}dm=1"
+
+long_pat=$(awk 'BEGIN { printf "^"; for (i = 0; i < 320; i++) printf "a"; }')
+pf_run -E "$long_pat"
+awk -F '\t' '$1 == "dfa-pat" && length($2) == 321 { f = 1 } END { exit !f }' \
+  pf.log || {
+    echo "FAIL: long pattern not logged completely" >&2
+    fail=1
+  }
+
+# 8. Closed stdin (0<&-): init_test_prefilter must relocate its fd above 2 so
+#    grep still diagnoses EBADF on "-" identically to release src/grep.
+GREP_THREADS=1 grep -E '^alpha_lit' - > closed.exp 2>&1 0<&-
+echo "rc=$?" >> closed.exp
+rm -f closed_pf.log
+GREP_THREADS=1 env GREP_PREFILTER_LOG="$PWD/closed_pf.log" \
+  "$hooks" -E '^alpha_lit' - > closed.out 2>&1 0<&-
+echo "rc=$?" >> closed.out
+sed "s,$hooks,grep," closed.out > closed.got || framework_failure_
+compare closed.exp closed.got || fail=1
+awk -F '\t' '$1 == "dfa-pat" { f = 1 } END { exit !f }' closed_pf.log || {
+  echo "FAIL: closed stdin did not log prefilter entry" >&2
+  fail=1
+}
+
+# 9. PCRE prefilter log (found=1 literal extraction and found=0 bailouts).
+if test "$PCRE_WORKS" = 1; then
+  pf_run -P 'foo_must[0-9]+'
+  pf_has "pcre-pat${tab}foo_must[0-9]+${tab}found=1"
+  pf_has "pcre-must${tab}foo_must${tab}len=8"
+
+  for bail in '(?i)foo_must' '\Qfoo_must\E' 'foo_must|bar_must'; do
+    pf_run -P "$bail"
+    awk -F '\t' '$1 == "pcre-pat" && $3 == "found=0" { f = 1 } END { exit !f }' \
+      pf.log || {
+        echo "FAIL: expected pcre-pat found=0 for $bail" >&2
+        cat pf.log >&2
+        fail=1
+      }
+    pf_lacks_kind pcre-must
+  done
+fi
+
+Exit $fail

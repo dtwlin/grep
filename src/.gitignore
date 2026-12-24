@@ -4,3 +4,9 @@
 /grep-hooks
 /grep-shrunk
 /dfa-prefilter-test
+/dfa-sentinel-test
+/dfasearch-unit-test
+/grep-helpers-test
+/kwsearch-unit-test
+/kwset-unit-test
+/pcresearch-unit-test

@@ -48,7 +48,8 @@ announcement_Cc_ = $(translation_project_), $(PACKAGE)-devel@gnu.org
 # The tight_scope test gets confused about inline functions.
 # like 'to_uchar'.
 _gl_TS_unmarked_extern_functions = \
-  main usage mb_clen to_uchar dfaerror dfawarn imbrlen
+  main usage mb_clen to_uchar dfaerror dfawarn imbrlen \
+  grep_main kwsalloc kwsincr kwswords kwsprep kwsexec kwsfree
 
 # Write base64-encoded (not hex) checksums into the announcement.
 announce_gen_args = --cksum-checksums
@@ -170,7 +171,7 @@ update-copyright-env = \
 include $(abs_top_srcdir)/dist-check.mk
 
 exclude_file_name_regexp--sc_bindtextdomain = \
-  ^(src/dfa-prefilter-test|tests/get-mb-cur-max)\.c$$
+  ^(src/.*-test|tests/get-mb-cur-max)\.c$$
 
 exclude_file_name_regexp--sc_prohibit_strcmp = /colorize-.*\.c$$
 exclude_file_name_regexp--sc_prohibit_xalloc_without_use = ^src/kwset\.c$$

@@ -20,6 +20,7 @@
 #include "regex-lex.h"
 #include "system.h"
 
+#include <stdint.h>
 #include <stdio.h>
 
 #define S(lit) (lit), (idx_t) (sizeof (lit) - 1)
@@ -39,12 +40,16 @@ exact_dup (char const *src, idx_t len)
   return p;
 }
 
+struct exp_branch
+{
+  char const *lit;
+  bool exact;
+};
+
 static void
-check_branches_2 (char const *label, char const *pat, idx_t pat_len,
+check_branches_n (char const *label, char const *pat, idx_t pat_len,
                   reg_syntax_t syn, bool utf8, bool words_or_lines,
-                  ptrdiff_t exp_n,
-                  char const *lit0, bool exact0,
-                  char const *lit1, bool exact1)
+                  ptrdiff_t exp_n, struct exp_branch const *exp)
 {
   char *buf = exact_dup (pat, pat_len);
   struct prefilter_branch *br = nullptr;
@@ -55,26 +60,36 @@ check_branches_2 (char const *label, char const *pat, idx_t pat_len,
       fprintf (stderr, "FAIL %s: n=%td, expected %td\n", label, n, exp_n);
       failures++;
     }
-  else if (n == 2)
+  else if (n > 0 && exp)
     {
-      idx_t len0 = strlen (lit0);
-      idx_t len1 = strlen (lit1);
-      if (br[0].len != len0 || memcmp (br[0].lit, lit0, len0) != 0
-          || br[0].exact != exact0
-          || br[1].len != len1 || memcmp (br[1].lit, lit1, len1) != 0
-          || br[1].exact != exact1)
+      for (ptrdiff_t i = 0; i < n; i++)
         {
-          fprintf (stderr,
-                   "FAIL %s: got (%.*s/%d, %.*s/%d), "
-                   "expected (%s/%d, %s/%d)\n",
-                   label, (int) br[0].len, br[0].lit, (int) br[0].exact,
-                   (int) br[1].len, br[1].lit, (int) br[1].exact,
-                   lit0, (int) exact0, lit1, (int) exact1);
-          failures++;
+          idx_t elen = strlen (exp[i].lit);
+          if (br[i].len != elen || memcmp (br[i].lit, exp[i].lit, elen) != 0
+              || br[i].exact != exp[i].exact)
+            {
+              fprintf (stderr,
+                       "FAIL %s[%td]: got (%.*s/%d), expected (%s/%d)\n",
+                       label, i, (int) br[i].len, br[i].lit,
+                       (int) br[i].exact, exp[i].lit, (int) exp[i].exact);
+              failures++;
+            }
         }
     }
   prefilter_branches_free (br, n > 0 ? n : 0);
   free (buf);
+}
+
+static void
+check_branches_2 (char const *label, char const *pat, idx_t pat_len,
+                  reg_syntax_t syn, bool utf8, bool words_or_lines,
+                  ptrdiff_t exp_n,
+                  char const *lit0, bool exact0,
+                  char const *lit1, bool exact1)
+{
+  struct exp_branch exp[2] = { { lit0, exact0 }, { lit1, exact1 } };
+  check_branches_n (label, pat, pat_len, syn, utf8, words_or_lines,
+                    exp_n, exp_n == 2 ? exp : nullptr);
 }
 
 static void
@@ -224,12 +239,184 @@ run_c_locale_tests (void)
   check_backref ("bre-bref-unmatched-wrap", S ("\\)\\(abcd\\)_\\1\\("),
                  bre, false, false, 0, nullptr);
 
-  /* Secondary-must extraction.  */
+  /* Multi-branch (>2 and >16 xpalloc), newline separators, empty/unclosed
+     branches, escaped literals + quantifiers, BRE/ERE groups, bracket
+     expressions, and quantifier chains.  */
+  struct exp_branch exp3[3] = {
+    { "alpha", true }, { "beta", false }, { "gamma", true }
+  };
+  check_branches_n ("multi-3", S ("alpha|beta.*x|gamma"), ere, false, false,
+                    3, exp3);
+  struct exp_branch exp_nl[3] = {
+    { "ab", true }, { "cd", true }, { "ef", false }
+  };
+  check_branches_n ("multi-nl-mix", S ("ab\ncd|ef.*g"), ere, false, false,
+                    3, exp_nl);
+  check_branches_2 ("multi-nl-2", S ("ab\ncd"), ere, false, false,
+                    2, "ab", true, "cd", true);
+  check_branches_2 ("multi-nl-in-paren", S ("(ab\ncd)|ef"), ere, false,
+                    false, -1, nullptr, false, nullptr, false);
+
+  char const pat17[] =
+    "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk|ll|mm|nn|oo|pp|qq.*";
+  struct exp_branch exp17[17] = {
+    { "aa", true }, { "bb", true }, { "cc", true }, { "dd", true },
+    { "ee", true }, { "ff", true }, { "gg", true }, { "hh", true },
+    { "ii", true }, { "jj", true }, { "kk", true }, { "ll", true },
+    { "mm", true }, { "nn", true }, { "oo", true }, { "pp", true },
+    { "qq", false }
+  };
+  check_branches_n ("multi-17-xpalloc", pat17, sizeof pat17 - 1, ere, false,
+                    false, 17, exp17);
+
+  char const pat20[] =
+    "aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk|ll|mm|nn|oo|pp|qq|rr|ss|tt.*";
+  struct exp_branch exp20[20] = {
+    { "aa", true }, { "bb", true }, { "cc", true }, { "dd", true },
+    { "ee", true }, { "ff", true }, { "gg", true }, { "hh", true },
+    { "ii", true }, { "jj", true }, { "kk", true }, { "ll", true },
+    { "mm", true }, { "nn", true }, { "oo", true }, { "pp", true },
+    { "qq", true }, { "rr", true }, { "ss", true }, { "tt", false }
+  };
+  check_branches_n ("multi-20-xpalloc", pat20, sizeof pat20 - 1, ere, false,
+                    false, 20, exp20);
+
+  check_branches_2 ("empty-pat", "", 0, ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("empty-lead-alt", S ("|ab"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("empty-trail-alt", S ("ab|"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("empty-mid-alt", S ("ab||cd"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("empty-lead-nl", S ("\nab"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("unclosed-paren", S ("(ab|cd"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("unclosed-bracket", S ("ab[cd|ef"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+  check_branches_2 ("short-second-branch", S ("ab|x"), ere, false, false,
+                    -1, nullptr, false, nullptr, false);
+
+  check_branches_2 ("ere-esc-lit", S ("a\\.b|c\\+d\\*e"), ere, false, false,
+                    2, "a.b", true, "c+d*e", true);
+  check_branches_2 ("ere-esc-lit-quant", S ("ab\\.+cd|ef\\.{1,2}gh"), ere,
+                    false, false, 2, "ab", false, "ef", false);
+  check_branches_2 ("ere-esc-nonlit", S ("ab\\w+cd|ef"), ere, false, false,
+                    2, "ab", false, "ef", true);
+  check_branches_2 ("bre-esc-lit", S ("a\\.b\\|c\\*d"), bre, false, false,
+                    2, "a.b", true, "c*d", true);
+  check_branches_2 ("bre-esc-quant", S ("ab\\**cd\\|ef\\+gh"), bre, false,
+                    false, 2, "ab", false, "gh", false);
+  check_branches_2 ("bre-group", S ("\\(foo\\)bar\\|baz"), bre, false, false,
+                    2, "bar", false, "baz", true);
+  check_branches_2 ("ere-nested-grp", S ("((a|b))cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("ere-bs-in-grp", S ("(a\\)b)cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("brk-lead-rbrack", S ("[]a|b]cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("brk-neg-rbrack", S ("[^]a|b]cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("brk-collate", S ("[[.ch.]|x]cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("brk-equiv", S ("[[=e=]|x]cd|ef"), ere, false, false,
+                    2, "cd", false, "ef", true);
+  check_branches_2 ("quant-chain-ere", S ("a+*?bcd|e{1,2}+fgh"), ere, false,
+                    false, 2, "bcd", false, "fgh", false);
+  check_branches_2 ("quant-chain-bre", S ("a\\+\\?bcd\\|e\\{1,2\\}*fgh"),
+                    bre, false, false, 2, "bcd", false, "fgh", false);
+
+  /* Secondary-must extraction (ERE, BRE, 63/64B cap, brackets, escapes).  */
   check_must2 ("must2-basic", S ("ab.*cd_efg"), ere, false, "ab", "cd_efg");
   check_must2 ("must2-substr-skip", S ("ab_cd.*cd"), ere, false, "ab_cd",
                nullptr);
   check_must2 ("must2-alt-bail", S ("ab.*(cd|ef)ghij"), ere, false, "ab",
                nullptr);
+  check_must2 ("must2-bre-basic", S ("ab.*cd_efg"), bre, false, "ab",
+               "cd_efg");
+  check_must2 ("must2-bre-brace-lit", S ("ab.*cd{a}"), bre, false, "ab",
+               "cd{a}");
+  check_must2 ("must2-bre-alt-bail", S ("ab.*cd\\|ef"), bre, false, "ab",
+               nullptr);
+  check_must2 ("must2-bre-grp-bail", S ("ab.*\\(cd\\)ef"), bre, false, "ab",
+               nullptr);
+  check_must2 ("must2-bre-dot-iv", S ("ab.*.\\{1,2\\}cd"), bre, false, "ab",
+               "cd");
+  check_must2 ("must2-bre-iv-bail", S ("ab.*\\{cd"), bre, false, "ab",
+               nullptr);
+  check_must2 ("must2-bre-char-iv", S ("ab.*x\\{1,2\\}cd_ef"), bre, false,
+               "ab", "cd_ef");
+  check_must2 ("must2-bracket-quant", S ("ab[[:alpha:]]+cd_ef"), ere, false,
+               "ab", "cd_ef");
+  check_must2 ("must2-esc-quant", S ("ab\\w+cd_ef"), ere, false, "ab",
+               "cd_ef");
+  check_must2 ("must2-nl-bail", S ("ab.*cd\nef_gh"), ere, false, "ab",
+               nullptr);
+  check_must2 ("must2-len1-skip", S ("ab.*x.*y"), ere, false, "ab", nullptr);
+
+  char pat63[80];
+  char exp63[64];
+  memset (exp63, 'z', 63);
+  exp63[63] = '\0';
+  memcpy (pat63, "ab.*", 4);
+  memcpy (pat63 + 4, exp63, 63);
+  check_must2 ("must2-cap-63", pat63, 67, ere, false, "ab", exp63);
+  memset (pat63 + 4, 'z', 70);
+  check_must2 ("must2-cap-70-trunc63", pat63, 74, ere, false, "ab", exp63);
+
+  /* Back-reference filter: chained quantifiers, quantified \1, anchors,
+     separator & min_len bounds, and BRE quantifiers.  */
+  check_backref ("bref-chain-ere", S ("(a+?)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-chain-iv", S ("(a{2}{3})\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-chain-bre", S ("\\(a\\+\\?\\)\\1"), bre, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-star", S ("(abcd)\\1*"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-qmark", S ("(abcd)\\1?"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-plus", S ("(abcd)\\1+"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-iv", S ("(abcd)\\1{1,2}"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-bre-star", S ("\\(abcd\\)\\1*"), bre, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-bre-qmark", S ("\\(abcd\\)\\1\\?"), bre, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-bre-plus", S ("\\(abcd\\)\\1\\+"), bre, false,
+                 false, 0, nullptr);
+  check_backref ("bref-q1-bre-iv", S ("\\(abcd\\)\\1\\{1,2\\}"), bre, false,
+                 false, 0, nullptr);
+  check_backref ("bref-anchor-b", S ("(\\b[a-z]{4}\\b)_\\1"), ere, false,
+                 true, 4, "_");
+  check_backref ("bref-anchor-caret", S ("(^ab$)_\\1"), ere, false,
+                 true, 2, "_");
+  check_backref ("bref-anchor-angle", S ("(\\<ab\\>)_\\1"), ere, false,
+                 true, 2, "_");
+  check_backref ("bref-anchor-buf", S ("(\\`ab\\')_\\1"), ere, false,
+                 true, 2, "_");
+  check_backref ("bref-anchor-B", S ("(\\Bab)_\\1"), ere, false,
+                 true, 2, "_");
+  check_backref ("bref-min1-sep0", S ("(a)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-min1-sep1", S ("(a)_\\1"), ere, false,
+                 true, 1, "_");
+  check_backref ("bref-min1-sep8", S ("(a)12345678\\1"), ere, false,
+                 true, 1, "12345678");
+  check_backref ("bref-min1-sep9", S ("(a)123456789\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-min0-sep1", S ("(a*)_\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("bref-bre-iv", S ("\\(a\\{2,4\\}\\)_\\1"), bre, false,
+                 true, 2, "_");
+  check_backref ("bref-bre-plus", S ("\\(a\\+\\)::\\1"), bre, false,
+                 true, 1, "::");
+  check_backref ("bref-bre-qmark", S ("\\(a\\?b\\)_\\1"), bre, false,
+                 true, 1, "_");
+  check_backref ("bref-bre-alt", S ("\\(ab\\)\\|cd\\1"), bre, false,
+                 false, 0, nullptr);
 
   /* P-01 style back-reference filter and line matcher.  */
   char const p01[] = "\\b([a-z]{4,})_\\1\\b";
@@ -262,12 +449,43 @@ run_c_locale_tests (void)
   free (sep2_buf);
   check_line_match ("sep2-hit", &bf_sep2, "xxab:ab::abzz", true);
   check_line_match ("sep2-miss", &bf_sep2, "xxab:ab:cdzz", false);
+  check_line_match ("sep2-multi-hit", &bf_sep2, "xxab:cd::efab::abzz", true);
+  check_line_match ("sep2-multi-miss", &bf_sep2, "xxab:ab:cd::efzz", false);
+
+  /* Exact min length, q_min > line (sep near right end), sep_len==0 overlap,
+     and high-bit byte separator.  */
+  struct backref_filter bf_m2s1 = { true, 2, 1, "_" };
+  check_line_match ("qmin-right-hit", &bf_m2s1, "zzzzzzab_ab", true);
+  check_line_match ("qmin-right-miss", &bf_m2s1, "zzzzzzab_cd", false);
+  check_line_match ("qmin-right-short", &bf_m2s1, "zzzzzzab_a", false);
+  check_line_match ("exact-minlen-hit", &bf_m2s1, "ab_ab", true);
+  check_line_match ("exact-minlen-miss", &bf_m2s1, "ab_ac", false);
+
+  struct backref_filter bf_m3s0 = { true, 3, 0, "" };
+  check_line_match ("nosep-exact-hit", &bf_m3s0, "abcabc", true);
+  check_line_match ("nosep-exact-miss", &bf_m3s0, "abcabd", false);
+  check_line_match ("nosep-overlap-miss", &bf_m3s0, "abcababc", false);
+  check_line_match ("nosep-aaa-hit", &bf_m3s0, "aaaaaa", true);
+
+  struct backref_filter bf_m2s0 = { true, 2, 0, "" };
+  check_line_match ("nosep-overlap-hit", &bf_m2s0, "xababaabax", true);
+
+  struct backref_filter bf_hi = { true, 2, 1, "\376" };
+  check_line_match ("hibyte-sep-hit", &bf_hi, "x\375a\376\375ay", true);
+  check_line_match ("hibyte-sep-miss", &bf_hi, "x\375a\376\375by", false);
 }
 
 static void
 run_utf8_tests (void)
 {
   reg_syntax_t ere = RE_SYNTAX_EGREP;
+
+  /* Plain UTF-8 literal runs across branches.  */
+  check_branches_2 ("utf8-plain-runs", S ("caf\303\251|th\303\251"),
+                    ere, true, false, 2, "caf\303\251", true,
+                    "th\303\251", true);
+  check_branches_2 ("utf8-euro-run", S ("a\342\202\254b|cd.*e"),
+                    ere, true, false, 2, "a\342\202\254b", true, "cd", false);
 
   /* Phase 27: quantified multibyte U+20AC '*' and U+00E9 '?' add no lead
      bytes.  */
@@ -307,11 +525,29 @@ run_regex_lex_c_tests (void)
     }
   free (b1);
 
+  char *b2 = exact_dup (S ("\303\251\360\237\230\200\177\000"));
+  char *b3 = exact_dup (S ("\342\202"));
+  char *b4 = exact_dup (S ("\200\200a"));
+  if (utf8_byte_run_len (b2, b2 + 8) != 2
+      || utf8_byte_run_len (b2 + 2, b2 + 8) != 4
+      || utf8_byte_run_len (b2 + 6, b2 + 8) != 1
+      || utf8_byte_run_len (b2 + 7, b2 + 8) != 1
+      || utf8_byte_run_len (b3, b3 + 2) != 2
+      || utf8_byte_run_len (b4, b4 + 3) != 2)
+    {
+      fprintf (stderr, "FAIL lex-utf8-run-ext\n");
+      failures++;
+    }
+  free (b2);
+  free (b3);
+  free (b4);
+
   struct regex_interval iv;
   char *iv1 = exact_dup (S ("{,3}tail"));
   if (!regex_parse_interval (iv1, iv1 + 8, REGEX_IV_ALLOW_EMPTY_MIN, &iv)
       || iv.min_rep != 0 || !iv.has_comma || iv.end != iv1 + 4
-      || regex_parse_interval (iv1, iv1 + 8, 0, &iv))
+      || regex_parse_interval (iv1, iv1 + 8, 0, &iv)
+      || regex_parse_interval (iv1, iv1 + 8, REGEX_IV_ALLOW_EMPTY_BOTH, &iv))
     {
       fprintf (stderr, "FAIL lex-iv-empty-min\n");
       failures++;
@@ -319,7 +555,9 @@ run_regex_lex_c_tests (void)
   free (iv1);
 
   char *iv2 = exact_dup (S ("{,}"));
-  if (regex_parse_interval (iv2, iv2 + 3, REGEX_IV_ALLOW_EMPTY_MIN, &iv)
+  if (regex_parse_interval (iv2, iv2 + 3, 0, &iv)
+      || regex_parse_interval (iv2, iv2 + 3, REGEX_IV_ALLOW_EMPTY_MIN, &iv)
+      || !regex_parse_interval (iv2, iv2 + 3, REGEX_IV_ALLOW_EMPTY_BOTH, &iv)
       || !regex_parse_interval (iv2, iv2 + 3,
                                 REGEX_IV_ALLOW_EMPTY_MIN
                                 | REGEX_IV_ALLOW_EMPTY_BOTH, &iv)
@@ -332,7 +570,8 @@ run_regex_lex_c_tests (void)
 
   char *iv3 = exact_dup (S ("\\{12,34\\}z"));
   if (!regex_parse_interval (iv3, iv3 + 10, REGEX_IV_BACKSLASH, &iv)
-      || iv.min_rep != 12 || !iv.has_comma || iv.end != iv3 + 9)
+      || iv.min_rep != 12 || !iv.has_comma || iv.end != iv3 + 9
+      || regex_parse_interval (iv3, iv3 + 10, 0, &iv))
     {
       fprintf (stderr, "FAIL lex-iv-backslash\n");
       failures++;
@@ -347,17 +586,100 @@ run_regex_lex_c_tests (void)
     }
   free (iv4);
 
+  /* Exact IDX_MAX and IDX_MAX + 1 (triggers ckd_add overflow).  */
+  char iv_max_str[64];
+  int iv_max_len = snprintf (iv_max_str, sizeof iv_max_str, "{%ju}",
+                             (uintmax_t) IDX_MAX);
+  char *iv_max = exact_dup (iv_max_str, iv_max_len);
+  if (!regex_parse_interval (iv_max, iv_max + iv_max_len, 0, &iv)
+      || iv.min_rep != IDX_MAX || iv.has_comma)
+    {
+      fprintf (stderr, "FAIL lex-iv-idxmax\n");
+      failures++;
+    }
+  free (iv_max);
+
+  int iv_ov_len = snprintf (iv_max_str, sizeof iv_max_str, "{%ju}",
+                            (uintmax_t) IDX_MAX + 1);
+  char *iv_ov = exact_dup (iv_max_str, iv_ov_len);
+  if (!regex_parse_interval (iv_ov, iv_ov + iv_ov_len, 0, &iv)
+      || iv.min_rep != IDX_MAX)
+    {
+      fprintf (stderr, "FAIL lex-iv-ckd-add-overflow\n");
+      failures++;
+    }
+  free (iv_ov);
+
+  /* Valid & invalid interval syntax cases under all flag modes.  */
+  char *iv_ok0 = exact_dup (S ("{0}"));
+  char *iv_ok1 = exact_dup (S ("{5,}"));
+  char *iv_ok2 = exact_dup (S ("{5,2}"));
+  char *iv_b0 = exact_dup (S ("{}"));
+  char *iv_b1 = exact_dup (S ("{a}"));
+  char *iv_b2 = exact_dup (S ("{1,a}"));
+  char *iv_b3 = exact_dup (S ("{1,2"));
+  char *iv_b4 = exact_dup (S ("\\{1,2}"));
+  char *iv_b5 = exact_dup (S ("\\{1"));
+  char *iv_b6 = exact_dup (S ("\\"));
+  int all_iv = REGEX_IV_ALLOW_EMPTY_MIN | REGEX_IV_ALLOW_EMPTY_BOTH;
+  if (!regex_parse_interval (iv_ok0, iv_ok0 + 3, 0, &iv)
+      || iv.min_rep != 0 || iv.has_comma
+      || !regex_parse_interval (iv_ok1, iv_ok1 + 4, 0, &iv)
+      || iv.min_rep != 5 || !iv.has_comma
+      || !regex_parse_interval (iv_ok2, iv_ok2 + 5, 0, &iv)
+      || iv.min_rep != 5 || !iv.has_comma
+      || regex_parse_interval (iv_b0, iv_b0 + 2, all_iv, &iv)
+      || regex_parse_interval (iv_b1, iv_b1 + 3, all_iv, &iv)
+      || regex_parse_interval (iv_b2, iv_b2 + 5, all_iv, &iv)
+      || regex_parse_interval (iv_b3, iv_b3 + 4, all_iv, &iv)
+      || regex_parse_interval (iv_b4, iv_b4 + 6, REGEX_IV_BACKSLASH, &iv)
+      || regex_parse_interval (iv_b5, iv_b5 + 3, REGEX_IV_BACKSLASH, &iv)
+      || regex_parse_interval (iv_b6, iv_b6 + 1, REGEX_IV_BACKSLASH, &iv)
+      || regex_parse_interval (iv_b6, iv_b6, 0, &iv))
+    {
+      fprintf (stderr, "FAIL lex-iv-matrix\n");
+      failures++;
+    }
+  free (iv_ok0);
+  free (iv_ok1);
+  free (iv_ok2);
+  free (iv_b0);
+  free (iv_b1);
+  free (iv_b2);
+  free (iv_b3);
+  free (iv_b4);
+  free (iv_b5);
+  free (iv_b6);
+
   char *cc1 = exact_dup (S ("[:alpha:]]"));
   char *cc2 = exact_dup (S ("[:unclosed]"));
+  char *cc3 = exact_dup (S ("[.ch.]]"));
+  char *cc4 = exact_dup (S ("[=e=]]"));
+  char *cc5 = exact_dup (S ("[::]"));
+  char *cc6 = exact_dup (S ("[:]"));
+  char *cc7 = exact_dup (S ("[.a"));
+  char *cc8 = exact_dup (S ("[a]"));
   if (regex_bracket_class_end (cc1, cc1 + 10) != cc1 + 9
       || regex_bracket_class_end (cc2, cc2 + 11) != nullptr
-      || regex_bracket_class_end (cc1, cc1 + 1) != nullptr)
+      || regex_bracket_class_end (cc1, cc1 + 1) != nullptr
+      || regex_bracket_class_end (cc3, cc3 + 7) != cc3 + 6
+      || regex_bracket_class_end (cc4, cc4 + 6) != cc4 + 5
+      || regex_bracket_class_end (cc5, cc5 + 4) != cc5 + 4
+      || regex_bracket_class_end (cc6, cc6 + 3) != nullptr
+      || regex_bracket_class_end (cc7, cc7 + 3) != nullptr
+      || regex_bracket_class_end (cc8, cc8 + 3) != nullptr)
     {
       fprintf (stderr, "FAIL lex-bracket-class\n");
       failures++;
     }
   free (cc1);
   free (cc2);
+  free (cc3);
+  free (cc4);
+  free (cc5);
+  free (cc6);
+  free (cc7);
+  free (cc8);
 }
 
 static void
@@ -366,9 +688,21 @@ run_regex_lex_utf8_tests (void)
   char *u1 = exact_dup (S ("\342\202\254"));
   char *u2 = exact_dup (S ("\200"));
   char *u3 = exact_dup (S ("\342\202"));
+  char *u4 = exact_dup (S ("\000"));
+  char *u5 = exact_dup (S ("\303\251"));
+  char *u6 = exact_dup (S ("\360\237\230\200"));
+  char *u7 = exact_dup (S ("\300\257"));
+  char *u8 = exact_dup (S ("\355\240\200"));
+  char *u9 = exact_dup (S ("\364\220\200\200"));
   if (utf8_char_len (u1, u1 + 3) != 3
       || utf8_char_len (u2, u2 + 1) != (size_t) -1
-      || utf8_char_len (u3, u3 + 2) != (size_t) -2)
+      || utf8_char_len (u3, u3 + 2) != (size_t) -2
+      || utf8_char_len (u4, u4 + 1) != 0
+      || utf8_char_len (u5, u5 + 2) != 2
+      || utf8_char_len (u6, u6 + 4) != 4
+      || utf8_char_len (u7, u7 + 2) != (size_t) -1
+      || utf8_char_len (u8, u8 + 3) != (size_t) -1
+      || utf8_char_len (u9, u9 + 4) != (size_t) -1)
     {
       fprintf (stderr, "FAIL lex-utf8-char-len\n");
       failures++;
@@ -376,6 +710,12 @@ run_regex_lex_utf8_tests (void)
   free (u1);
   free (u2);
   free (u3);
+  free (u4);
+  free (u5);
+  free (u6);
+  free (u7);
+  free (u8);
+  free (u9);
 }
 
 int

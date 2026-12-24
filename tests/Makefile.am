@@ -97,7 +97,9 @@ TESTS =						\
   dfa-infloop					\
   dfa-invalid-utf8				\
   dfa-prefilter-unit				\
+  dfa-sentinel-unit				\
   dfaexec-multibyte				\
+  dfasearch-unit				\
   empty						\
   empty-line					\
   empty-line-mb					\
@@ -119,6 +121,7 @@ TESTS =						\
   grep-dev-null					\
   grep-dev-null-out				\
   grep-dir					\
+  grep-helpers-unit				\
   hangul-syllable				\
   hash-collision-perf				\
   help-version					\
@@ -129,7 +132,9 @@ TESTS =						\
   initial-tab					\
   invalid-multibyte-infloop			\
   khadafy					\
+  kwsearch-unit					\
   kwset-abuse					\
+  kwset-unit					\
   long-line-vs-2GiB-read			\
   long-pattern-perf				\
   many-regex-performance			\
@@ -163,6 +168,7 @@ TESTS =						\
   parallel-matrix				\
   parallel-multithread-cases			\
   parallel-pcre-must				\
+  parallel-prefilter-log			\
   parallel-refactor				\
   parallel-route-trace				\
   parallel-sched-fuzz				\
@@ -187,6 +193,7 @@ TESTS =						\
   pcre-w					\
   pcre-wx-backref				\
   pcre-z					\
+  pcresearch-unit				\
   posix-bracket					\
   prefix-of-multibyte				\
   proc						\

@@ -47,7 +47,12 @@ noinst_HEADERS = dfa-prefilter.h grep.h grep-test-hooks.h grep-tunables.h \
 # work runs often, and recruits and splits eagerly.  Only
 # -DGREP_TEST_HOOKS enables the hooks; the installed grep is built
 # without it and compiles them away.
-check_PROGRAMS = grep-hooks grep-shrunk dfa-prefilter-test
+check_PROGRAMS = grep-hooks grep-shrunk \
+  dfa-prefilter-test dfa-sentinel-test dfasearch-unit-test \
+  grep-helpers-test kwsearch-unit-test kwset-unit-test
+if USE_PCRE
+check_PROGRAMS += pcresearch-unit-test
+endif
 grep_hooks_SOURCES = $(grep_SOURCES)
 grep_hooks_CPPFLAGS = $(AM_CPPFLAGS) -DGREP_TEST_HOOKS
 grep_hooks_LDADD = $(grep_LDADD)
@@ -70,6 +75,26 @@ grep_shrunk_CPPFLAGS = $(AM_CPPFLAGS) -DGREP_TEST_HOOKS \
 grep_shrunk_LDADD = $(grep_LDADD)
 dfa_prefilter_test_SOURCES = dfa-prefilter-test.c dfa-prefilter.c
 dfa_prefilter_test_LDADD = $(LDADD)
+dfa_sentinel_test_SOURCES = dfa-sentinel-test.c
+dfa_sentinel_test_LDADD = $(LDADD)
+dfasearch_unit_test_SOURCES = dfasearch-unit-test.c dfa-prefilter.c \
+  searchutils.c
+dfasearch_unit_test_LDADD = $(LDADD)
+grep_helpers_test_SOURCES = grep-helpers-test.c dfa-prefilter.c \
+  dfasearch.c kwsearch.c searchutils.c
+if USE_PCRE
+grep_helpers_test_SOURCES += pcresearch.c
+endif
+grep_helpers_test_LDADD = $(grep_LDADD)
+kwsearch_unit_test_SOURCES = kwsearch-unit-test.c dfa-prefilter.c \
+  dfasearch.c searchutils.c
+kwsearch_unit_test_LDADD = $(LDADD)
+kwset_unit_test_SOURCES = kwset-unit-test.c
+kwset_unit_test_LDADD = $(LDADD)
+if USE_PCRE
+pcresearch_unit_test_SOURCES = pcresearch-unit-test.c searchutils.c
+pcresearch_unit_test_LDADD = $(grep_LDADD)
+endif
 
 # Sometimes, the expansion of $(LIBINTL) includes -lc which may
 # include modules defining variables like 'optind', so libgreputils.a
@@ -90,8 +115,8 @@ AM_CPPFLAGS = -I$(top_builddir)/lib -I$(top_srcdir)/lib
 EXTRA_DIST = egrep.sh chunksearch.c grep-test-hooks.c parallel.c walk.c
 BUILT_SOURCES = sc-version.h
 
-grep.$(OBJEXT) grep_hooks-grep.$(OBJEXT) grep_shrunk-grep.$(OBJEXT): \
-  sc-version.h
+grep.$(OBJEXT) grep_hooks-grep.$(OBJEXT) grep_shrunk-grep.$(OBJEXT) \
+  grep-helpers-test.$(OBJEXT): sc-version.h
 
 .PHONY: sc-version-force
 sc-version.h: sc-version-force
