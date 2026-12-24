@@ -796,6 +796,8 @@ chunked_grep_file (char const *fname, struct stat const *st_in)
   chunked_grep_fd (fd, true, fname, st_in);
 }
 
+static char *alloc_slice_buf_cap (size_t cap);
+
 /* Allocate a slice buffer, prepend RESIDUE_BUF[0..RESIDUE_LEN), and read
    from STDIN_FILENO until at least one complete line is buffered or EOF/error
    is reached.  */
@@ -804,9 +806,21 @@ stream_read_next_slice (char const *residue_buf, size_t residue_len,
                         size_t *total_in_buf_out, bool *is_eof_out,
                         int *read_err_out)
 {
-  pthread_mutex_lock (&pool_mutex);
-  char *chunk_alloc = alloc_slice_buf_locked ();
-  pthread_mutex_unlock (&pool_mutex);
+  size_t slice_cap = SLICE_BUF_SIZE;
+  char *chunk_alloc;
+  if (residue_len < SLICE_BUF_SIZE)
+    {
+      pthread_mutex_lock (&pool_mutex);
+      chunk_alloc = alloc_slice_buf_locked ();
+      pthread_mutex_unlock (&pool_mutex);
+    }
+  else
+    {
+      while (slice_cap <= residue_len)
+        if (ckd_mul (&slice_cap, slice_cap, 2))
+          xalloc_die ();
+      chunk_alloc = alloc_slice_buf_cap (slice_cap);
+    }
 
   chunk_alloc[0] = eolbyte;
   char *chunk_data = chunk_alloc + 1;
@@ -815,7 +829,6 @@ stream_read_next_slice (char const *residue_buf, size_t residue_len,
     memcpy (chunk_data, residue_buf, residue_len);
 
   size_t total_in_buf = residue_len;
-  size_t slice_cap = SLICE_BUF_SIZE;
   bool is_eof = false;
   int read_err = 0;
 
@@ -835,7 +848,8 @@ stream_read_next_slice (char const *residue_buf, size_t residue_len,
 
   while (!is_eof && memrchr (chunk_data, eolbyte, total_in_buf) == nullptr)
     {
-      slice_cap *= 2;
+      if (ckd_mul (&slice_cap, slice_cap, 2))
+        xalloc_die ();
       chunk_alloc = grow_slice_buf (chunk_alloc, total_in_buf, slice_cap);
       chunk_data = chunk_alloc + 1;
       while (total_in_buf < slice_cap)
@@ -997,7 +1011,8 @@ stream_slicer_stdin (void)
         {
           if (next_residue > residue_cap)
             {
-              residue_cap = next_residue + 4096;
+              if (ckd_add (&residue_cap, next_residue, 4096))
+                xalloc_die ();
               residue_buf = xrealloc (residue_buf, residue_cap);
             }
           memcpy (residue_buf, chunk_data + chunk_len, next_residue);
@@ -1038,13 +1053,31 @@ stream_slicer_stdin (void)
     rob_wait_all_committed ();
 }
 
+/* Bytes added around a slice buffer's CAP payload: the leading CAP header,
+   leading and trailing EOL sentinels, and a zeroed trailing uword.  */
+enum { SLICE_BUF_OVERHEAD = sizeof (size_t) + 2 + uword_size };
+
+static char *
+alloc_slice_buf_cap (size_t cap)
+{
+  size_t buf_sz;
+  if (ckd_add (&buf_sz, cap, SLICE_BUF_OVERHEAD))
+    xalloc_die ();
+  void *p = mmap (NULL, buf_sz, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED)
+    xalloc_die ();
+  memcpy (p, &cap, sizeof cap);
+  return (char *) p + sizeof (size_t);
+}
+
 static char *
 alloc_slice_buf_locked (void)
 {
   if (slice_freelist_cnt > 0)
     return slice_freelist[--slice_freelist_cnt];
 
-  size_t buf_sz = sizeof (size_t) + SLICE_BUF_SIZE + 2 + uword_size;
+  size_t buf_sz = SLICE_BUF_SIZE + SLICE_BUF_OVERHEAD;
   void *p = MAP_FAILED;
   if (MAP_POPULATE)
     p = mmap (NULL, buf_sz, PROT_READ | PROT_WRITE,
@@ -1073,7 +1106,7 @@ free_slice_buf_locked (char *ptr)
       pthread_cond_signal (&slice_avail_cv);
     }
   else
-    munmap (raw, sizeof (size_t) + cap + 2 + uword_size);
+    munmap (raw, cap + SLICE_BUF_OVERHEAD);
 }
 
 static char *
@@ -1082,13 +1115,7 @@ grow_slice_buf (char *chunk_alloc, size_t used_len, size_t new_cap)
   char *old_raw = chunk_alloc - sizeof (size_t);
   size_t old_cap;
   memcpy (&old_cap, old_raw, sizeof old_cap);
-  size_t new_map_sz = sizeof (size_t) + new_cap + 2 + uword_size;
-  void *new_raw = mmap (NULL, new_map_sz, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (new_raw == MAP_FAILED)
-    xalloc_die ();
-  memcpy (new_raw, &new_cap, sizeof new_cap);
-  char *new_alloc = (char *) new_raw + sizeof (size_t);
+  char *new_alloc = alloc_slice_buf_cap (new_cap);
   memcpy (new_alloc, chunk_alloc, 1 + used_len);
   if (old_cap == SLICE_BUF_SIZE)
     {
@@ -1097,7 +1124,7 @@ grow_slice_buf (char *chunk_alloc, size_t used_len, size_t new_cap)
       pthread_mutex_unlock (&pool_mutex);
     }
   else
-    munmap (old_raw, sizeof (size_t) + old_cap + 2 + uword_size);
+    munmap (old_raw, old_cap + SLICE_BUF_OVERHEAD);
   return new_alloc;
 }
 
@@ -1107,7 +1134,7 @@ cleanup_slice_freelist (void)
   for (int i = 0; i < slice_freelist_cnt; ++i)
     {
       char *raw = slice_freelist[i] - sizeof (size_t);
-      munmap (raw, sizeof (size_t) + SLICE_BUF_SIZE + 2 + uword_size);
+      munmap (raw, SLICE_BUF_SIZE + SLICE_BUF_OVERHEAD);
     }
   slice_freelist_cnt = 0;
 }

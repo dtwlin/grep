@@ -104,4 +104,74 @@ for opt in "-c" "-l" "-q"; do
   fi
 done
 
+# 10. Grown-slice residue exceeding release SLICE_BUF_SIZE (1 MiB):
+#     line 1 (> 2 MiB) grows slice_cap to 4 MiB, and line 2 (> 2.5 MiB)
+#     runs past 4 MiB so a large stream read leaves > 1 MiB of residue
+#     for the next slice; line 3 (> 1.2 MiB) omits the trailing newline.
+$PERL -MSocket -MPOSIX -e '
+  my $payload = ("A" x (2 * 1024 * 1024 + 100)) . " STREAM_RESIDUE_HIT_1\n"
+              . ("B" x (2560 * 1024)) . " STREAM_RESIDUE_HIT_2\n"
+              . ("C" x (1200 * 1024)) . " STREAM_RESIDUE_HIT_3";
+  for my $mode ("nbo", "c") {
+    my @args = $mode eq "nbo"
+      ? ("-n", "-b", "-o", "-E", "STREAM_RESIDUE_HIT_[0-9]")
+      : ("-c", "-F", "STREAM_RESIDUE_HIT");
+    for my $t (1, 4) {
+      socketpair (my $sr, my $sw, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
+        or die "socketpair: $!";
+      for my $s ($sr, $sw) {
+        setsockopt ($s, SOL_SOCKET, SO_RCVBUF, pack ("i", 8 * 1024 * 1024));
+        setsockopt ($s, SOL_SOCKET, SO_SNDBUF, pack ("i", 8 * 1024 * 1024));
+      }
+      my $wpid = fork ();
+      die "fork: $!" unless defined $wpid;
+      if ($wpid == 0) {
+        close $sr;
+        my $off = 0;
+        my $len = length ($payload);
+        while ($off < $len) {
+          my $w = syswrite ($sw, $payload, $len - $off, $off);
+          POSIX::_exit (1) if !defined $w || $w <= 0;
+          $off += $w;
+        }
+        close $sw;
+        POSIX::_exit (0);
+      }
+      close $sw;
+      select (undef, undef, undef, 0.05);
+      my $gpid = fork ();
+      die "fork: $!" unless defined $gpid;
+      if ($gpid == 0) {
+        open STDIN, "<&", $sr or POSIX::_exit (126);
+        close $sr;
+        open STDOUT, ">", "res_${mode}_${t}.out" or POSIX::_exit (126);
+        open STDERR, ">", "res_${mode}_${t}.err" or POSIX::_exit (126);
+        $ENV{GREP_THREADS} = $t;
+        exec ("grep", @args) or POSIX::_exit (127);
+      }
+      close $sr;
+      waitpid ($gpid, 0);
+      my $grc = $?;
+      waitpid ($wpid, 0);
+      die "grep rc=$grc mode=$mode t=$t" if $grc != 0;
+    }
+  }
+' || fail=1
+
+for mode in nbo c; do
+  compare "res_${mode}_1.out" "res_${mode}_4.out" || fail=1
+  compare "res_${mode}_1.err" "res_${mode}_4.err" || fail=1
+done
+
+# 11. Exact 1 MiB - 1 and 1 MiB pipe inputs without trailing newline at EOF
+$PERL -e 'print "p" x (1048575 - 14), "EXACT_1M_MATCH"' \
+  > in_1m_m1_nonl || framework_failure_
+$PERL -e 'print "q" x (1048576 - 14), "EXACT_1M_MATCH"' \
+  > in_1m_nonl || framework_failure_
+for f in in_1m_m1_nonl in_1m_nonl; do
+  cat "$f" | GREP_THREADS=1 grep -n -b -o 'EXACT_1M_MATCH' > "exp_${f}" || fail=1
+  cat "$f" | GREP_THREADS=4 grep -n -b -o 'EXACT_1M_MATCH' > "out_${f}" || fail=1
+  compare "exp_${f}" "out_${f}" || fail=1
+done
+
 Exit $fail

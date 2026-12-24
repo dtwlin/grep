@@ -56,5 +56,29 @@ pl_check "pipe" "|long_lines.txt" -n MATCH_ALPHA
 pl_check "pipe" "|long_lines.txt" -c -v MATCH_ALPHA
 pl_check "stdin" long_lines.txt -b MATCH_ALPHA
 
+# Grown-slice residue exceeding SLICE_BUF_SIZE (4096 in grep-shrunk):
+# line 1 grows slice_cap to 32 KiB, and line 2 extends past 32 KiB so
+# the residue carried into the next slice exceeds both SLICE_BUF_SIZE
+# and two pages; line 3 also ends without a trailing newline.
+$PERL -e 'print "A" x 16384, " MATCH_ALPHA_1\n",
+          "B" x 20000, " MATCH_ALPHA_2\n",
+          "C" x 10000, " MATCH_ALPHA_3"' \
+  > big_residue.txt || framework_failure_
+pl_check "pipe" "|big_residue.txt" -n -b -o 'MATCH_ALPHA_[0-9]'
+pl_check "pipe" "|big_residue.txt" -c MATCH_ALPHA
+
+# Exact SLICE_BUF_SIZE - 1 and SLICE_BUF_SIZE inputs without trailing
+# newline at EOF, plus a 4095-byte residue ending without a newline.
+$PERL -e 'print "p" x 4084, "MATCH_ALPHA"' \
+  > exact_4095_nonl.txt || framework_failure_
+$PERL -e 'print "q" x 4085, "MATCH_ALPHA"' \
+  > exact_4096_nonl.txt || framework_failure_
+$PERL -e 'print "\n", "r" x 4084, "MATCH_ALPHA"' \
+  > exact_4096_res_nonl.txt || framework_failure_
+for f in exact_4095_nonl.txt exact_4096_nonl.txt exact_4096_res_nonl.txt; do
+  pl_check "pipe" "|$f" -n -b -o MATCH_ALPHA
+  pl_check "pipe" "|$f" -c MATCH_ALPHA
+done
+
 pl_summary
 Exit $pl_fail

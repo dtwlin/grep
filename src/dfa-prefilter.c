@@ -565,6 +565,8 @@ find_first_capture_group (char const *p, char const *lim,
                 }
               else if (*s == ')')
                 {
+                  if (depth <= 0)
+                    return false;
                   depth--;
                   if (depth == 0 && g1_start && !g1_end)
                     g1_end = s - 1;

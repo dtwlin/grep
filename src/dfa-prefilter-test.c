@@ -212,6 +212,18 @@ run_c_locale_tests (void)
   check_backref ("bounds-bref-unclosed-bs", S ("(abcd\\"), ere, false,
                  false, 0, nullptr);
 
+  /* BRE back-reference patterns and unmatched '\)' balancing guard.  */
+  check_backref ("bre-bref-sep", S ("\\(abcd\\)_\\1"), bre, false,
+                 true, 4, "_");
+  check_backref ("bre-bref-nosep", S ("\\(ab\\)\\1"), bre, false,
+                 true, 2, nullptr);
+  check_backref ("bre-bref-unmatched-after", S ("\\(abcd\\)_\\1\\)\\("),
+                 bre, false, false, 0, nullptr);
+  check_backref ("bre-bref-unmatched-before", S ("\\)\\(\\(abcd\\)_\\1"),
+                 bre, false, false, 0, nullptr);
+  check_backref ("bre-bref-unmatched-wrap", S ("\\)\\(abcd\\)_\\1\\("),
+                 bre, false, false, 0, nullptr);
+
   /* Secondary-must extraction.  */
   check_must2 ("must2-basic", S ("ab.*cd_efg"), ere, false, "ab", "cd_efg");
   check_must2 ("must2-substr-skip", S ("ab_cd.*cd"), ere, false, "ab_cd",
