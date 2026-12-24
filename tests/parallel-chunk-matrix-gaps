@@ -1,0 +1,463 @@
+#! /bin/sh
+# Portable concurrency, chunking, stream-slicer, and walker matrix-gap tests.
+# Uses zero LD_PRELOAD/chaos-shim hooks so it runs fully under ASan, TSan,
+# SWAR, and macOS.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+pl_have_shrunk=yes
+PL_NO_BASE=yes
+PL_TIMEOUT=${PL_TIMEOUT:-30}
+PL_CANDS="shrunk:2:plain shrunk:4:plain shrunk:8:plain"
+
+path_prepend_ "$abs_top_builddir/tests"
+utf8_loc=
+for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
+  test -n "$loc" && test "$loc" != none || continue
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [3456]) utf8_loc=$loc; break;;
+  esac
+done
+
+# Helper: compare GREP_THREADS=1 src/grep vs GREP_THREADS=4 src/grep-shrunk
+# when stdout is redirected to a regular file inside the searched tree.
+check_tree_outfile ()
+{
+  cto_dir=$1
+  shift
+  pl_cases=$((pl_cases + 1))
+  rm -f "$cto_dir/zz_out.txt"
+  env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep "$@" "$cto_dir" \
+    > "$cto_dir/zz_out.txt" 2> cto_ref.err
+  echo $? > cto_ref.rc
+  mv "$cto_dir/zz_out.txt" cto_ref.out || framework_failure_
+
+  env GREP_THREADS=4 PATH="$(pl_bin_dir shrunk):$PATH" grep "$@" "$cto_dir" \
+    > "$cto_dir/zz_out.txt" 2> cto_got.err
+  echo $? > cto_got.rc
+  mv "$cto_dir/zz_out.txt" cto_got.out || framework_failure_
+
+  pr_replay="GREP_THREADS=4 grep $* $cto_dir > $cto_dir/zz_out.txt"
+  pl_same cto_got cto_ref \
+    || pl_report "exact_stdout outfile" cto_got cto_ref "$@" "$cto_dir"
+}
+
+# -------------------------------------------------------------------------
+# 1. UTF-8 encoding errors across chunked & stream paths
+# -------------------------------------------------------------------------
+if test -n "$utf8_loc"; then
+  $PERL -e '
+    sub write_file {
+      my ($path, $body) = @_;
+      open my $fh, ">", $path or die "$path: $!";
+      print $fh $body;
+      close $fh or die "$path: $!";
+    }
+    my $pad = "filler line ascii 0123456789abcdef0123456789abcdef\n";
+    # ~260 KiB: encoding-error matches in all 4 shrunk chunks.
+    my $s = "";
+    for my $c (0 .. 3) {
+      $s .= "chunk_$c MATCH clean\n";
+      $s .= "chunk_$c MATCH bad_\377_utf8\n";
+      $s .= $pad x 1250;
+    }
+    write_file ("enc_multi.txt", $s);
+
+    # ~320 KiB: >4096 matches with encoding errors -> forces CHUNK_LINENO.
+    my $ln = "";
+    for my $i (1 .. 4200) {
+      if ($i == 50 || $i == 4150) {
+        $ln .= sprintf ("%05d MATCH bad_\377_%s\n", $i, "x" x 55);
+      } else {
+        $ln .= sprintf ("%05d MATCH ok__%s\n", $i, "x" x 55);
+      }
+    }
+    write_file ("enc_lineno.txt", $ln);
+
+    # Surrounding files for CHUNK_ENC_SEQUENTIAL group-separator test.
+    write_file ("small1.txt", "before1\nMATCH small1\nafter1\n");
+    write_file ("small2.txt", "before2\nMATCH small2\nafter2\n");
+    my $ec = "ctx_a\nMATCH clean_early\nctx_b\n" . ($pad x 3600)
+           . "ctx_c\nMATCH bad_\377_ctx\nctx_d\n" . ($pad x 1400);
+    write_file ("enc_ctx.txt", $ec);
+
+    # Piped streams (~32 KiB -> 8 slices on grep-shrunk).
+    my $ep = "";
+    for my $c (0 .. 7) {
+      $ep .= "slice_$c MATCH clean\n";
+      $ep .= "slice_$c MATCH bad_\377_stream\n" if $c == 1 || $c == 5;
+      $ep .= $pad x 75;
+    }
+    write_file ("enc_pipe.txt", $ep);
+
+    # Piped stream with encoding error in [beg, from) prefix before NUL.
+    my $epn = "pre_nul MATCH bad_\377_prefix\n" . ($pad x 40)
+            . "mid_slice_nul \0 here\n" . ($pad x 160)
+            . "post_nul MATCH after\n";
+    write_file ("enc_pipe_nul.txt", $epn);
+  ' || framework_failure_
+
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-stateless - MATCH enc_multi.txt
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-lineno - -n MATCH enc_lineno.txt
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-lineno - -n -v NEVER enc_multi.txt
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-context - -n MATCH enc_multi.txt
+  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 MATCH \
+    small1.txt enc_ctx.txt small2.txt
+  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe.txt" MATCH
+  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe.txt" -n MATCH
+  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe_nul.txt" MATCH
+  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe_nul.txt" -n MATCH
+fi
+
+# -------------------------------------------------------------------------
+# 2. CHUNK_COUNT early_stop vs late-NUL races
+# -------------------------------------------------------------------------
+$PERL -e '
+  open my $fh, ">", "late_nul.bin" or die $!;
+  print $fh "line1 EARLY MATCH hit\n\n";
+  print $fh ("filler_0123456789abcdef_0123456789abcdef_0123456789\n") x 4000;
+  print $fh "late nul \0 foo\0bar here\n";
+  print $fh ("filler_0123456789abcdef_0123456789abcdef_0123456789\n") x 1400;
+  close $fh or die $!;
+
+  open my $pf, ">", "pat_nul.bin" or die $!;
+  print $pf "EARLY\nfoo\0bar\n";
+  close $pf or die $!;
+' || framework_failure_
+
+for opts in '-l -I' '-L -I' '-q -I' '-v -l' '-v -L' '-v -q'; do
+  # shellcheck disable=SC2086
+  pl_check "chunk" - $opts MATCH late_nul.bin
+done
+for opts in '-F -l' '-F -q' '-F -c'; do
+  # shellcheck disable=SC2086
+  pl_check "chunk" - $opts -f pat_nul.bin late_nul.bin
+done
+for opts in '-E -l' '-E -L' '-E -q'; do
+  # shellcheck disable=SC2086
+  pl_check "chunk" - $opts '^$' late_nul.bin
+done
+
+# -------------------------------------------------------------------------
+# 3. -z (--null-data) & sparse files (SEEK_HOLE / SEEK_DATA)
+# -------------------------------------------------------------------------
+$PERL -e '
+  # Exact 163840 bytes (40 pages), ending WITHOUT trailing NUL.
+  open my $zf, ">", "z_chunk.bin" or die $!;
+  my $rec = "rec_" . ("a" x 59) . "\0";
+  my $buf = "first MATCH_Z\0" . ($rec x 2557) . "last_rec MATCH_Z_END";
+  my $need = 163840 - length ($buf);
+  $buf .= "z" x $need if $need > 0;
+  print $zf substr ($buf, 0, 163840);
+  close $zf or die $!;
+
+  # ~24 KiB NUL-delimited stream -> 6 shrunk slices.
+  open my $zp, ">", "z_pipe.bin" or die $!;
+  for my $i (1 .. 380) {
+    if ($i == 5 || $i == 190 || $i == 375) {
+      print $zp "zpipe_$i MATCH_Z tail\0";
+    } else {
+      print $zp "zpipe_$i " . ("b" x 55) . "\0";
+    }
+  }
+  close $zp or die $!;
+
+  # 384 KiB sparse file: match in first 96 KiB, hole in middle, match, hole.
+  open my $sf, ">", "sparse.bin" or die $!;
+  print $sf "early MATCH_SP line\n";
+  seek ($sf, 262144, 0) or die $!;
+  print $sf "late MATCH_SP line\n";
+  truncate ($sf, 393216) or die $!;
+  close $sf or die $!;
+' || framework_failure_
+
+pl_route chunk-stateless - -z MATCH_Z z_chunk.bin
+pl_route chunk-count - -z -c MATCH_Z z_chunk.bin
+pl_route chunk-context - -z -n MATCH_Z z_chunk.bin
+pl_route chunk-quiet-probe - -q -z MATCH_Z z_chunk.bin
+pl_route stdin-slice "|z_pipe.bin" -z MATCH_Z
+pl_route stdin-slice "|z_pipe.bin" -z -n MATCH_Z
+pl_route stdin-slice "|z_pipe.bin" -z -c MATCH_Z
+
+for opts in '' '-I' '-I -q' '-a' '-a -n' '-z' '-a -z -c'; do
+  # shellcheck disable=SC2086
+  pl_check "chunk" - $opts MATCH_SP sparse.bin
+done
+
+# -------------------------------------------------------------------------
+# 4. Chunking boundaries, retained_mmaps & walk_bin_scan
+# -------------------------------------------------------------------------
+$PERL -e '
+  # Exact 4095, 4096, 4097 matches (match_cap == 4096 boundary).
+  for my $n (4095, 4096, 4097) {
+    open my $fh, ">", "m$n.txt" or die $!;
+    for my $i (1 .. $n) {
+      print $fh sprintf ("%05d MATCH %s\n", $i, "x" x 28);
+    }
+    print $fh ("filler_line_0123456789abcdef0123456789ab\n") x 200;
+    close $fh or die $!;
+  }
+
+  # Empty middle chunks: 150 KiB single unbroken line spanning >2 chunks.
+  open my $gm, ">", "giant_mid.txt" or die $!;
+  print $gm "head MATCH_GM\n";
+  print $gm ("G" x 155000) . " MATCH_GM_MID\n";
+  print $gm ("filler_tail_0123456789abcdef0123456789\n") x 1600;
+  print $gm "tail MATCH_GM\n";
+  close $gm or die $!;
+
+  # Mixed Pass-2 skip/match chunks (320 KiB = 4 x 80 KiB chunks of 1280 lines:
+  # chunks 0 & 2 have 0 matches; chunks 1 & 3 have 2200 total each? 1280*2=2560
+  # -> use 2300 matching 32-byte lines per odd chunk -> 4600 > 4096!).
+  open my $mp, ">", "mixed_p2.txt" or die $!;
+  my $no32 = "00000 filler_0123456789abcdef01\n";
+  my $ok32 = "00000 MATCH__0123456789abcdef01\n";
+  print $mp ($no32 x 2560) . ($ok32 x 2560) . ($no32 x 2560) . ($ok32 x 2560);
+  close $mp or die $!;
+
+  # Five 160 KiB files for retained_mmaps eviction (MAX=3, BYTES_MAX=512 KiB).
+  for my $k (1 .. 5) {
+    open my $rf, ">", "ret_$k.txt" or die $!;
+    print $rf ("ret_filler_0123456789abcdef0123456789ab\n") x 4090;
+    print $rf "ret_$k MATCH_RET\n";
+    close $rf or die $!;
+  }
+' || framework_failure_
+
+pl_route chunk-context - -n MATCH m4095.txt
+pl_route chunk-lineno - -n MATCH m4096.txt
+pl_route chunk-lineno - -n MATCH m4097.txt
+
+pl_route chunk-stateless - MATCH_GM giant_mid.txt
+pl_route chunk-count - -c MATCH_GM giant_mid.txt
+pl_route chunk-context - -n -C1 MATCH_GM giant_mid.txt
+pl_route chunk-lineno - -n -v NEVER giant_mid.txt
+
+pl_route chunk-lineno - -n MATCH__ mixed_p2.txt
+pl_check "chunk" - -F MATCH_RET ret_1.txt ret_2.txt ret_3.txt \
+  ret_4.txt ret_5.txt
+
+mkdir -p wb_straddle wb_nonl wb_qmap || framework_failure_
+$PERL -e '
+  # 320 KiB binary with match straddling exact 64 KiB WALK_BIN_SLICE boundary.
+  open my $f1, ">", "wb_straddle/f.bin" or die $!;
+  my $tok = "STRADDLE_HIT_TOKEN";
+  my $pre = "hdr\0\n" . ("x" x (65536 - 5 - 8));
+  print $f1 $pre . $tok . ("y" x (327680 - length ($pre) - length ($tok)));
+  close $f1 or die $!;
+
+  # 320 KiB newline-free binary (scan_start == 0).
+  open my $f2, ">", "wb_nonl/f.bin" or die $!;
+  print $f2 "\0" . ("A" x 280000) . "NONL_BIN_HIT" . ("B" x 47667);
+  close $f2 or die $!;
+
+  # 160 KiB binary (128 KiB <= size < 256 KiB -> QUIET_MMAP in walk).
+  open my $f3, ">", "wb_qmap/f.bin" or die $!;
+  print $f3 "\0\n" . ("C" x 150000) . "QMAP_WALK_HIT\n" . ("D" x 13824);
+  close $f3 or die $!;
+' || framework_failure_
+
+pl_route walk-bin-scan - -r -q -F STRADDLE_HIT_TOKEN wb_straddle
+pl_route walk-bin-scan - -r -q -F NONL_BIN_HIT wb_nonl
+pl_route quiet-mmap - -r -q -F QMAP_WALK_HIT wb_qmap
+pl_route '!walk-bin-scan' - -r -q -F QMAP_WALK_HIT wb_qmap
+
+# -------------------------------------------------------------------------
+# 5. Portable exact_stdout, defer_nulls, stream_commit_binary & walker edges
+# -------------------------------------------------------------------------
+# 5a. exact_stdout crossing 4 KiB stdio buffer with short & >=128B writes.
+mkdir -p ex_tree || framework_failure_
+$PERL -e '
+  for my $i (1 .. 40) {
+    my $name = ($i % 2 == 0)
+      ? sprintf ("ex_tree/long_%02d_%s.txt", $i, "n" x 130)
+      : sprintf ("ex_tree/s_%02d.txt", $i);
+    open my $fh, ">", $name or die $!;
+    if ($i % 2 == 0) {
+      print $fh "MATCH_EX_" . ("B" x 180) . "\n";
+    } else {
+      print $fh "MATCH_EX_short_$i\n";
+    }
+    close $fh or die $!;
+  }
+' || framework_failure_
+check_tree_outfile ex_tree -r -l MATCH_EX_
+check_tree_outfile ex_tree -r -c MATCH_EX_
+check_tree_outfile ex_tree -r -m1 MATCH_EX_
+
+# 5b. defer_nulls (< 96 KiB single-read -F -m1 -A2 and > /dev/null).
+$PERL -e '
+  open my $fh, ">", "small_defer.txt" or die $!;
+  print $fh "l1\nl2\nMATCH_DEF\nafter1\nafter2\n";
+  print $fh ("pad_line\n") x 20;
+  print $fh "nul\0here\n";
+  close $fh or die $!;
+' || framework_failure_
+pl_check "pool" - -F -m1 -A2 MATCH_DEF small_defer.txt
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep \
+  -F -m1 -A2 MATCH_DEF small_defer.txt > /dev/null 2> dn_ref.err
+dn_rc1=$?
+env GREP_THREADS=4 PATH="$(pl_bin_dir shrunk):$PATH" grep \
+  -F -m1 -A2 MATCH_DEF small_defer.txt > /dev/null 2> dn_got.err
+dn_rc4=$?
+test "$dn_rc1" -eq "$dn_rc4" || { echo "FAIL defer_nulls rc" >&2; pl_fail=1; }
+compare dn_ref.err dn_got.err || pl_fail=1
+
+# 5c. stream_commit_binary: NUL in slice 0, matches in slices 1 & 4 (-n, -n -v).
+$PERL -e '
+  open my $fh, ">", "sb_pipe.bin" or die $!;
+  print $fh "s0_head\0nul_in_slice0\n";
+  my $pad = "clean_slice_filler_0123456789abcdef0123456789abcdef\n";
+  print $fh ($pad x 90) . "slice1 MATCH_SB\n" . ($pad x 250)
+          . "slice4 MATCH_SB\n" . ($pad x 60);
+  close $fh or die $!;
+' || framework_failure_
+pl_route stdin-slice "|sb_pipe.bin" -n MATCH_SB
+pl_route stdin-slice "|sb_pipe.bin" -n -v MATCH_SB
+
+# 5d. /dev/full during piped -n with GREP_THREADS=8 on grep-shrunk.
+if test -w /dev/full; then
+  $PERL -e 'print "line $_ MATCH_FULL_DEV_TEST\n" for 1 .. 1500' \
+    > full_in.txt || framework_failure_
+  pl_with_sig_dfl cat full_in.txt 2>/dev/null \
+    | $pl_timeout env GREP_THREADS=8 PATH="$(pl_bin_dir shrunk):$PATH" \
+        grep -n MATCH_FULL_DEV_TEST > /dev/full 2> full.err
+  full_rc=$?
+  if test "$full_rc" -ne 2 || test ! -s full.err; then
+    echo "FAIL /dev/full: rc=$full_rc err=$(cat full.err)" >&2
+    pl_fail=1
+  fi
+fi
+
+# 5e. Comb tree (depth 20, nv >= 2 per level -> multi-hop walk_reopen_locked).
+$PERL -e '
+  my $p = "comb_tree";
+  mkdir $p or die $!;
+  for my $lvl (1 .. 20) {
+    for my $k (1, 2) {
+      open my $fh, ">", "$p/f$k.txt" or die $!;
+      print $fh "comb_${lvl}_$k MATCH_COMB\n";
+      close $fh or die $!;
+    }
+    $p .= "/d";
+    mkdir $p or die $!;
+  }
+  open my $lf, ">", "$p/leaf.txt" or die $!;
+  print $lf "comb_leaf MATCH_COMB\n";
+  close $lf or die $!;
+' || framework_failure_
+pl_route walk-dirs - -r MATCH_COMB comb_tree
+
+# 5f. > PATH_MAX (~4500B path) under -r.
+$PERL -e '
+  use Cwd qw(getcwd);
+  my $orig = getcwd ();
+  mkdir "longpath" or die $!;
+  chdir "longpath" or die $!;
+  my $seg = "d" x 98;
+  for (1 .. 46) {
+    mkdir $seg or die $!;
+    chdir $seg or die $!;
+  }
+  open my $fh, ">", "hit.txt" or die $!;
+  print $fh "deep_over_pathmax MATCH_LP\n";
+  close $fh or die $!;
+  chdir $orig or die $!;
+' || framework_failure_
+pl_route walk-dirs - -r MATCH_LP longpath
+
+# 5g. > 1024B diagnostic path (format_message_l heap fallback in walk_diagnostic).
+$PERL -e '
+  my $p = "diag_long";
+  mkdir $p or die $!;
+  my $seg = "p" x 110;
+  for (1 .. 10) {
+    $p .= "/$seg";
+    mkdir $p or die $!;
+  }
+  open my $fh, ">", "$p/secret.txt" or die $!;
+  print $fh "MATCH_DIAG\n";
+  close $fh or die $!;
+  chmod 0, "$p/secret.txt" or die $!;
+  open my $ok, ">", "$p/ok.txt" or die $!;
+  print $ok "MATCH_DIAG\n";
+  close $ok or die $!;
+' || framework_failure_
+pl_route walk-dirs - -r MATCH_DIAG diag_long
+chmod -R u+rwx diag_long 2>/dev/null || :
+
+# 5h. -r -D read FIFO in walker.
+mkdir -p fifo_dir || framework_failure_
+printf 'reg MATCH_FIFO\n' > fifo_dir/a_reg.txt || framework_failure_
+if mkfifo fifo_dir/b_fifo 2>/dev/null; then
+  (printf 'fifo MATCH_FIFO\n' > fifo_dir/b_fifo) &
+  wpid1=$!
+  env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep \
+    -r -D read MATCH_FIFO fifo_dir > fifo_ref.out 2> fifo_ref.err
+  echo $? > fifo_ref.rc
+  wait "$wpid1"
+
+  (printf 'fifo MATCH_FIFO\n' > fifo_dir/b_fifo) &
+  wpid2=$!
+  env GREP_THREADS=4 PATH="$(pl_bin_dir shrunk):$PATH" grep \
+    -r -D read MATCH_FIFO fifo_dir > fifo_got.out 2> fifo_got.err
+  echo $? > fifo_got.rc
+  wait "$wpid2"
+
+  pr_replay="GREP_THREADS=4 grep -r -D read MATCH_FIFO fifo_dir"
+  pl_same fifo_got fifo_ref \
+    || pl_report "walk -r -D read FIFO" fifo_got fifo_ref -r -D read
+fi
+
+# 5i. -r -C1 -o '^' (e->out == NULL && sep across files).
+mkdir -p sep_dir || framework_failure_
+printf 'alpha\nbeta\n' > sep_dir/a.txt || framework_failure_
+printf 'gamma\ndelta\n' > sep_dir/b.txt || framework_failure_
+pl_check "tree" - -r -C1 -o '^' sep_dir
+
+# 5j. Exact 98303 / 98304 / 98305-byte files (known_reg_nostat / eof_known).
+mkdir -p nostat_dir || framework_failure_
+$PERL -e '
+  for my $sz (98303, 98304, 98305) {
+    open my $fh, ">", "nostat_dir/f_$sz.txt" or die $!;
+    my $tail = "MATCH_NS_$sz\n";
+    print $fh ("x" x ($sz - length ($tail))) . $tail;
+    close $fh or die $!;
+  }
+' || framework_failure_
+pl_route walk-dirs - -r -F MATCH_NS_ nostat_dir
+
+# 5k. Deterministic WALK_BUF_CAP saturation (>64 KiB behind head file)
+# and time-based walk_split (16 files in one dir, WALK_BATCH=8, MIN_REM=2).
+mkdir -p bufcap_dir slowbatch_dir || framework_failure_
+$PERL -e '
+  open my $hd, ">", "bufcap_dir/00_head.txt" or die $!;
+  print $hd ("ab12_ab12 filler_0123456789abcdef\n") x 2500;
+  close $hd or die $!;
+  for my $i (1 .. 15) {
+    open my $fh, ">", sprintf ("bufcap_dir/%02d_out.txt", $i) or die $!;
+    print $fh ("MATCH_BC_" . ("m" x 55) . "\n") x 160;
+    close $fh or die $!;
+  }
+
+  for my $i (1 .. 16) {
+    open my $fh, ">", sprintf ("slowbatch_dir/s%02d.txt", $i) or die $!;
+    print $fh ("xxxx ab99_ab98 yyyy\n") x 400;
+    print $fh "hit ab42_ab42 ok\n";
+    close $fh or die $!;
+  }
+' || framework_failure_
+pl_route walk-dirs - -r -F MATCH_BC_ bufcap_dir
+pl_route walk-dirs - -r -E '(ab[0-9]+)_\1' slowbatch_dir
+
+pl_summary
+Exit $pl_fail

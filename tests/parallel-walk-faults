@@ -1,0 +1,369 @@
+#! /bin/sh
+# Deterministic fault-injection coverage for the parallel directory walker
+# (src/walk.c) via tests/chaos-shim.c and src/grep-shrunk.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+pl_build_shim || skip_ "chaos-shim unavailable"
+
+shrunk_path="$(pl_bin_dir shrunk):$PATH"
+rel_path="$(pl_bin_dir rel):$PATH"
+shim="$PWD/chaos-shim.so"
+fail=0
+
+# Run shrunk with GREP_THREADS=$1 and extra env $2; compare against reference
+# GREP_THREADS=1 with extra env $3 on args $4...
+cmp_walk ()
+{
+  cw_label=$1 cw_t=$2 cw_env=$3 cw_refenv=$4
+  shift 4
+  $pl_timeout env GREP_THREADS=1 $cw_refenv PATH="$rel_path" \
+    grep "$@" < /dev/null > cw_exp.out 2> cw_exp.err
+  echo $? > cw_exp.rc
+  $pl_timeout env GREP_THREADS="$cw_t" LD_PRELOAD="$shim" $cw_env \
+    PATH="$shrunk_path" grep "$@" < /dev/null > cw_got.out 2> cw_got.err
+  echo $? > cw_got.rc
+  if ! compare cw_exp.rc cw_got.rc || ! compare cw_exp.out cw_got.out \
+     || ! compare cw_exp.err cw_got.err; then
+    echo "FAIL ($cw_label): t=$cw_t env=[$cw_env] args=[$*]" >&2
+    fail=1
+  fi
+}
+
+# 1. getdents64 EIO: call 1 -> FTS_DNR; call 2 -> FTS_ERR (d->post after ents).
+mkdir -p gd_dir || framework_failure_
+printf 'alpha MATCH_GD 1\n' > gd_dir/a.txt || framework_failure_
+printf 'no hit here\n' > gd_dir/b.txt || framework_failure_
+printf 'gamma MATCH_GD 2\n' > gd_dir/c.txt || framework_failure_
+
+# Call 1 EIO -> FTS_DNR: rc=2, no stdout, diagnostic mentioning gd_dir.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_GETDENTS_EIO_AT=1 \
+  PATH="$shrunk_path" grep -r MATCH_GD gd_dir \
+  < /dev/null > gd1.out 2> gd1.err
+rc=$?
+if test "$rc" -ne 2 || test -s gd1.out || ! grep -q gd_dir gd1.err; then
+  echo "FAIL (getdents EIO call 1 FTS_DNR): rc=$rc" >&2
+  cat gd1.out gd1.err >&2
+  fail=1
+fi
+
+# Call 2 EIO -> FTS_ERR (d->post): rc=2, both matches output, diagnostic on err.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_GETDENTS_EIO_AT=2 \
+  PATH="$shrunk_path" grep -r MATCH_GD gd_dir \
+  < /dev/null > gd2.out 2> gd2.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'MATCH_GD 1' gd2.out \
+   || ! grep -q 'MATCH_GD 2' gd2.out || ! grep -q gd_dir gd2.err; then
+  echo "FAIL (getdents EIO call 2 FTS_ERR): rc=$rc" >&2
+  cat gd2.out gd2.err >&2
+  fail=1
+fi
+
+# Call 2 EIO with -c and with -s (suppress errors).
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_GETDENTS_EIO_AT=2 \
+  PATH="$shrunk_path" grep -r -c MATCH_GD gd_dir \
+  < /dev/null > gd2c.out 2> gd2c.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'a.txt:1' gd2c.out \
+   || ! grep -q 'c.txt:1' gd2c.out || ! grep -q gd_dir gd2c.err; then
+  echo "FAIL (getdents EIO call 2 -c): rc=$rc" >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_GETDENTS_EIO_AT=2 \
+  PATH="$shrunk_path" grep -r -s MATCH_GD gd_dir \
+  < /dev/null > gd2s.out 2> gd2s.err
+rc=$?
+if test "$rc" -ne 2 || test -s gd2s.err || ! grep -q 'MATCH_GD 1' gd2s.out; then
+  echo "FAIL (getdents EIO call 2 -s): rc=$rc" >&2
+  fail=1
+fi
+
+# 2. DT_UNKNOWN (reg, symlinks under -r/-R, FIFO skipped, dirs) +
+#    CHAOS_ZERO_INO=1 + CHAOS_FSTAT_FAIL_AT + CHAOS_FSTATAT_FAIL_AT.
+mkdir -p dt_tree/sub || framework_failure_
+printf 'MATCH_DT file1\n' > dt_tree/f1.txt || framework_failure_
+printf 'other line\n' > dt_tree/f2.txt || framework_failure_
+printf 'MATCH_DT sub1\n' > dt_tree/sub/s1.txt || framework_failure_
+ln -s f1.txt dt_tree/link_f || framework_failure_
+ln -s sub dt_tree/link_d || framework_failure_
+ln -s no_such_target dt_tree/link_broken || framework_failure_
+mkfifo dt_tree/fifo_skip 2>/dev/null || :
+
+cmp_walk "dt_unknown -r" 4 "CHAOS_DT_UNKNOWN=1" "" -r MATCH_DT dt_tree
+cmp_walk "dt_unknown -R -D skip" 4 "CHAOS_DT_UNKNOWN=1" "" -R -D skip MATCH_DT dt_tree
+cmp_walk "zero_ino -r" 4 "CHAOS_ZERO_INO=1" "" -r MATCH_DT dt_tree
+cmp_walk "dt_unknown+zero_ino -r -c" 4 "CHAOS_DT_UNKNOWN=1 CHAOS_ZERO_INO=1" \
+  "" -r -c MATCH_DT dt_tree
+cmp_walk "dt_unknown+zero_ino -R -D skip -n" 4 \
+  "CHAOS_DT_UNKNOWN=1 CHAOS_ZERO_INO=1" "" -R -D skip -n MATCH_DT dt_tree
+
+# CHAOS_FSTAT_FAIL_AT=1 fails fstat on the root dir in walk_open_dir_entry.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_FSTAT_FAIL_AT=1 \
+  PATH="$shrunk_path" grep -r MATCH_DT dt_tree \
+  < /dev/null > fs1.out 2> fs1.err
+rc=$?
+if test "$rc" -ne 2 || test -s fs1.out || ! test -s fs1.err; then
+  echo "FAIL (fstat fail 1 in walk_open_dir_entry): rc=$rc" >&2
+  fail=1
+fi
+
+# CHAOS_FSTAT_FAIL_AT=2 with -T (disables known_reg_nostat) fails fstat on a
+# searched entry in grepdesc while other entries still succeed.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_FSTAT_FAIL_AT=2 \
+  PATH="$shrunk_path" grep -r -T MATCH_DT dt_tree \
+  < /dev/null > fs2.out 2> fs2.err
+rc=$?
+if test "$rc" -ne 2 || ! test -s fs2.err; then
+  echo "FAIL (fstat fail 2 in grepdesc): rc=$rc" >&2
+  fail=1
+fi
+
+# CHAOS_DT_UNKNOWN=1 + CHAOS_FSTATAT_FAIL_AT=1 hits walk_ent_stat_error.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_DT_UNKNOWN=1 CHAOS_FSTATAT_FAIL_AT=1 \
+  PATH="$shrunk_path" grep -r MATCH_DT dt_tree \
+  < /dev/null > fsa1.out 2> fsa1.err
+rc=$?
+if test "$rc" -ne 2 || ! test -s fsa1.err; then
+  echo "FAIL (fstatat fail 1 in walk_classify): rc=$rc" >&2
+  fail=1
+fi
+
+# 3. CHAOS_STALE_REOPEN on comb trees (WALK_FD_CAP_MAX=4 on grep-shrunk):
+#    trigger walk_reopen_locked ENOENT in walk_open_dir_entry,
+#    walk_search_files, and walk_search_deferred.
+$PERL -e '
+  use strict;
+  use warnings;
+  # Comb A: deep spine + side subdirs + >WALK_BATCH (12) files in root/l0
+  # so fds are evicted and reopened by both walk_open_dir_entry &
+  # walk_search_files.
+  my $p = "comb_a";
+  mkdir $p;
+  for my $i (0 .. 9) {
+    $p .= "/d$i";
+    mkdir $p;
+    mkdir "$p/side";
+    open my $sf, ">", "$p/side/s.txt" or die $!;
+    print $sf "MATCH_COMB side $i\n";
+    close $sf;
+    for my $f (0 .. 11) {
+      open my $fh, ">", sprintf ("%s/f%02d.txt", $p, $f) or die $!;
+      print $fh "MATCH_COMB level $i file $f\n";
+      close $fh;
+    }
+  }
+' || framework_failure_
+
+# Generic CHAOS_STALE_REOPEN=1 across the comb tree.
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" CHAOS_STALE_REOPEN=1 \
+  PATH="$shrunk_path" grep -r MATCH_COMB comb_a \
+  < /dev/null > sr_all.out 2> sr_all.err
+rc=$?
+if test "$rc" -ne 2 || ! test -s sr_all.err; then
+  echo "FAIL (stale_reopen=1 comb_a): rc=$rc" >&2
+  cat sr_all.err >&2
+  fail=1
+fi
+
+# Targeted walk_open_dir_entry, walk_search_files, and walk_search_deferred:
+# use > WALK_INODE_SORT_MIN (16) entries in d0 with CHAOS_FSTATFS_TYPE=0xEF53
+# so walk_sort orders entries deterministically by creation (inode) order:
+# the multi-task deep chain (lowest inode) runs first and evicts d0 under
+# WALK_FD_CAP_MAX=4, then later subdirs / file batches / deferred output file
+# (higher inodes) must reopen d0 via walk_reopen_locked.
+$PERL -e '
+  use strict;
+  use warnings;
+  sub mkchain {
+    my ($base, $tag) = @_;
+    my $p = $base;
+    mkdir $p;
+    for my $lvl (1 .. 7) {
+      my $c = "$p/a$lvl";
+      mkdir $c;
+      mkdir "$c/s";
+      open my $h1, ">", "$c/x.txt" or die $!;
+      print $h1 "$tag $lvl\n";
+      close $h1;
+      open my $h2, ">", "$c/s/y.txt" or die $!;
+      print $h2 "$tag side $lvl\n";
+      close $h2;
+      $p = $c;
+    }
+  }
+  # (a) walk_open_dir_entry: two deep chains in d0; whichever runs second
+  #     reopens d0 in walk_open_dir_entry.
+  mkdir "comb_open"; mkdir "comb_open/d0";
+  mkchain ("comb_open/d0/c1", "MATCH_SO");
+  mkchain ("comb_open/d0/c2", "MATCH_SO");
+
+  # (b) walk_search_files: deep chain first, then 20 files (>WALK_INODE_SORT_MIN
+  #     and >WALK_BATCH=8) so later batches reopen d0 in walk_search_files.
+  mkdir "comb_files"; mkdir "comb_files/d0";
+  mkchain ("comb_files/d0/c1", "MATCH_SF");
+  for my $i (1 .. 20) {
+    open my $h, ">", sprintf ("comb_files/d0/z%02d.txt", $i) or die $!;
+    print $h "MATCH_SF $i\n";
+    close $h;
+  }
+
+  # (c) walk_search_deferred: create 4 deep chains + 8 files in d0, then
+  #     inspect actual readdir order and pick a regular file that appears
+  #     after at least one deep chain so that chain evicts d0 before
+  #     walk_search_deferred commits the output file.
+  mkdir "comb_def"; mkdir "comb_def/d0";
+  for my $i (1 .. 4) {
+    open my $h, ">", sprintf ("comb_def/d0/f%02d.txt", $i) or die $!;
+    print $h "MATCH_SD $i\n";
+    close $h;
+  }
+  for my $k (1 .. 4) {
+    mkchain ("comb_def/d0/c$k", "MATCH_SD");
+  }
+  for my $i (5 .. 8) {
+    open my $h, ">", sprintf ("comb_def/d0/f%02d.txt", $i) or die $!;
+    print $h "MATCH_SD $i\n";
+    close $h;
+  }
+  opendir my $dh, "comb_def/d0" or die $!;
+  my $seen_chain = 0;
+  my $chosen = "";
+  while (defined (my $ent = readdir $dh)) {
+    next if $ent eq "." || $ent eq "..";
+    if ($ent =~ /^c\d+$/) { $seen_chain = 1; }
+    elsif ($seen_chain && $ent =~ /^f\d+\.txt$/) { $chosen = $ent; }
+  }
+  closedir $dh;
+  die "no file after chain in readdir order" unless $chosen;
+  open my $ch, ">", "comb_def_target" or die $!;
+  print $ch $chosen;
+  close $ch;
+' || framework_failure_
+
+$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" CHAOS_STALE_REOPEN=d0 \
+  PATH="$shrunk_path" grep -r MATCH_SO comb_open \
+  < /dev/null > sr_open.out 2> sr_open.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'comb_open/d0' sr_open.err; then
+  echo "FAIL (stale_reopen walk_open_dir_entry): rc=$rc" >&2
+  cat sr_open.err >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" \
+  CHAOS_FSTATFS_TYPE=0xEF53 CHAOS_STALE_REOPEN=d0 \
+  PATH="$shrunk_path" grep -r MATCH_SF comb_files \
+  < /dev/null > sr_files.out 2> sr_files.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'comb_files/d0' sr_files.err; then
+  echo "FAIL (stale_reopen walk_search_files): rc=$rc" >&2
+  cat sr_files.err >&2
+  fail=1
+fi
+
+def_target=$(cat comb_def_target)
+$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" CHAOS_STALE_REOPEN=d0 \
+  PATH="$shrunk_path" grep -r -l MATCH_SD comb_def \
+  < /dev/null > "comb_def/d0/$def_target" 2> sr_def.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q "$def_target" sr_def.err; then
+  echo "FAIL (stale_reopen walk_search_deferred): rc=$rc target=$def_target" >&2
+  cat sr_def.err >&2
+  fail=1
+fi
+
+# 4. CHAOS_MUTATE_DIR_TO_FILE (search_as_file under -r and -R) and
+#    CHAOS_MUTATE_FILE_TO_DIR (worker fts_open fallback).
+mkdir -p mut_d2f mut_f2d/was_file || framework_failure_
+printf 'MATCH_D2F mutated regular\n' > mut_d2f/was_dir || framework_failure_
+printf 'MATCH_D2F sibling\n' > mut_d2f/other.txt || framework_failure_
+ln -s nope_missing mut_d2f/was_dir_lnk || framework_failure_
+
+cmp_walk "mutate_d2f -r" 4 "CHAOS_MUTATE_DIR_TO_FILE=was_dir" "" \
+  -r MATCH_D2F mut_d2f
+cmp_walk "mutate_d2f -R" 4 "CHAOS_MUTATE_DIR_TO_FILE=was_dir" "" \
+  -R MATCH_D2F mut_d2f
+cmp_walk "mutate_d2f -r --exclude" 4 "CHAOS_MUTATE_DIR_TO_FILE=was_dir" "" \
+  -r --exclude=was_dir MATCH_D2F mut_d2f
+cmp_walk "mutate_d2f broken symlink -R" 4 \
+  "CHAOS_MUTATE_DIR_TO_FILE=was_dir_lnk" "" -R MATCH_D2F mut_d2f
+
+printf 'MATCH_F2D inside dir\n' > mut_f2d/was_file/inner.txt || framework_failure_
+printf 'MATCH_F2D sibling\n' > mut_f2d/other.txt || framework_failure_
+
+cmp_walk "mutate_f2d -R (fts_open)" 4 "CHAOS_MUTATE_FILE_TO_DIR=was_file" "" \
+  -R MATCH_F2D mut_f2d
+cmp_walk "mutate_f2d -r -T (fts_open)" 4 "CHAOS_MUTATE_FILE_TO_DIR=was_file" "" \
+  -r -T MATCH_F2D mut_f2d
+cmp_walk "mutate_f2d -r NFS (fts_open)" 4 \
+  "CHAOS_MUTATE_FILE_TO_DIR=was_file CHAOS_FSTATFS_TYPE=0x6969" \
+  "LD_PRELOAD=$shim CHAOS_FSTATFS_TYPE=0x6969" \
+  -r MATCH_F2D mut_f2d
+
+# 5. walk_ent_defer_post with mid-file CHAOS_READ_EIO_AT during -r -c/-l/-L.
+mkdir -p eio_dir || framework_failure_
+$PERL -e '
+  open my $fh, ">", "eio_dir/big.txt" or die $!;
+  print $fh "MATCH_EIO first line\n";
+  print $fh (("x" x 99) . "\n") x 2200;
+  close $fh;
+' || framework_failure_
+
+for flag in -c -l -L; do
+  cmp_walk "walk_ent_defer_post EIO $flag" 4 \
+    "CHAOS_READ_EIO_AT=2" \
+    "LD_PRELOAD=$shim CHAOS_READ_EIO_AT=2" \
+    -r "$flag" MATCH_EIO eio_dir
+done
+
+# 6. GREP_THREADS=8,16 on grep-shrunk (WORK_QUEUE_CAP=4) with
+#    CHAOS_FAIL_PTHREAD_AT=1,2,3 exercising walk_recruit q_not_full_cv wakeup.
+mkdir -p rec_tree || framework_failure_
+$PERL -e '
+  open my $big, ">", "rec_tree/f00_big.txt" or die $!;
+  print $big "MATCH_REC big0\n" . (("a" x 99) . "\n") x 800;
+  close $big;
+  for my $i (1 .. 40) {
+    open my $fh, ">", sprintf ("rec_tree/f%02d.txt", $i) or die $!;
+    print $fh ($i % 3 == 0 ? "MATCH_REC $i\n" : "filler $i\n");
+    close $fh;
+  }
+' || framework_failure_
+
+for t in 8 16; do
+  for at in 1 2 3; do
+    cmp_walk "walk_recruit t=$t fail_pthread=$at" "$t" \
+      "CHAOS_FAIL_PTHREAD_AT=$at" "" -r -c MATCH_REC rec_tree
+  done
+done
+
+# 7. CHAOS_FSTATFS_TYPE=0xEF53 (ext4) vs 0x6969 (NFS) vs 0x01021994 (tmpfs)
+#    exercising walk_real_reg_fs and walk_inode_sort_useful (>16 entries).
+mkdir -p fs_tree || framework_failure_
+for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
+  printf 'line %s MATCH_FS_%s\n' "$i" "$i" > "fs_tree/f$i.txt" || framework_failure_
+done
+
+for fst in 0xEF53 0x6969 0x01021994; do
+  cmp_walk "fstatfs $fst -r -n" 4 \
+    "CHAOS_FSTATFS_TYPE=$fst" \
+    "LD_PRELOAD=$shim CHAOS_FSTATFS_TYPE=$fst" \
+    -r -n MATCH_FS_ fs_tree
+  cmp_walk "fstatfs $fst -r -c" 4 \
+    "CHAOS_FSTATFS_TYPE=$fst" \
+    "LD_PRELOAD=$shim CHAOS_FSTATFS_TYPE=$fst" \
+    -r -c MATCH_FS_ fs_tree
+done
+
+Exit $fail

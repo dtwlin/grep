@@ -1045,12 +1045,12 @@ walk_open_dir_entry (struct walk_dir *p, struct walk_ent *e, char const *path,
 
  search_as_file:
   if (!skipped_file (e->name, false, false)
-      && !S_ISLNK (st_out->st_mode)
+      && (walk.logical || !S_ISLNK (st_out->st_mode))
       && !(skip_devices (false) && is_device_mode (st_out->st_mode)))
     {
       e->kind = WALK_FILE;
       int pfd = walk.logical ? AT_FDCWD : walk_dir_fd (p);
-      if (pfd < 0)
+      if (pfd < 0 && !walk.logical)
         walk_ent_error (p, e, errno);
       else
         walk_search (p, pfd, e, true);

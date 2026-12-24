@@ -152,6 +152,7 @@ TESTS =						\
   options					\
   parallel-binary-boundaries			\
   parallel-boundary-cases			\
+  parallel-chunk-matrix-gaps			\
   parallel-chunked-mmap				\
   parallel-cli-flags				\
   parallel-coverage-complete			\
@@ -174,9 +175,11 @@ TESTS =						\
   parallel-sched-fuzz				\
   parallel-shrunk-limits			\
   parallel-stage1-optim				\
+  parallel-stream-faults			\
   parallel-stream-stdin				\
   parallel-stress-test				\
   parallel-tree-walk				\
+  parallel-walk-faults				\
   pcre						\
   pcre-abort					\
   pcre-ascii-digits				\
