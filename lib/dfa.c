@@ -2513,6 +2513,9 @@ reorder_tokens (struct dfa *d)
   for (idx_t i = 1; i < d->tindex; i++)
     map[i] = -1;
 
+  idx_t *queue = xnmalloc (d->nleaves, sizeof *queue);
+  queue[0] = 0;
+
   token *tokens = xnmalloc (d->nleaves, sizeof *tokens);
   position_set *follows = xnmalloc (d->nleaves, sizeof *follows);
   int *constraints = xnmalloc (d->nleaves, sizeof *constraints);
@@ -2520,34 +2523,40 @@ reorder_tokens (struct dfa *d)
                           ? xnmalloc (d->nleaves, sizeof *multibyte_prop)
                           : NULL);
 
-  for (idx_t i = 0; i < d->tindex; i++)
+  for (idx_t q = 0; q < nleaves; q++)
     {
-      if (map[i] < 0)
-        {
-          free (d->follows[i].elems);
-          d->follows[i].elems = NULL;
-          d->follows[i].nelem = 0;
-          continue;
-        }
-
-      tokens[map[i]] = d->tokens[i];
-      follows[map[i]] = d->follows[i];
-      constraints[map[i]] = d->constraints[i];
+      idx_t i = queue[q];
+      tokens[q] = d->tokens[i];
+      follows[q] = d->follows[i];
+      constraints[q] = d->constraints[i];
 
       if (multibyte_prop != NULL)
-        multibyte_prop[map[i]] = d->multibyte_prop[i];
+        multibyte_prop[q] = d->multibyte_prop[i];
 
       for (idx_t j = 0; j < d->follows[i].nelem; j++)
         {
-          if (map[d->follows[i].elems[j].index] == -1)
-            map[d->follows[i].elems[j].index] = nleaves++;
+          idx_t idx = d->follows[i].elems[j].index;
+          if (map[idx] == -1)
+            {
+              queue[nleaves] = idx;
+              map[idx] = nleaves++;
+            }
 
-          d->follows[i].elems[j].index = map[d->follows[i].elems[j].index];
+          d->follows[i].elems[j].index = map[idx];
         }
 
-      qsort (d->follows[i].elems, d->follows[i].nelem,
-             sizeof *d->follows[i].elems, compare);
+      if (d->follows[i].nelem > 1)
+        qsort (d->follows[i].elems, d->follows[i].nelem,
+               sizeof *d->follows[i].elems, compare);
     }
+
+  for (idx_t i = 0; i < d->tindex; i++)
+    if (map[i] < 0)
+      {
+        free (d->follows[i].elems);
+        d->follows[i].elems = NULL;
+        d->follows[i].nelem = 0;
+      }
 
   for (idx_t i = 0; i < nleaves; i++)
     {
@@ -2565,6 +2574,7 @@ reorder_tokens (struct dfa *d)
   free (follows);
   free (constraints);
   free (multibyte_prop);
+  free (queue);
   free (map);
 }
 

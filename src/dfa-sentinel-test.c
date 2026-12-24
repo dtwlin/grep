@@ -210,6 +210,42 @@ run_suite (struct localeinfo const *linfo, bool utf8)
                      DFA_EOL_NUL, false, false, 1);
   check_rw_sentinel ("rw-nul-miss-allow", linfo, "zzz", w_nul, w_nul_len, 'Q',
                      DFA_EOL_NUL, true, false, 1);
+
+  /* 3. Regression M10: reorder_tokens backward follow edges to nodes pruned
+     from follows[0] must populate all compacted slots and free cleanly.
+     In UTF-8 locales, word-boundary constraints fall back to dfaexec_noop
+     (delegating to regex) while still exercising superset dfacomp/free.  */
+  char const m10_abc[] = "abc\n";
+  check_ro_exec ("m10-end-lt-plus", linfo, "$(\\<a|a)+", m10_abc,
+                 (idx_t) sizeof m10_abc - 1, 0, false, utf8, 0, utf8);
+  check_ro_exec ("m10-end-lt-star", linfo, "$(\\<a|a)*", m10_abc,
+                 (idx_t) sizeof m10_abc - 1, 0, false, true, 0, utf8);
+
+  char const m10_bbc[] = "!bbc\n";
+  char const m10_bc[] = "!bc\n";
+  char const m10_bb[] = "!bb\n";
+  char const m10_ac[] = "!ac\n";
+  check_ro_exec ("m10-bang-b-bbc", linfo, "!\\b(\\Bb|b)+c", m10_bbc,
+                 (idx_t) sizeof m10_bbc - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m10-bang-b-bc", linfo, "!\\b(\\Bb|b)+c", m10_bc,
+                 (idx_t) sizeof m10_bc - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m10-bang-b-miss", linfo, "!\\b(\\Bb|b)+c", m10_ac,
+                 (idx_t) sizeof m10_ac - 1, 0, false, utf8, 0, utf8);
+  check_ro_exec ("m10-bang-b-bb", linfo, "!\\b(\\Bb|b)+", m10_bb,
+                 (idx_t) sizeof m10_bb - 1, 0, false, true, 0, utf8);
+
+  char const m10_aa[] = "aa\n";
+  char const m10_a[] = "a\n";
+  check_ro_exec ("m10-lt-B-aa", linfo, "\\<(\\Ba|a)+", m10_aa,
+                 (idx_t) sizeof m10_aa - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m10-lt-B-a", linfo, "\\<(\\Ba|a)+", m10_a,
+                 (idx_t) sizeof m10_a - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m10-lt-B-miss", linfo, "\\<(\\Ba|a)+", m10_bb,
+                 (idx_t) sizeof m10_bb - 1, 0, false, utf8, 0, utf8);
+
+  char const m10_abbb[] = "abbb\n";
+  check_ro_exec ("m10-a-b-B-miss", linfo, "a\\b(\\Bb|b)+", m10_abbb,
+                 (idx_t) sizeof m10_abbb - 1, 0, false, utf8, 0, utf8);
 }
 
 int
