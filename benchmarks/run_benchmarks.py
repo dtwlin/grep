@@ -188,6 +188,25 @@ def run_once(binary, args, env_vars=None, pipe_mode=None, preexec_fn=None):
     stderr_sha = hashlib.sha256(normalize_err(proc.stderr)).hexdigest()
     return duration_ms, proc.returncode, stdout_sha, stderr_sha, len(proc.stdout)
 
+def supports_pcre(binary):
+    """Return True if BINARY supports Perl regular expressions (-P)."""
+    try:
+        p = subprocess.run(
+            [binary, "-Pq", "."],
+            input=b".\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        return p.returncode == 0 and p.stderr == b""
+    except OSError:
+        return False
+
+
+def uses_pcre(args):
+    return "-P" in args or "--perl-regexp" in args
+
+
 def run_edge_case_conformance():
     print("================================================================================")
     print("               AUTOMATED EDGE-CASE CONFORMANCE VERIFICATION                    ")
@@ -745,10 +764,20 @@ def run_edge_case_conformance():
     checks.append(("Refactor backref ERE {m,n}", ["-E", "([a-z]{2,4})\\1", bref_edge_file], None, None))
     checks.append(("Refactor backref BRE \\{m,n\\}", [r"\([a-z]\{2,4\}\)\1", bref_edge_file], None, None))
 
+    pcre_ok = supports_pcre(CURRENT_BIN)
+    if BASELINE_BIN != CURRENT_BIN:
+        pcre_ok = pcre_ok and supports_pcre(BASELINE_BIN)
+    if not pcre_ok:
+        print("PCRE2 (-P) not available; skipping -P conformance checks.")
+
     passed = 0
+    skipped_pcre = 0
     total = len(checks)
     try:
         for name, args, env_vars, preexec in checks:
+            if not pcre_ok and uses_pcre(args):
+                skipped_pcre += 1
+                continue
             b_env = dict(env_vars) if env_vars else {}
             if BASELINE_BIN == CURRENT_BIN:
                 b_env["GREP_THREADS"] = "1"
@@ -768,7 +797,17 @@ def run_edge_case_conformance():
             os.chmod(unread_slash_dir, 0o755)
             shutil.rmtree(unread_slash_dir, ignore_errors=True)
 
-    print(f"\nAll {passed}/{total} edge-case conformance checks PASSED 100% byte-for-byte!\n")
+    ran = total - skipped_pcre
+    if skipped_pcre:
+        print(
+            f"\nAll {passed}/{ran} edge-case conformance checks PASSED "
+            f"100% byte-for-byte ({skipped_pcre} PCRE checks skipped)!\n"
+        )
+    else:
+        print(
+            f"\nAll {passed}/{total} edge-case conformance checks PASSED "
+            f"100% byte-for-byte!\n"
+        )
 
 def benchmark(num_runs=5):
     if not os.path.exists(SINGLE_FILE) or not os.path.exists(TREE_DIR):
@@ -784,12 +823,18 @@ def benchmark(num_runs=5):
 
     sizes = {w["id"]: get_total_size(w["size_source"]) for w in WORKLOADS}
 
+    pcre_ok = supports_pcre(CURRENT_BIN)
+    if BASELINE_BIN != CURRENT_BIN:
+        pcre_ok = pcre_ok and supports_pcre(BASELINE_BIN)
+
     results = []
 
     for w in WORKLOADS:
         wid = w["id"]
         wname = w["name"]
         args = w["cmd"]
+        if not pcre_ok and uses_pcre(args):
+            continue
         pipe_mode = w["pipe_mode"]
         size_bytes = sizes[wid]
         size_gb = size_bytes / (1024 ** 3)

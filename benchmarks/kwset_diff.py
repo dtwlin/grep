@@ -252,7 +252,24 @@ class Case:
         self.desc = ''
 
 
-def build_case(idx, seed, workdir, corpus, locales, sizes_only=None):
+def supports_pcre(binary):
+    """Return True if BINARY supports Perl regular expressions (-P)."""
+    try:
+        p = subprocess.run(
+            ['grep', '-Pq', '.'],
+            executable=binary,
+            input=b'.\n',
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        return p.returncode == 0 and p.stderr == b''
+    except OSError:
+        return False
+
+
+def build_case(idx, seed, workdir, corpus, locales, sizes_only=None,
+               pcre_ok=True):
     rng = random.Random(seed * 1000003 + idx)
     case = Case(idx, workdir)
     locale = rng.choice(locales)
@@ -299,7 +316,7 @@ def build_case(idx, seed, workdir, corpus, locales, sizes_only=None):
             regex = b'(' + regex + b')[a-z]*'
         opts = ['-E'] + rng.choice([[], ['-i'], ['-o'], ['-c'], ['-w']])
         patarg = ['-e', regex]
-    elif mode < 0.14:
+    elif pcre_ok and mode < 0.14:
         # -P with a literal, which uses the literal pre-filter.
         lit = pats[0] if pats[0] else b'ab'
         lit = lit.replace(b'\\', b'')
@@ -578,8 +595,8 @@ def multi_file(pats, nlines):
     return bytes(out)
 
 
-def build_sweep(workdir, full, locales):
-    """Return the list of SweepCase, and the number of skipped cases."""
+def build_sweep(workdir, full, locales, pcre_ok=True):
+    """Return the list of SweepCase and the number of skipped PCRE cases."""
     root = os.path.join(workdir, 'sweep')
     os.makedirs(root, exist_ok=True)
     locs = ['C'] + [x for x in locales if 'utf' in x.lower()][:1]
@@ -645,17 +662,20 @@ def build_sweep(workdir, full, locales):
         ['-F', '-n'], [dup])
 
     # 4. Self-overlapping traps with fixed expected output.
+    skipped_pcre = 0
     for name, o, hay, match in SWEEP_TRAPS:
+        if not pcre_ok and '-P' in o:
+            skipped_pcre += 1
+            continue
         w = width_for(len(hay)) - 32
         lines = [b'x' * k + hay + b'x' * (w - k - len(hay) - 1)
                  for k in range(32)]
         path = write(os.path.join(root, 'trap-' + name),
                      b'\n'.join(lines) + b'\n')
         add(f'trap {name}', o, path, expect=(0, (match + b'\n') * 32, b''))
-    # The traps run in the C locale.
-    for c in cases[-len(SWEEP_TRAPS):]:
-        c.env = {'LC_ALL': 'C'}
-    return cases
+        # The traps run in the C locale.
+        cases[-1].env = {'LC_ALL': 'C'}
+    return cases, skipped_pcre
 
 
 def check_sweep(case, baseline, candidate, threads, stdin_threads):
@@ -689,10 +709,11 @@ def check_sweep(case, baseline, candidate, threads, stdin_threads):
     return runs, failures
 
 
-def run_sweep(baseline, candidate, threads, workdir, full, locales, jobs):
+def run_sweep(baseline, candidate, threads, workdir, full, locales, jobs,
+              pcre_ok=True):
     """Run the sweep; return the number of failures."""
     start = time.monotonic()
-    cases = build_sweep(workdir, full, locales)
+    cases, skipped_pcre = build_sweep(workdir, full, locales, pcre_ok=pcre_ok)
 
     def one(item):
         i, case = item
@@ -714,9 +735,11 @@ def run_sweep(baseline, candidate, threads, workdir, full, locales, jobs):
                       f'args={case.args!r} input={case.path} {failures}',
                       flush=True)
     nexp = sum(c.expect is not None for c in cases)
+    skip_note = f', {skipped_pcre} PCRE skipped' if skipped_pcre else ''
     print(f'sweep{" (full)" if full else ""}: {len(cases)} configurations '
           f'({nexp} with an expected output), {nruns} runs, '
-          f'{nfail} failures, {time.monotonic() - start:.1f}s', flush=True)
+          f'{nfail} failures{skip_note}, '
+          f'{time.monotonic() - start:.1f}s', flush=True)
     return nfail
 
 
@@ -756,12 +779,18 @@ def main():
     rng = random.Random(opts.seed)
     corpus = Corpus(opts.corpus, rng)
     locales = available_locales()
-    print(f'locales: {locales}; corpus files: {len(corpus.files)}; '
-          f'workdir: {workdir}', flush=True)
+    pcre_ok = supports_pcre(candidate)
+    if os.path.realpath(baseline) != os.path.realpath(candidate):
+        pcre_ok = pcre_ok and supports_pcre(baseline)
+    print(f'locales: {locales}; pcre: {pcre_ok}; '
+          f'corpus files: {len(corpus.files)}; workdir: {workdir}',
+          flush=True)
+    if not pcre_ok:
+        print('PCRE2 (-P) disabled; skipping -P cases', flush=True)
 
     def one(idx):
         case = build_case(idx, opts.seed, workdir, corpus, locales,
-                          opts.set_size)
+                          opts.set_size, pcre_ok=pcre_ok)
         want, failures = check_case(case, baseline, candidate, threads)
         shared = False
         if failures and opts.control:
@@ -797,7 +826,7 @@ def main():
           f'{npre} pre-existing failures shared with the control build')
     if not opts.no_sweep:
         nfail += run_sweep(baseline, candidate, threads, workdir, opts.full,
-                           locales, opts.jobs)
+                           locales, opts.jobs, pcre_ok=pcre_ok)
     if not opts.workdir and nfail == 0:
         shutil.rmtree(workdir, ignore_errors=True)
     return 1 if nfail else 0

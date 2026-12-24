@@ -200,13 +200,29 @@ walk_free_thread_buffers (void)
 enum { WALK_DIR_FLAGS = (O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOCTTY
                          | O_NONBLOCK) };
 
+/* Serialize gnulib's rpl_fcntl_DUPFD_CLOEXEC, which writes a static cache
+   flag on every call.  Used only on the cold fd <= 2 relocation path and
+   on platforms without getdents64.  */
+static pthread_mutex_t dupfd_cloexec_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int
+walk_dupfd_cloexec (int fd)
+{
+  pthread_mutex_lock (&dupfd_cloexec_mu);
+  int nfd = fcntl (fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  int err = errno;
+  pthread_mutex_unlock (&dupfd_cloexec_mu);
+  errno = err;
+  return nfd;
+}
+
 /* Return FD, or a duplicate of it that is not a standard descriptor.  */
 static int
 walk_fd_safer (int fd)
 {
   if (0 <= fd && fd <= STDERR_FILENO)
     {
-      int nfd = fcntl (fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      int nfd = walk_dupfd_cloexec (fd);
       int err = errno;
       close (fd);
       errno = err;
@@ -671,7 +687,7 @@ walk_read_entries (int fd, struct walk_dir *d)
         }
     }
 #else
-  int dfd = fcntl (fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  int dfd = walk_dupfd_cloexec (fd);
   DIR *dirp = dfd < 0 ? nullptr : fdopendir (dfd);
   if (!dirp)
     {

@@ -1,0 +1,126 @@
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CHECK_PROGS: >-
+    grep-hooks grep-shrunk dfa-prefilter-test dfa-sentinel-test
+    dfasearch-unit-test grep-helpers-test kwsearch-unit-test
+    kwset-unit-test pcresearch-unit-test
+
+jobs:
+  nightly-full:
+    name: Nightly Full Conformance & Expensive Suite (AVX2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint build-essential gettext gperf \
+            libpcre2-dev locales-all pkg-config texinfo wget xz-utils
+
+      - name: Cache baseline grep
+        id: cache-baseline
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/grep-baseline
+          key: >-
+            ${{ runner.os }}-${{ runner.arch }}-baseline-e187ca5-${{
+            steps.gnulib-rev.outputs.sha }}
+
+      - name: Build baseline grep
+        if: steps.cache-baseline.outputs.cache-hit != 'true'
+        run: |
+          benchmarks/build_baseline.sh --gnulib gnulib \
+            --out benchmarks/grep-baseline --jobs "$(nproc)"
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure (C1 AVX2)
+        run: |
+          cflags="-O3 -march=native -flto=auto -fno-plt"
+          cflags="$cflags -fomit-frame-pointer -falign-functions=32"
+          cflags="$cflags -falign-loops=32"
+          ./configure --disable-gcc-warnings CFLAGS="$cflags"
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          make -C src $CHECK_PROGS -j"$(nproc)"
+
+      - name: Run full test suite (including expensive tests)
+        env:
+          RUN_EXPENSIVE_TESTS: "yes"
+        run: |
+          make check -C tests -j"$(nproc)" || {
+            cat tests/test-suite.log
+            exit 1
+          }
+
+      - name: Run full tree_conformance suite
+        run: |
+          python3 benchmarks/tree_conformance.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --work-dir=/tmp/tc-nightly \
+            --threads=1,2,7,16,32
+
+      - name: Run full-matrix exhaustive_gap_fuzzer
+        run: |
+          python3 benchmarks/exhaustive_gap_fuzzer.py \
+            --repo-root=. \
+            --full-matrix
+
+      - name: Run full kwset_diff sweep
+        run: |
+          python3 benchmarks/kwset_diff.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --full \
+            --cases=1000 \
+            --threads=1,2,7,16

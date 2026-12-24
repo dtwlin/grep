@@ -579,22 +579,27 @@ option is always to improve tests.  You never know what you might
 uncover when you improve test coverage, and even if you don't find
 any bugs your contribution is sure to be appreciated.
 
-A good way to quickly assess current test coverage is to use "lcov"
-to generate HTML coverage reports.  Follow these steps:
+A good way to measure current test coverage across both AVX2 and SWAR
+code paths (including the parallel engine, hook/shrunk binaries, and C
+unit test harnesses) is to build with atomic gcov instrumentation and
+run benchmarks/coverage_report.py:
 
-  # configure with coverage information
-  ./configure CFLAGS="-g -fprofile-arcs -ftest-coverage"
-  make
-  # run whatever tests you want, i.e.:
-  make check
-  # run lcov
-  lcov -t grep -q -d lib -b lib -o lib.lcov -c
-  lcov -t grep -q -d src -b src -o src.lcov -c
-  # generate HTML from the output
-  genhtml -p `pwd` -t grep -q --output-directory lcov-html *.lcov
+  # configure with thread-safe gcov coverage (use -mno-avx2 for SWAR)
+  ./configure --disable-gcc-warnings \
+    CFLAGS="-O0 -g -march=native --coverage -fprofile-update=atomic" \
+    LDFLAGS="--coverage"
+  make -j"$(nproc)"
+  make -C src -j"$(nproc)" grep-hooks grep-shrunk dfa-prefilter-test \
+    dfa-sentinel-test dfasearch-unit-test grep-helpers-test \
+    kwsearch-unit-test kwset-unit-test pcresearch-unit-test
+  # run the full test suite
+  PL_TIMEOUT=180 make check -C tests -j"$(nproc)"
+  # print merged union + release-only coverage and enforce floor checks
+  python3 benchmarks/coverage_report.py --build-dir . \
+    --variant avx2 --check-thresholds
 
-Then just open the index.html file (in the generated lcov-html directory)
-in your favorite web browser.
+Pass --variant swar for a -mno-avx2 build, and add --list-uncovered to
+inspect remaining uncovered functions and blocks per file.
 
 ========================================================================
 Copyright (C) 2009-2026 Free Software Foundation, Inc.

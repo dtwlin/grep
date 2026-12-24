@@ -8,6 +8,7 @@
 import argparse
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -464,6 +465,7 @@ def suite_fault_injection_and_walker_defer(
 ) -> list[str]:
     failures = []
     cc = os.environ.get("CC", "cc")
+    cc_argv = shlex.split(cc)
     fail_pt_c = os.path.join(td, "fail_pthread.c")
     fail_pt_so = os.path.join(td, "fail_pthread.so")
     with open(fail_pt_c, "w") as f:
@@ -496,8 +498,20 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     if (
         not os.environ.get("ASAN_OPTIONS")
         and not os.environ.get("TSAN_OPTIONS")
+        and cc_argv
+        and shutil.which(cc_argv[0])
         and subprocess.run(
-            [cc, "-shared", "-fPIC", "-O2", fail_pt_c, "-o", fail_pt_so, "-ldl", "-lpthread"],
+            cc_argv
+            + [
+                "-shared",
+                "-fPIC",
+                "-O2",
+                fail_pt_c,
+                "-o",
+                fail_pt_so,
+                "-ldl",
+                "-lpthread",
+            ],
             stderr=subprocess.DEVNULL,
         ).returncode
         == 0

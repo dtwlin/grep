@@ -11,6 +11,29 @@ on:
 permissions:
   contents: write
 
+env:
+  CHECK_PROGS: >-
+    grep-hooks grep-shrunk dfa-prefilter-test dfa-sentinel-test
+    dfasearch-unit-test grep-helpers-test kwsearch-unit-test
+    kwset-unit-test pcresearch-unit-test
+  RELEASE_TESTS: >-
+    help-version dfa-prefilter-unit dfa-sentinel-unit dfasearch-unit
+    grep-helpers-unit kwsearch-unit kwset-unit pcresearch-unit
+    parallel-binary-boundaries parallel-boundary-cases
+    parallel-chunk-matrix-gaps parallel-chunked-mmap
+    parallel-cli-flags parallel-coverage-complete
+    parallel-coverage-edge-cases parallel-delay-sites
+    parallel-early-exit parallel-env-limits
+    parallel-exhaustive-gaps parallel-fault-injection
+    parallel-flag-pairwise parallel-gcov-branches
+    parallel-io-faults parallel-kwset-ac parallel-locales
+    parallel-matrix parallel-multithread-cases parallel-os-edges
+    parallel-pcre-must parallel-prefilter-log parallel-refactor
+    parallel-route-trace parallel-sched-fuzz
+    parallel-shrunk-limits parallel-stage1-optim
+    parallel-stream-faults parallel-stream-stdin
+    parallel-stress-test parallel-tree-walk parallel-walk-faults
+
 jobs:
   build-artifacts:
     name: Build (${{ matrix.target }})
@@ -21,10 +44,14 @@ jobs:
         include:
           - target: linux-x86_64-avx2
             os: ubuntu-latest
-            cflags: "-O3 -mavx2 -flto=auto -fno-plt -fomit-frame-pointer -falign-functions=32 -falign-loops=32"
+            cflags: >-
+              -O3 -mavx2 -flto=auto -fno-plt -fomit-frame-pointer
+              -falign-functions=32 -falign-loops=32
           - target: linux-x86_64-portable
             os: ubuntu-latest
-            cflags: "-O3 -mno-avx2 -flto=auto -fno-plt -fomit-frame-pointer -falign-functions=32 -falign-loops=32"
+            cflags: >-
+              -O3 -mno-avx2 -flto=auto -fno-plt -fomit-frame-pointer
+              -falign-functions=32 -falign-loops=32
           - target: macos-arm64
             os: macos-latest
             cflags: "-O3"
@@ -37,7 +64,8 @@ jobs:
       - name: Get gnulib submodule revision
         id: gnulib-rev
         run: |
-          echo "sha=$(git ls-tree HEAD gnulib | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache gnulib submodule
         uses: actions/cache@v4
@@ -45,13 +73,16 @@ jobs:
           path: |
             gnulib
             .git/modules/gnulib
-          key: ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
 
       - name: Initialize gnulib submodule
         run: |
-          git config submodule.gnulib.url https://github.com/coreutils/gnulib.git
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
           git submodule update --init --depth 1 gnulib || {
-            git config submodule.gnulib.url https://git.savannah.gnu.org/git/gnulib
+            git config submodule.gnulib.url "$sv_url"
             git submodule update --init --depth 1 gnulib
           }
 
@@ -61,7 +92,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             autoconf automake autopoint build-essential gettext gperf \
-            libpcre2-dev pkg-config texinfo wget xz-utils
+            libpcre2-dev locales-all pkg-config texinfo wget xz-utils
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
@@ -69,41 +100,86 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          for pkg in autoconf automake gettext gperf texinfo wget xz pcre2; do
-            brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          for pkg in autoconf automake gettext gperf texinfo wget xz \
+                     pcre2; do
+            brew list --versions "$pkg" >/dev/null 2>&1 \
+              || brew install "$pkg"
           done
           if ! command -v pkg-config >/dev/null 2>&1; then
             brew install pkgconf || brew install pkg-config
           fi
           echo "$(brew --prefix texinfo)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
-          echo "ACLOCAL_PATH=$(brew --prefix)/share/aclocal" >> "$GITHUB_ENV"
+          echo "ACLOCAL_PATH=$(brew --prefix)/share/aclocal" \
+            >> "$GITHUB_ENV"
 
-      - name: Bootstrap, configure & build
+      - name: Bootstrap, configure, build & test
+        env:
+          DELAY_USEC: "400"
         run: |
           GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
-          ./configure --disable-gcc-warnings CFLAGS="${{ matrix.cflags }}" --prefix="/usr/local"
+          ./configure --disable-gcc-warnings \
+            CFLAGS="${{ matrix.cflags }}" --prefix="/usr/local"
           ncpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
           make -j"$ncpus"
+          make -C src $CHECK_PROGS -j"$ncpus"
           make check -C tests -j"$ncpus" \
-            TESTS="parallel-tree-walk parallel-chunked-mmap parallel-stream-stdin parallel-kwset-ac parallel-pcre-must parallel-env-limits parallel-coverage-edge-cases parallel-boundary-cases parallel-multithread-cases parallel-stress-test"
+            TESTS="$RELEASE_TESTS" || {
+            cat tests/test-suite.log
+            exit 1
+          }
 
-      - name: Package release archive
+      - name: Stage, smoke-test & package release archive
         run: |
           version="${GITHUB_REF_NAME:-$(git describe --tags --always)}"
           pkg_name="supercharged-grep-${version}-${{ matrix.target }}"
+          dest_dir="$RUNNER_TEMP/dest-${{ matrix.target }}"
           stage_dir="$RUNNER_TEMP/$pkg_name"
+          rm -rf "$dest_dir" "$stage_dir"
+          make install DESTDIR="$dest_dir"
           mkdir -p "$stage_dir/bin" "$stage_dir/share/man/man1"
-          cp src/grep src/egrep src/fgrep "$stage_dir/bin/"
-          cp doc/grep.1 "$stage_dir/share/man/man1/" 2>/dev/null || true
-          cp README.md BENCHMARK_RESULTS.md COPYING AUTHORS "$stage_dir/"
+          cp "$dest_dir/usr/local/bin/grep" \
+             "$dest_dir/usr/local/bin/egrep" \
+             "$dest_dir/usr/local/bin/fgrep" \
+             "$stage_dir/bin/"
+          cp "$dest_dir/usr/local/share/man/man1/grep.1" \
+             "$stage_dir/share/man/man1/" 2>/dev/null || true
+          cp README.md BENCHMARK_RESULTS.md COPYING AUTHORS \
+             "$stage_dir/"
+
+          # Smoke-test staged bin/grep, bin/egrep, and bin/fgrep.
+          smoke_dir="$RUNNER_TEMP/smoke-${{ matrix.target }}"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir/sub"
+          printf 'alpha a.b\nbeta\n' > "$smoke_dir/sub/f.txt"
+          PATH="$stage_dir/bin:$PATH"
+          export PATH
+          "$stage_dir/bin/grep" --version \
+            | "$stage_dir/bin/grep" -F "Supercharged grep"
+          out=$("$stage_dir/bin/grep" -r alpha "$smoke_dir")
+          test "$out" = "$smoke_dir/sub/f.txt:alpha a.b"
+          out=$("$stage_dir/bin/egrep" 'alp(ha|xx)' "$smoke_dir/sub/f.txt")
+          test "$out" = "alpha a.b"
+          out=$("$stage_dir/bin/fgrep" 'a.b' "$smoke_dir/sub/f.txt")
+          test "$out" = "alpha a.b"
+          set +e
+          "$stage_dir/bin/grep" -q nomatch "$smoke_dir/sub/f.txt"
+          rc1=$?
+          "$stage_dir/bin/grep" -q alpha "$smoke_dir/missing" 2>/dev/null
+          rc2=$?
+          set -e
+          test "$rc1" -eq 1
+          test "$rc2" -eq 2
+          rm -rf "$smoke_dir"
+
           mkdir -p dist
           tar -C "$RUNNER_TEMP" -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256"
           else
-            shasum -a 256 "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256"
+            shasum -a 256 "${pkg_name}.tar.gz" \
+              > "${pkg_name}.tar.gz.sha256"
           fi
 
       - name: Upload artifact
