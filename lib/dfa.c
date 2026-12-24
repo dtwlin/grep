@@ -2435,7 +2435,7 @@ enum
 
 static void
 merge_nfa_state (struct dfa *d, idx_t tindex, char *flags,
-                 position_set *merged)
+                 position_set *merged, idx_t *queue, idx_t *qtail)
 {
   position_set *follows = d->follows;
   idx_t nelem = 0;
@@ -2491,7 +2491,11 @@ merge_nfa_state (struct dfa *d, idx_t tindex, char *flags,
         }
 
       follows[tindex].elems[nelem++] = follows[tindex].elems[i];
-      flags[sindex] |= OPT_QUEUED;
+      if (!(flags[sindex] & OPT_QUEUED))
+        {
+          flags[sindex] |= OPT_QUEUED;
+          queue[(*qtail)++] = sindex;
+        }
     }
 
   follows[tindex].nelem = nelem;
@@ -2598,7 +2602,10 @@ dfaoptimize (struct dfa *d)
         }
     }
 
+  idx_t *queue = xnmalloc (d->tindex, sizeof *queue);
+  idx_t qhead = 0, qtail = 0;
   flags[0] |= OPT_QUEUED;
+  queue[qtail++] = 0;
 
   position_set merged0;
   position_set *merged = &merged0;
@@ -2606,12 +2613,12 @@ dfaoptimize (struct dfa *d)
 
   d->constraints = xicalloc (d->tindex, sizeof *d->constraints);
 
-  for (idx_t i = 0; i < d->tindex; i++)
-    if (flags[i] & OPT_QUEUED)
-      merge_nfa_state (d, i, flags, merged);
+  while (qhead < qtail)
+    merge_nfa_state (d, queue[qhead++], flags, merged, queue, &qtail);
 
   reorder_tokens (d);
 
+  free (queue);
   free (merged->elems);
   free (flags);
 }

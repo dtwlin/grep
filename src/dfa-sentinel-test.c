@@ -246,6 +246,28 @@ run_suite (struct localeinfo const *linfo, bool utf8)
   char const m10_abbb[] = "abbb\n";
   check_ro_exec ("m10-a-b-B-miss", linfo, "a\\b(\\Bb|b)+", m10_abbb,
                  (idx_t) sizeof m10_abbb - 1, 0, false, utf8, 0, utf8);
+
+  /* 4. Regression M11: dfaoptimize must also traverse backward follow edges
+     via a BFS worklist so END constraints are folded into nodes discovered
+     from later positions (e.g. '^!\b(\Bb|c)+$' matching '!cb' and '!cbb').  */
+  char const m11_cb[] = "!cb\n";
+  char const m11_cbb[] = "!cbb\n";
+  char const m11_c[] = "!c\n";
+  char const m11_b[] = "!b\n";
+  check_ro_exec ("m11-cb", linfo, "^!\\b(\\Bb|c)+$", m11_cb,
+                 (idx_t) sizeof m11_cb - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m11-cbb", linfo, "^!\\b(\\Bb|c)+$", m11_cbb,
+                 (idx_t) sizeof m11_cbb - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m11-c", linfo, "^!\\b(\\Bb|c)+$", m11_c,
+                 (idx_t) sizeof m11_c - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m11-b-miss", linfo, "^!\\b(\\Bb|c)+$", m11_b,
+                 (idx_t) sizeof m11_b - 1, 0, false, utf8, 0, utf8);
+  check_ro_exec ("m11-lt-bc", linfo, "^!\\<(\\Bb|\\<b)*c$", m10_bc,
+                 (idx_t) sizeof m10_bc - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m11-lt-bbc", linfo, "^!\\<(\\Bb|\\<b)*c$", m10_bbc,
+                 (idx_t) sizeof m10_bbc - 1, 0, false, true, 0, utf8);
+  check_ro_exec ("m11-lt-miss", linfo, "^!\\<(\\Bb|\\<b)*c$", m10_ac,
+                 (idx_t) sizeof m10_ac - 1, 0, false, utf8, 0, utf8);
 }
 
 int
