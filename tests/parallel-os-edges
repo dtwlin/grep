@@ -1,0 +1,643 @@
+#! /bin/sh
+# Portable OS-edge, environment, RLIMIT, PTY/color, wrapper, SIGPIPE-IGN,
+# and CLI-option interaction tests for parallel grep (src/grep + src/grep-shrunk).
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+
+shrunk_path="$(pl_bin_dir shrunk):$PATH"
+rel_path="$(pl_bin_dir rel):$PATH"
+fail=0
+
+# Compact fixtures tuned to grep-shrunk thresholds (CHUNK_FILE_MIN=128KiB,
+# SLICE_BUF_SIZE=4KiB, WALK_BATCH=8).
+$PERL -e '
+  use strict;
+  use warnings;
+  sub put {
+    my ($f, $s) = @_;
+    open my $h, ">", $f or die "$f: $!";
+    print $h $s;
+    close $h;
+  }
+  my $big = "";
+  for my $i (1 .. 2600) {
+    if ($i == 5 || $i == 1300 || $i == 2595) {
+      $big .= "line $i MATCH_OS alpha " . ("x" x 40) . "\n";
+    } else {
+      $big .= "line $i filler beta " . ("y" x 40) . "\n";
+    }
+  }
+  put ("big.txt", $big);
+
+  my $bigbin = ("q" x 100) . "\0" . ("q" x 140000) . "\nMATCH_OS bin\n";
+  put ("bigbin.dat", $bigbin);
+
+  my $pipe = "";
+  for my $i (1 .. 360) {
+    $pipe .= ($i % 45 == 0 ? "row $i MATCH_OS pipe " : "row $i filler ")
+             . ("p" x 50) . "\n";
+  }
+  put ("pipe.txt", $pipe);
+
+  mkdir "tree"; mkdir "tree/sub";
+  put ("tree/a.txt", "first MATCH_OS hit\nplain line\n");
+  put ("tree/b.txt", "no hit here\nsecond line\n");
+  put ("tree/sub/c.txt", "nested MATCH_OS hit\n");
+  put ("tree/bin.dat", "pre\0MATCH_OS bin\n");
+
+  mkdir "sym_tree"; mkdir "sym_tree/real_sub";
+  put ("sym_tree/real_sub/s.txt", "MATCH_SYM inside\n");
+  put ("sym_tree/base.txt", "MATCH_SYM base\n");
+  symlink ("real_sub", "sym_tree/link_sub") or die $!;
+
+  mkdir "cmd18";
+  for my $i (1 .. 18) {
+    put (sprintf ("cmd18/f%02d.txt", $i),
+         ($i % 3 == 0 ? "MATCH_OS file $i\n" : "plain $i\n"));
+  }
+' || framework_failure_
+
+# Helper: compare GREP_THREADS=1 (rel) vs GREP_THREADS=4 (shrunk).
+# $1=label $2=input (-, FILE, |FILE) $3=extra_env $4...=grep args
+cmp_os ()
+{
+  co_label=$1 co_in=$2 co_env=$3
+  shift 3
+  case $co_in in
+    -)
+      $pl_timeout env GREP_THREADS=1 $co_env PATH="$rel_path" \
+        grep "$@" < /dev/null > co_exp.out 2> co_exp.err
+      echo $? > co_exp.rc
+      $pl_timeout env GREP_THREADS=4 $co_env PATH="$shrunk_path" \
+        grep "$@" < /dev/null > co_got.out 2> co_got.err
+      echo $? > co_got.rc
+      ;;
+    \|*)
+      co_f=${co_in#\|}
+      pl_with_sig_dfl cat "$co_f" 2>/dev/null \
+        | $pl_timeout env GREP_THREADS=1 $co_env PATH="$rel_path" \
+            grep "$@" > co_exp.out 2> co_exp.err
+      echo $? > co_exp.rc
+      pl_with_sig_dfl cat "$co_f" 2>/dev/null \
+        | $pl_timeout env GREP_THREADS=4 $co_env PATH="$shrunk_path" \
+            grep "$@" > co_got.out 2> co_got.err
+      echo $? > co_got.rc
+      ;;
+    *)
+      $pl_timeout env GREP_THREADS=1 $co_env PATH="$rel_path" \
+        grep "$@" < "$co_in" > co_exp.out 2> co_exp.err
+      echo $? > co_exp.rc
+      $pl_timeout env GREP_THREADS=4 $co_env PATH="$shrunk_path" \
+        grep "$@" < "$co_in" > co_got.out 2> co_got.err
+      echo $? > co_got.rc
+      ;;
+  esac
+  if test "$(cat co_exp.rc)" -gt 2 \
+     || ! compare co_exp.rc co_got.rc || ! compare co_exp.out co_got.out \
+     || ! compare co_exp.err co_got.err; then
+    echo "FAIL ($co_label): in=$co_in env=[$co_env] args=[$*]" >&2
+    fail=1
+  fi
+}
+
+# =====================================================================
+# 1. Closed stdout (1>&-) & closed stderr (2>&-) across serial, ROB
+#    (file-queue), chunked, piped (stdin-slice), and -r tree (walk-dirs).
+# =====================================================================
+check_closed_fd ()
+{
+  cf_label=$1 cf_fd=$2 cf_in=$3
+  shift 3
+  for side in exp got; do
+    if test "$side" = exp; then
+      cf_t=1 cf_p="$rel_path"
+    else
+      cf_t=4 cf_p="$shrunk_path"
+    fi
+    if test "$cf_fd" = 1; then
+      case $cf_in in
+        -)
+          $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
+            grep "$@" < /dev/null 1>&- 2> "cf_$side.err"
+          echo $? > "cf_$side.rc"
+          ;;
+        \|*)
+          pl_with_sig_dfl cat "${cf_in#\|}" 2>/dev/null \
+            | $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
+                grep "$@" 1>&- 2> "cf_$side.err"
+          echo $? > "cf_$side.rc"
+          ;;
+      esac
+      : > "cf_$side.out"
+    else
+      case $cf_in in
+        -)
+          $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
+            grep "$@" < /dev/null > "cf_$side.out" 2>&-
+          echo $? > "cf_$side.rc"
+          ;;
+        \|*)
+          pl_with_sig_dfl cat "${cf_in#\|}" 2>/dev/null \
+            | $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
+                grep "$@" > "cf_$side.out" 2>&-
+          echo $? > "cf_$side.rc"
+          ;;
+      esac
+      : > "cf_$side.err"
+    fi
+  done
+  if test "$(cat cf_exp.rc)" -gt 2 \
+     || ! compare cf_exp.rc cf_got.rc || ! compare cf_exp.out cf_got.out \
+     || ! compare cf_exp.err cf_got.err; then
+    echo "FAIL (closed fd $cf_fd: $cf_label): args=[$*]" >&2
+    fail=1
+  fi
+}
+
+for cfd in 1 2; do
+  # Serial single file: match, no-match, input error.
+  check_closed_fd "serial match" "$cfd" - MATCH_OS tree/a.txt
+  check_closed_fd "serial nomatch" "$cfd" - NO_SUCH_PAT tree/a.txt
+  check_closed_fd "serial err" "$cfd" - MATCH_OS no_such_file.txt
+  # ROB file-queue: match, no-match, error+match.
+  check_closed_fd "rob match" "$cfd" - MATCH_OS tree/a.txt tree/b.txt
+  check_closed_fd "rob nomatch" "$cfd" - NO_SUCH_PAT tree/a.txt tree/b.txt
+  check_closed_fd "rob err+match" "$cfd" - MATCH_OS no_such_file.txt tree/a.txt
+  # Chunked file: match, no-match.
+  check_closed_fd "chunk match" "$cfd" - MATCH_OS big.txt
+  check_closed_fd "chunk nomatch" "$cfd" - NO_SUCH_PAT big.txt
+  # Piped stdin-slice: match, no-match.
+  check_closed_fd "pipe match" "$cfd" "|pipe.txt" -n MATCH_OS
+  check_closed_fd "pipe nomatch" "$cfd" "|pipe.txt" -n NO_SUCH_PAT
+  # -r tree walk-dirs: match, no-match, error.
+  check_closed_fd "walk match" "$cfd" - -r MATCH_OS tree
+  check_closed_fd "walk nomatch" "$cfd" - -r NO_SUCH_PAT tree
+  check_closed_fd "walk err" "$cfd" - -r MATCH_OS no_such_dir tree
+done
+
+# Verify closed stdout on matching search exits 2 (write/close_stdout EBADF).
+$pl_timeout env GREP_THREADS=4 PATH="$shrunk_path" \
+  grep MATCH_OS big.txt < /dev/null 1>&- 2> cl1_chk.err
+rc=$?
+if test "$rc" -ne 2 || ! test -s cl1_chk.err; then
+  echo "FAIL (closed stdout chunk match expected rc=2): rc=$rc" >&2
+  fail=1
+fi
+
+# =====================================================================
+# 2. /dev/null stdout (dev_null_output) across GREP_THREADS=1,2,8 on
+#    grep and grep-shrunk: chunked, -r tree, binary, FIFO splice, err+match.
+# =====================================================================
+check_devnull ()
+{
+  dn_label=$1 dn_in=$2
+  shift 2
+  for bin_t in "rel:1" "rel:2" "rel:8" "shrunk:2" "shrunk:8"; do
+    dn_bin=${bin_t%:*}
+    dn_t=${bin_t#*:}
+    dn_p="$(pl_bin_dir "$dn_bin"):$PATH"
+    case $dn_in in
+      -)
+        $pl_timeout env GREP_THREADS="$dn_t" PATH="$dn_p" \
+          grep "$@" < /dev/null > /dev/null 2> dn_got.err
+        echo $? > dn_got.rc
+        ;;
+      *)
+        $pl_timeout env GREP_THREADS="$dn_t" PATH="$dn_p" \
+          grep "$@" < "$dn_in" > /dev/null 2> dn_got.err
+        echo $? > dn_got.rc
+        ;;
+    esac
+    if test "$bin_t" = "rel:1"; then
+      mv dn_got.rc dn_exp.rc
+      mv dn_got.err dn_exp.err
+    else
+      if ! compare dn_exp.rc dn_got.rc || ! compare dn_exp.err dn_got.err; then
+        echo "FAIL (devnull $dn_label $bin_t): args=[$*]" >&2
+        fail=1
+      fi
+    fi
+  done
+}
+
+check_devnull "chunk plain" - MATCH_OS big.txt
+check_devnull "chunk -n" - -n MATCH_OS big.txt
+check_devnull "chunk -C1" - -C1 MATCH_OS big.txt
+check_devnull "chunk -c" - -c MATCH_OS big.txt
+check_devnull "chunk -l" - -l MATCH_OS big.txt
+check_devnull "chunk -L" - -L MATCH_OS big.txt
+check_devnull "chunk nomatch" - NO_SUCH_PAT big.txt
+check_devnull "tree -r" - -r MATCH_OS tree
+check_devnull "tree -r -c" - -r -c MATCH_OS tree
+check_devnull "binary suppresses msg" - MATCH_OS bigbin.dat
+if test -s dn_exp.err; then
+  echo "FAIL (devnull binary emitted stderr msg)" >&2
+  cat dn_exp.err >&2
+  fail=1
+fi
+check_devnull "err+match returns 2" - MATCH_OS no_such_file.txt big.txt
+if test "$(cat dn_exp.rc)" -ne 2; then
+  echo "FAIL (devnull err+match expected rc=2)" >&2
+  fail=1
+fi
+
+# FIFO input to /dev/null stdout (hits splice() in drain_input).
+if mkfifo dn_fifo 2>/dev/null; then
+  for bin_t in "rel:1" "shrunk:4"; do
+    dn_bin=${bin_t%:*}
+    dn_t=${bin_t#*:}
+    dn_p="$(pl_bin_dir "$dn_bin"):$PATH"
+    cat pipe.txt > dn_fifo &
+    wpid=$!
+    $pl_timeout env GREP_THREADS="$dn_t" PATH="$dn_p" \
+      grep MATCH_OS < dn_fifo > /dev/null 2> dn_fifo.err
+    rc=$?
+    kill $wpid 2>/dev/null || :
+    wait $wpid 2>/dev/null || :
+    if test "$rc" -ne 0 || test -s dn_fifo.err; then
+      echo "FAIL (devnull fifo $bin_t): rc=$rc" >&2
+      fail=1
+    fi
+  done
+fi
+
+# =====================================================================
+# 3. GREP_THREADS parsing edges, taskset -c 0, RLIMIT_NOFILE=17, RLIMIT_AS.
+# =====================================================================
+for val in "" " 4" "4 " "+4" "0x4" "0" "-1" "abc" "256" "257" \
+           "999999999999999999999999"; do
+  ver=$(env GREP_THREADS="$val" PATH="$rel_path" grep --version)
+  case $val in
+    " 4"|"+4") exp_re='up to 4 threads' ;;
+    "256"|"257"|"999999999999999999999999") exp_re='up to 256 threads' ;;
+    *) exp_re='up to [1-9][0-9]* thread' ;;
+  esac
+  if ! printf '%s\n' "$ver" | grep -Eq "$exp_re"; then
+    echo "FAIL (GREP_THREADS=[$val] --version): [$ver]" >&2
+    fail=1
+  fi
+
+  # Verify identical search results on single file and -r tree vs GREP_THREADS=1.
+  $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+    grep -n MATCH_OS tree/a.txt < /dev/null > gt_exp.out 2> gt_exp.err
+  $pl_timeout env GREP_THREADS="$val" PATH="$shrunk_path" \
+    grep -n MATCH_OS tree/a.txt < /dev/null > gt_got.out 2> gt_got.err
+  compare gt_exp.out gt_got.out && compare gt_exp.err gt_got.err || {
+    echo "FAIL (GREP_THREADS=[$val] single file)" >&2
+    fail=1
+  }
+
+  $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+    grep -r -c MATCH_OS tree < /dev/null > gt_exp.out 2> gt_exp.err
+  $pl_timeout env GREP_THREADS="$val" PATH="$shrunk_path" \
+    grep -r -c MATCH_OS tree < /dev/null > gt_got.out 2> gt_got.err
+  compare gt_exp.out gt_got.out && compare gt_exp.err gt_got.err || {
+    echo "FAIL (GREP_THREADS=[$val] -r tree)" >&2
+    fail=1
+  }
+done
+
+# taskset -c 0: CPU_COUNT == 1 in get_num_threads().
+if (taskset -c 0 true) >/dev/null 2>&1; then
+  tver=$(env -u GREP_THREADS PATH="$rel_path" taskset -c 0 grep --version)
+  if ! printf '%s\n' "$tver" | grep -q 'up to 1 thread,'; then
+    echo "FAIL (taskset -c 0 --version): [$tver]" >&2
+    fail=1
+  fi
+  $pl_timeout env -u GREP_THREADS PATH="$shrunk_path" \
+    taskset -c 0 grep -r -c MATCH_OS tree < /dev/null > ts.out 2> ts.err
+  $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+    grep -r -c MATCH_OS tree < /dev/null > ts_exp.out 2> ts_exp.err
+  compare ts_exp.out ts.out && compare ts_exp.err ts.err || {
+    echo "FAIL (taskset -c 0 -r tree)" >&2
+    fail=1
+  }
+fi
+
+# RLIMIT_NOFILE=17 clamps compute_worker_threads to serial (1).
+rm -f rl_nf.route
+pl_with_nofile 17 env GREP_THREADS=8 GREP_ROUTE_LOG="$PWD/rl_nf.route" \
+  PATH="$shrunk_path" grep -n MATCH_OS tree/a.txt tree/b.txt \
+  < /dev/null > rl_nf.out 2> rl_nf.err
+rc=$?
+$pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+  grep -n MATCH_OS tree/a.txt tree/b.txt < /dev/null > rl_nf.exp 2> rl_nf.experr
+if test "$rc" -ne 0 || ! compare rl_nf.exp rl_nf.out \
+   || ! compare rl_nf.experr rl_nf.err \
+   || ! grep -q '^serial' rl_nf.route || grep -q '^file-queue' rl_nf.route; then
+  echo "FAIL (RLIMIT_NOFILE=17 clamp): rc=$rc" >&2
+  cat rl_nf.route rl_nf.err >&2
+  fail=1
+fi
+
+# Low RLIMIT_AS (< 256 MiB -> 1 thread): probe first so ASan/TSan (multi-TB
+# virtual shadow) and hosts without ulimit -v skip cleanly.
+if (ulimit -v 196608 && env GREP_THREADS=1 PATH="$rel_path" \
+    grep --version >/dev/null 2>&1) 2>/dev/null; then
+  rm -f rl_as.route
+  (ulimit -v 196608 && env GREP_THREADS=8 GREP_ROUTE_LOG="$PWD/rl_as.route" \
+    PATH="$shrunk_path" grep -n MATCH_OS tree/a.txt tree/b.txt \
+    < /dev/null > rl_as.out 2> rl_as.err)
+  rc=$?
+  if test "$rc" -ne 0 || ! compare rl_nf.exp rl_as.out \
+     || ! compare rl_nf.experr rl_as.err \
+     || ! grep -q '^serial' rl_as.route || grep -q '^file-queue' rl_as.route; then
+    echo "FAIL (RLIMIT_AS clamp): rc=$rc" >&2
+    cat rl_as.route rl_as.err >&2
+    fail=1
+  fi
+fi
+
+# =====================================================================
+# 4. PTY --color=auto / --colour=auto / TERM=dumb and GREP_COLORS edges.
+# =====================================================================
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$rel_path" "$shrunk_path" <<'PYEOF' || fail=1
+import errno, os, pty, select, subprocess, sys, termios
+
+rel_path, shrunk_path = sys.argv[1], sys.argv[2]
+
+def run_pty(path_env, threads, term, args, pipe_file=None):
+    master, slave = pty.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[1] &= ~termios.OPOST
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    env = os.environ.copy()
+    env["PATH"] = path_env
+    env["GREP_THREADS"] = str(threads)
+    env["TERM"] = term
+    stdin_arg = subprocess.DEVNULL
+    stdin_fh = None
+    if pipe_file is not None:
+        rfd, wfd = os.pipe()
+        data = open(pipe_file, "rb").read()
+        pid = os.fork()
+        if pid == 0:
+            os.close(rfd)
+            os.close(master)
+            os.close(slave)
+            view = memoryview(data)
+            off = 0
+            while off < len(view):
+                off += os.write(wfd, view[off:])
+            os.close(wfd)
+            os._exit(0)
+        os.close(wfd)
+        stdin_arg = rfd
+    else:
+        pid = None
+    p = subprocess.Popen(
+        ["grep"] + args,
+        stdin=stdin_arg,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    os.close(slave)
+    if pipe_file is not None:
+        os.close(stdin_arg)
+    chunks = []
+    while True:
+        rlist, _, _ = select.select([master], [], [], 15.0)
+        if not rlist:
+            p.kill()
+            raise RuntimeError("PTY read stall")
+        try:
+            b = os.read(master, 65536)
+        except OSError as e:
+            if e.errno == errno.EIO:
+                break
+            raise
+        if not b:
+            break
+        chunks.append(b)
+    os.close(master)
+    err = p.stderr.read()
+    p.stderr.close()
+    rc = p.wait()
+    if pid is not None:
+        os.waitpid(pid, 0)
+    return rc, b"".join(chunks), err
+
+cases = [
+    ("single --color=auto", "xterm", ["--color=auto", "MATCH_OS", "tree/a.txt"], None, True),
+    ("single --colour=auto", "xterm", ["--colour=auto", "MATCH_OS", "tree/a.txt"], None, True),
+    ("single TERM=dumb", "dumb", ["--color=auto", "MATCH_OS", "tree/a.txt"], None, False),
+    ("chunk --color=auto", "xterm", ["--color=auto", "-n", "MATCH_OS", "big.txt"], None, True),
+    ("chunk TERM=dumb", "dumb", ["--color=auto", "-n", "MATCH_OS", "big.txt"], None, False),
+    ("tree --color=auto", "xterm", ["--color=auto", "-r", "MATCH_OS", "tree"], None, True),
+    ("tree TERM=dumb", "dumb", ["--color=auto", "-r", "MATCH_OS", "tree"], None, False),
+    ("pipe --color=auto", "xterm", ["--color=auto", "-n", "MATCH_OS"], "pipe.txt", True),
+    ("pipe TERM=dumb", "dumb", ["--color=auto", "-n", "MATCH_OS"], "pipe.txt", False),
+]
+
+for label, term, args, pfile, want_esc in cases:
+    e_rc, e_out, e_err = run_pty(rel_path, 1, term, args, pfile)
+    g_rc, g_out, g_err = run_pty(shrunk_path, 4, term, args, pfile)
+    has_esc = b"\x1b[" in g_out
+    if (e_rc, e_out, e_err) != (g_rc, g_out, g_err) or has_esc != want_esc:
+        sys.stderr.write(
+            f"FAIL (PTY {label}): exp_rc={e_rc} got_rc={g_rc} "
+            f"has_esc={has_esc} want_esc={want_esc}\n"
+        )
+        sys.exit(1)
+PYEOF
+fi
+
+# GREP_COLORS / GREP_COLOR edge cases across chunked, piped, and -r tree.
+# Upstream parse_grep_colors() intentionally leaves its xstrdup() buffer
+# unreferenced on malformed specs; suppress only LSan on those cases while
+# keeping ASan + UBSan active.
+lsan_off="ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=0"
+for gc in "=31" "ms=bad" "unknown=31:ms=01;32" "ms=" \
+          "mt=01;33:ms=01;31" "ms=01;31:mt=01;33" "rv:sl=32:cx=34"; do
+  case $gc in
+    "=31"|"ms=bad") gc_env="GREP_COLORS=$gc $lsan_off" ;;
+    *) gc_env="GREP_COLORS=$gc" ;;
+  esac
+  cmp_os "GREP_COLORS=[$gc] chunk" - "$gc_env" \
+    --color=always -n MATCH_OS big.txt
+  cmp_os "GREP_COLORS=[$gc] pipe" "|pipe.txt" "$gc_env" \
+    --color=always -n MATCH_OS
+  cmp_os "GREP_COLORS=[$gc] tree" - "$gc_env" \
+    --color=always -r -C1 MATCH_OS tree
+done
+# rv with -v across chunked, piped, and -r tree.
+cmp_os "GREP_COLORS=rv -v chunk" - "GREP_COLORS=rv:sl=32:cx=34" \
+  --color=always -v -n filler big.txt
+cmp_os "GREP_COLORS=rv -v pipe" "|pipe.txt" "GREP_COLORS=rv:sl=32:cx=34" \
+  --color=always -v -n filler
+cmp_os "GREP_COLORS=rv -v tree" - "GREP_COLORS=rv:sl=32:cx=34" \
+  --color=always -r -v MATCH_OS tree
+
+# Deprecated GREP_COLOR=32 vs invalid GREP_COLOR=abc.
+cmp_os "GREP_COLOR=32" - "GREP_COLOR=32" --color=always MATCH_OS tree/a.txt
+cmp_os "GREP_COLOR=abc" - "GREP_COLOR=abc" --color=always MATCH_OS tree/a.txt
+
+# =====================================================================
+# 5. egrep/fgrep wrappers, SIG_IGN EPIPE, and CLI option interactions.
+# =====================================================================
+if test -x "$abs_top_builddir/src/egrep" \
+   && test -x "$abs_top_builddir/src/fgrep"; then
+  for wrap in egrep fgrep; do
+    if test "$wrap" = egrep; then
+      wpat='MATCH_(OS|SYM)'
+    else
+      wpat='MATCH_OS'
+    fi
+    $pl_timeout env GREP_THREADS=4 PATH="$abs_top_builddir/src:$PATH" \
+      "$wrap" -r "$wpat" tree < /dev/null > "w_${wrap}.out" 2> "w_${wrap}.err"
+    rc=$?
+    if test "$rc" -ne 0 || ! grep -q 'obsolescent' "w_${wrap}.err" \
+       || ! grep -q 'MATCH_OS' "w_${wrap}.out"; then
+      echo "FAIL ($wrap match): rc=$rc" >&2
+      cat "w_${wrap}.err" >&2
+      fail=1
+    fi
+    $pl_timeout env GREP_THREADS=4 PATH="$abs_top_builddir/src:$PATH" \
+      "$wrap" NO_SUCH_WRAP tree/a.txt < /dev/null > /dev/null 2> "w_${wrap}1.err"
+    rc=$?
+    if test "$rc" -ne 1 || ! grep -q 'obsolescent' "w_${wrap}1.err"; then
+      echo "FAIL ($wrap nomatch): rc=$rc" >&2
+      fail=1
+    fi
+    $pl_timeout env GREP_THREADS=4 PATH="$abs_top_builddir/src:$PATH" \
+      "$wrap" "$wpat" no_such_wrap.txt < /dev/null > /dev/null 2> "w_${wrap}2.err"
+    rc=$?
+    if test "$rc" -ne 2; then
+      echo "FAIL ($wrap error rc): rc=$rc" >&2
+      fail=1
+    fi
+  done
+fi
+
+# SIG_IGN EPIPE on piped input with a downstream pipe reader that exits early.
+$PERL -e '
+  open my $h, ">", "epipe_in.txt" or die $!;
+  print $h ("MATCH_EP " . ("E" x 70) . "\n") x 5000;
+  close $h;
+' || framework_failure_
+
+for bin_t in "rel:1" "shrunk:4"; do
+  ep_bin=${bin_t%:*}
+  ep_t=${bin_t#*:}
+  ep_p="$(pl_bin_dir "$ep_bin"):$PATH"
+  (
+    pl_with_sig_dfl cat epipe_in.txt 2>/dev/null \
+      | pl_with_sig_ign env GREP_THREADS="$ep_t" PATH="$ep_p" \
+          grep -n MATCH_EP 2> ep.err
+    echo $? > ep.rc
+  ) | head -n 1 > /dev/null
+  rc=$(cat ep.rc)
+  if test "$rc" -ne 2 || ! grep -q 'write error' ep.err; then
+    echo "FAIL (SIG_IGN EPIPE $bin_t): rc=$rc" >&2
+    cat ep.err >&2
+    fail=1
+  fi
+done
+
+# Option precedence: -a / -I / --binary-files=binary last-wins.
+cmp_os "bin prec -a -I" - "" -a -I MATCH_OS bigbin.dat
+cmp_os "bin prec -I -a" - "" -I -a MATCH_OS bigbin.dat
+cmp_os "bin prec -I --binary-files=binary" - "" \
+  -I --binary-files=binary MATCH_OS bigbin.dat
+cmp_os "bin prec -a --binary-files=binary" - "" \
+  -a --binary-files=binary MATCH_OS bigbin.dat
+
+# Option precedence: -r / -R / -d skip / -d read (-R -r retains FTS_LOGICAL).
+cmp_os "dir prec -R -r" - "" -R -r MATCH_SYM sym_tree
+cmp_os "dir prec -r -R" - "" -r -R MATCH_SYM sym_tree
+cmp_os "dir prec -r -d skip" - "" -r -d skip MATCH_SYM sym_tree
+cmp_os "dir prec -d skip -r" - "" -d skip -r MATCH_SYM sym_tree
+cmp_os "dir prec -d read -r" - "" -d read -r MATCH_SYM sym_tree
+
+# -f - combined with file operands & --exclude-from.
+printf 'MATCH_OS\nMATCH_SYM\n' > pats.txt || framework_failure_
+printf '*.dat\nb.txt\n' > excl.txt || framework_failure_
+cmp_os "-f - with -r and --exclude-from" "pats.txt" "" \
+  -r -f - --exclude-from=excl.txt tree
+cmp_os "-f - with cmd18" "pats.txt" "" -f - -n cmd18/f*.txt
+
+# --no-group-separator and --group-separator==== on -r walk and piped stream.
+cmp_os "--no-group-separator -r -C1" - "" \
+  --no-group-separator -r -C1 MATCH_OS tree
+cmp_os "--group-separator==== -r -C1" - "" \
+  --group-separator==== -r -C1 MATCH_OS tree
+cmp_os "--no-group-separator pipe -C1" "|pipe.txt" "" \
+  --no-group-separator -C1 MATCH_OS
+cmp_os "--group-separator==== pipe -C1" "|pipe.txt" "" \
+  --group-separator==== -C1 MATCH_OS
+
+# Symlink & hardlink stdout == input (SAME_INODE) with -m1 (allowed),
+# -m2 (diagnosed input==output + rc=2), -l, and -c across chunked & cmd18.
+ln -sf big.txt big_sym.txt || framework_failure_
+ln -f big.txt big_hard.txt || framework_failure_
+ln -sf cmd18/f03.txt cmd18_sym.txt || framework_failure_
+ln -f cmd18/f06.txt cmd18_hard.txt || framework_failure_
+
+check_same_inode ()
+{
+  si_label=$1 si_out=$2
+  shift 2
+  cp big.txt si_big_bak || framework_failure_
+  cp cmd18/f03.txt si_f03_bak || framework_failure_
+  cp cmd18/f06.txt si_f06_bak || framework_failure_
+  for side in exp got; do
+    cp si_big_bak big.txt || framework_failure_
+    cp si_f03_bak cmd18/f03.txt || framework_failure_
+    cp si_f06_bak cmd18/f06.txt || framework_failure_
+    if test "$side" = exp; then
+      si_t=1 si_p="$rel_path"
+    else
+      si_t=4 si_p="$shrunk_path"
+    fi
+    $pl_timeout env GREP_THREADS="$si_t" PATH="$si_p" \
+      grep "$@" < /dev/null >> "$si_out" 2> "si_$side.err"
+    echo $? > "si_$side.rc"
+    cp "$si_out" "si_$side.out" || framework_failure_
+  done
+  cp si_big_bak big.txt || framework_failure_
+  cp si_f03_bak cmd18/f03.txt || framework_failure_
+  cp si_f06_bak cmd18/f06.txt || framework_failure_
+  if ! compare si_exp.rc si_got.rc || ! compare si_exp.out si_got.out \
+     || ! compare si_exp.err si_got.err; then
+    echo "FAIL (same_inode $si_label): out=$si_out args=[$*]" >&2
+    fail=1
+  fi
+}
+
+for target in big_sym.txt big_hard.txt; do
+  check_same_inode "chunk $target -m1" "$target" -m1 MATCH_OS big.txt
+  check_same_inode "chunk $target -m2" "$target" -m2 MATCH_OS big.txt
+  if test "$(cat si_exp.rc)" -ne 2 \
+     || ! grep -q 'input file is also the output' si_exp.err; then
+    echo "FAIL (chunk $target -m2 expected rc=2 + input==output msg)" >&2
+    fail=1
+  fi
+  check_same_inode "chunk $target -l" "$target" -l MATCH_OS big.txt
+  check_same_inode "chunk $target -c" "$target" -c MATCH_OS big.txt
+done
+
+for target in cmd18_sym.txt cmd18_hard.txt; do
+  check_same_inode "cmd18 $target -m1" "$target" -m1 MATCH_OS cmd18/f*.txt
+  check_same_inode "cmd18 $target -m2" "$target" -m2 MATCH_OS cmd18/f*.txt
+  if test "$(cat si_exp.rc)" -ne 2 \
+     || ! grep -q 'input file is also the output' si_exp.err; then
+    echo "FAIL (cmd18 $target -m2 expected rc=2 + input==output msg)" >&2
+    fail=1
+  fi
+  check_same_inode "cmd18 $target -l" "$target" -l MATCH_OS cmd18/f*.txt
+  check_same_inode "cmd18 $target -c" "$target" -c MATCH_OS cmd18/f*.txt
+done
+
+Exit $fail

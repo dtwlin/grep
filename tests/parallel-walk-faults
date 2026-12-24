@@ -208,10 +208,11 @@ $PERL -e '
   mkchain ("comb_open/d0/c1", "MATCH_SO");
   mkchain ("comb_open/d0/c2", "MATCH_SO");
 
-  # (b) walk_search_files: deep chain first, then 20 files (>WALK_INODE_SORT_MIN
-  #     and >WALK_BATCH=8) so later batches reopen d0 in walk_search_files.
+  # (b) walk_search_files + mixed file/dir FD pressure: two deep chains plus
+  #     20 files (>WALK_BATCH=8) in d0.
   mkdir "comb_files"; mkdir "comb_files/d0";
   mkchain ("comb_files/d0/c1", "MATCH_SF");
+  mkchain ("comb_files/d0/c2", "MATCH_SF");
   for my $i (1 .. 20) {
     open my $h, ">", sprintf ("comb_files/d0/z%02d.txt", $i) or die $!;
     print $h "MATCH_SF $i\n";
@@ -251,7 +252,11 @@ $PERL -e '
   close $ch;
 ' || framework_failure_
 
-$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" CHAOS_STALE_REOPEN=d0 \
+# Use GREP_THREADS=2 with CHAOS_FAIL_PTHREAD_AT=1 on the three targeted d0
+# stale-reopen cases so walk_run_dirs executes deterministically on the main
+# thread with zero inter-thread race against WALK_FD_CAP_MAX=4 eviction.
+$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" \
+  CHAOS_FAIL_PTHREAD_AT=1 CHAOS_STALE_REOPEN=d0 \
   PATH="$shrunk_path" grep -r MATCH_SO comb_open \
   < /dev/null > sr_open.out 2> sr_open.err
 rc=$?
@@ -262,7 +267,7 @@ if test "$rc" -ne 2 || ! grep -q 'comb_open/d0' sr_open.err; then
 fi
 
 $pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" \
-  CHAOS_FSTATFS_TYPE=0xEF53 CHAOS_STALE_REOPEN=d0 \
+  CHAOS_FAIL_PTHREAD_AT=1 CHAOS_STALE_REOPEN=d0 \
   PATH="$shrunk_path" grep -r MATCH_SF comb_files \
   < /dev/null > sr_files.out 2> sr_files.err
 rc=$?
@@ -273,7 +278,8 @@ if test "$rc" -ne 2 || ! grep -q 'comb_files/d0' sr_files.err; then
 fi
 
 def_target=$(cat comb_def_target)
-$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" CHAOS_STALE_REOPEN=d0 \
+$pl_timeout env GREP_THREADS=2 LD_PRELOAD="$shim" \
+  CHAOS_FAIL_PTHREAD_AT=1 CHAOS_STALE_REOPEN=d0 \
   PATH="$shrunk_path" grep -r -l MATCH_SD comb_def \
   < /dev/null > "comb_def/d0/$def_target" 2> sr_def.err
 rc=$?

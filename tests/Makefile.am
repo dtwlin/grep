@@ -166,8 +166,10 @@ TESTS =						\
   parallel-gcov-branches			\
   parallel-io-faults				\
   parallel-kwset-ac				\
+  parallel-locales				\
   parallel-matrix				\
   parallel-multithread-cases			\
+  parallel-os-edges				\
   parallel-pcre-must				\
   parallel-prefilter-log			\
   parallel-refactor				\

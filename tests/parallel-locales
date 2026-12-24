@@ -1,0 +1,416 @@
+#! /bin/sh
+# Multi-locale parity tests for grep's parallel paths (chunked files,
+# piped streams, and recursive directory walks).  Probes each locale
+# individually and skips only locales not installed on the host.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+path_prepend_ .
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk && pl_have_shrunk=yes
+PL_TIMEOUT=${PL_TIMEOUT:-60}
+
+# Probe candidate locale names for an expected MB_CUR_MAX glob and an
+# optional charmap glob (matched via `locale charmap` when available).
+have_locale_cmd=no
+if command -v locale >/dev/null 2>&1; then
+  have_locale_cmd=yes
+fi
+
+probe_locale ()
+{
+  ploc_mb_pat=$1
+  ploc_cm_pat=$2
+  shift 2
+  for ploc_cand in "$@"; do
+    test -n "$ploc_cand" && test "$ploc_cand" != none || continue
+    ploc_mb=$(get-mb-cur-max "$ploc_cand" 2>/dev/null) || continue
+    case $ploc_mb in
+      $ploc_mb_pat) ;;
+      *) continue;;
+    esac
+    if test -n "$ploc_cm_pat" && test $have_locale_cmd = yes; then
+      ploc_cm=$(LC_ALL="$ploc_cand" locale charmap 2>/dev/null) || continue
+      eval "case \$ploc_cm in $ploc_cm_pat) ;; *) continue;; esac"
+    fi
+    printf '%s\n' "$ploc_cand"
+    return 0
+  done
+  return 1
+}
+
+tr_utf8=$(probe_locale '[3456]' '*[Uu][Tt][Ff]*8*' tr_TR.UTF-8 tr_TR.utf8) || tr_utf8=
+utf8_loc=$(probe_locale '[3456]' '*[Uu][Tt][Ff]*8*' \
+  en_US.UTF-8 en_US.utf8 "${LOCALE_FR_UTF8-}" C.UTF-8 C.utf8) || utf8_loc=
+eucjp_loc=$(probe_locale '[23]' '*[Ee][Uu][Cc]*[Jj][Pp]*' \
+  ja_JP.EUC-JP ja_JP.eucJP ja_JP.eucjp) || eucjp_loc=
+gb18030_loc=$(probe_locale '[234]' '*[Gg][Bb]*18030*' \
+  zh_CN.GB18030 zh_CN.gb18030) || gb18030_loc=
+sjis_loc=$(probe_locale '[23]' '*[Ss][Jj][Ii][Ss]*|*[Ss][Hh][Ii][Ff][Tt]*' \
+  ja_JP.SJIS ja_JP.sjis ja_JP.Shift_JIS) || sjis_loc=
+iso15_loc=$(probe_locale '1' '*8859*15*' \
+  en_US.ISO-8859-15 en_US.iso885915 fr_FR.ISO-8859-15 \
+  fr_FR.iso885915@euro fr_FR@euro en_GB.iso885915) || iso15_loc=
+iso9_loc=$(probe_locale '1' '*8859*9*' \
+  tr_TR.ISO-8859-9 tr_TR.iso88599 tr_TR) || iso9_loc=
+koi8r_loc=$(probe_locale '1' '*[Kk][Oo][Ii]8*[Rr]*' \
+  ru_RU.KOI8-R ru_RU.koi8r) || koi8r_loc=
+sb_fallback=
+if test -z "$iso15_loc" && test -z "$iso9_loc" && test -z "$koi8r_loc"; then
+  sb_fallback=$(probe_locale '1' '*8859*1*|*[Ll][Aa][Tt][Ii][Nn]*' \
+    "${LOCALE_FR-}" fr_FR.ISO-8859-1 fr_FR en_US.ISO-8859-1 en_US) || sb_fallback=
+fi
+
+tested_locales=0
+
+# Generate all locale fixtures in one fast Perl pass.
+$PERL -e '
+  use strict;
+  use warnings;
+  sub put {
+    my ($f, $s) = @_;
+    open my $h, ">", $f or die "$f: $!";
+    binmode $h;
+    print $h $s;
+    close $h or die "$f: $!";
+  }
+  sub make_tree {
+    my ($dir, $lines_ref) = @_;
+    mkdir $dir or die "$dir: $!";
+    for my $d (0 .. 2) {
+      mkdir "$dir/d$d" or die "$dir/d$d: $!";
+      for my $f (0 .. 3) {
+        my $s = "";
+        for my $k (0 .. 39) {
+          my $idx = ($d * 4 + $f + $k) % scalar (@$lines_ref);
+          $s .= "d${d}f${f}_$k " . $lines_ref->[$idx];
+        }
+        put ("$dir/d$d/f$f.txt", $s);
+      }
+    }
+  }
+
+  # 1. Turkish UTF-8 fixtures (I, i, U+0130 = \xC4\xB0, U+0131 = \xC4\xB1).
+  my @tr_lines = (
+    "plain filler text without dots\n",
+    "city Istanbul center\n",
+    "city istanbul center\n",
+    "city \xC4\xB0stanbul center\n",
+    "city \xC4\xB1stanbul center\n",
+    "word I end\n",
+    "word i end\n",
+    "word \xC4\xB0 end\n",
+    "word \xC4\xB1 end\n",
+    "foo_i_bar TITLE t\xC4\xB1tle T\xC4\xB0TLE\n",
+  );
+  my $tr_block = join ("", @tr_lines) . ("filler row xxxxxxxxxxxxxxxx\n" x 30);
+  put ("tr_chunk.txt", $tr_block x 150);
+  put ("tr_pipe.txt", $tr_block x 16);
+  make_tree ("tr_tree", \@tr_lines);
+  put ("tr_pat_Idot.txt", "\xC4\xB0stanbul\n");
+  put ("tr_pat_idotless.txt", "\xC4\xB1stanbul\n");
+
+  # 2. Standard UTF-8 fixtures (quirks U+0131, U+017F + non-exempt folds).
+  my @u8_lines = (
+    "ascii filler line 0123456789abcdef\n",
+    "quirk k\xC4\xB1te and KITE token\n",
+    "quirk fa\xC5\xBFt and FAST token\n",
+    "fa\xC5\xBFt\n",
+    "k\xC4\xB1te\n",
+    "kelvin \xE2\x84\xAAelvin and Kelvin\n",
+    "dotted \xC4\xB0sland and island\n",
+    "sharp stra\xC3\x9Fe and STRA\xE1\xBA\x9EE\n",
+    "greek \xCE\xA3igma \xCF\x83igma \xCF\x82igma\n",
+    "word s\xC5\xBFs bound fa\xC5\xBFt end\n",
+  );
+  my $u8_block = join ("", @u8_lines) . ("filler row yyyyyyyyyyyyyyyy\n" x 25);
+  put ("u8_chunk.txt", $u8_block x 160);
+  put ("u8_pipe.txt", $u8_block x 20);
+  make_tree ("u8_tree", \@u8_lines);
+  put ("u8_tree/d2/invalid.txt", "before \xFF\x80 NEEDLE \xC3\nfa\xC5\xBFt\n");
+  put ("u8_pat_multi.txt", "fast\nkite\nkelvin\n\xCF\x83igma\n");
+
+  # One real >= 2 MiB UTF-8 file to hit release grep CHUNK_FILE_MIN (2 MiB).
+  my $u8_big_pad = ("ordinary utf8 padding line 0123456789abcdef\n" x 1200);
+  my $u8_big = join ("", @u8_lines) . $u8_big_pad
+             . join ("", @u8_lines) . $u8_big_pad
+             . join ("", @u8_lines) . $u8_big_pad
+             . join ("", @u8_lines) . $u8_big_pad
+             . join ("", @u8_lines);
+  put ("u8_big.txt", $u8_big x 11);
+
+  # Invalid UTF-8 + truncated UTF-8 straddling 4 KiB / 16 KiB boundaries.
+  my $inv_pipe = "";
+  for my $s (0 .. 5) {
+    my $pad = ("a" x 60 . "\n") x 64;
+    $inv_pipe .= $pad;
+    $inv_pipe .= "slice $s bad \x80 \xFF \xC0\xAF \xED\xA0\x80 NEEDLE\n";
+    $inv_pipe .= "trunc2 \xC3\n" . "trunc3 \xE2\x84\n" . "trunc4 \xF0\x9F\x98\n";
+    $inv_pipe .= "over \xF4\x90\x80\x80 ctx line $s\n";
+  }
+  put ("u8_inv_pipe.txt", $inv_pipe);
+  put ("u8_inv_chunk.txt", $inv_pipe x 8);
+  put ("u8_badpat.txt", "bad\xFFpat\nNEEDLE\n");
+
+  # 3a. EUC-JP fixtures (0xA4 0xB3 = ko; 0xB3 0xA4 false-match trap).
+  my $euc_ko = "\xA4\xB3";
+  my $euc_trap = "\xB3\xA4\xB3\xA4";
+  my @euc_lines = (
+    "ascii filler line 1234567890\n",
+    "trap $euc_trap no match\n",
+    "hit ${euc_trap}${euc_ko} end\n",
+    "word ${euc_ko} Alpha alpha\n",
+    "mix ${euc_ko}Alpha${euc_ko} end\n",
+  );
+  my $euc_block = join ("", @euc_lines) . ("euc filler row xxxxxxxxxx\n" x 30);
+  put ("euc_chunk.txt", $euc_block x 180);
+  put ("euc_pipe.txt", $euc_block x 20);
+  make_tree ("euc_tree", \@euc_lines);
+  put ("euc_pat.txt", "$euc_ko\n");
+
+  # 3b. GB18030 fixtures (2B \x81\x41 has trailing "A", 4B \x81\x30\x81\x30 has "0").
+  my $gb2 = "\x81\x41";
+  my $gb4 = "\x81\x30\x81\x30";
+  my @gb_lines = (
+    "gb filler row 123456789\n",
+    "only2b $gb2 $gb2 end\n",
+    "only4b $gb4 $gb4 end\n",
+    "realA $gb2 A $gb4 0 end\n",
+    "realLo $gb2 a word\n",
+  );
+  my $gb_block = join ("", @gb_lines) . ("gb filler row zzzzzzzzzz\n" x 30);
+  put ("gb_chunk.txt", $gb_block x 180);
+  put ("gb_pipe.txt", $gb_block x 20);
+  make_tree ("gb_tree", \@gb_lines);
+  put ("gb_pat.txt", "$gb2\n$gb4\n");
+
+  # 3c. Shift_JIS fixtures (\x83\x5C has trailing "\\", \x83\x41 has trailing "A").
+  my $sj_bs = "\x83\x5C";
+  my $sj_a = "\x83\x41";
+  my @sj_lines = (
+    "sjis filler row 123456789\n",
+    "only_sj $sj_bs $sj_a end\n",
+    "real_a $sj_a A a end\n",
+    "real_bs $sj_bs \\\\ end\n",
+  );
+  my $sj_block = join ("", @sj_lines) . ("sj filler row qqqqqqqqqq\n" x 30);
+  put ("sj_chunk.txt", $sj_block x 180);
+  put ("sj_pipe.txt", $sj_block x 20);
+  make_tree ("sj_tree", \@sj_lines);
+  put ("sj_pat.txt", "$sj_a\n");
+
+  # 4a. ISO-8859-15 fixtures (non-pow2 pairs 0xA6/0xA8, 0xB4/0xB8, 0xBC/0xBD).
+  my @i15_lines = (
+    "iso15 filler line 0123456789\n",
+    "upper \xA6koda \xB4ivot \xBCuvre \xC9cole\n",
+    "lower \xA8koda \xB8ivot \xBDuvre \xE9cole\n",
+    "word \xA6 \xA8 \xB4 \xB8 end\n",
+  );
+  my $i15_block = join ("", @i15_lines) . ("i15 filler row xxxxxxxxxx\n" x 30);
+  put ("i15_chunk.txt", $i15_block x 180);
+  put ("i15_pipe.txt", $i15_block x 20);
+  make_tree ("i15_tree", \@i15_lines);
+  put ("i15_pat.txt", "\xA6koda\n\xB4ivot\n\xBCuvre\n");
+  put ("i15_ere.txt", "\xA6koda|\xB4ivot|\xC9cole\n");
+
+  # 4b. Turkish ISO-8859-9 fixtures (I=0x49/ı=0xFD, İ=0xDD/i=0x69).
+  my @i9_lines = (
+    "iso9 filler line 0123456789\n",
+    "dotless Istanbul \xFDstanbul\n",
+    "dotted istanbul \xDDstanbul\n",
+    "word I \xFD i \xDD end\n",
+  );
+  my $i9_block = join ("", @i9_lines) . ("i9 filler row xxxxxxxxxxx\n" x 30);
+  put ("i9_chunk.txt", $i9_block x 180);
+  put ("i9_pipe.txt", $i9_block x 20);
+  make_tree ("i9_tree", \@i9_lines);
+  put ("i9_pat.txt", "\xFDstanbul\n");
+  put ("i9_pat2.txt", "\xDDstanbul\n");
+
+  # 4c. KOI8-R fixtures (0xC1/0xE1 a/A, 0xA3/0xB3 yo/YO).
+  my @k8_lines = (
+    "koi8r filler line 0123456789\n",
+    "lower \xC1\xC2\xC3 \xA3\xC1 word\n",
+    "upper \xE1\xE2\xE3 \xB3\xE1 word\n",
+    "word \xC1\xC2\xC3 end\n",
+  );
+  my $k8_block = join ("", @k8_lines) . ("k8 filler row xxxxxxxxxxx\n" x 30);
+  put ("k8_chunk.txt", $k8_block x 180);
+  put ("k8_pipe.txt", $k8_block x 20);
+  make_tree ("k8_tree", \@k8_lines);
+  put ("k8_pat.txt", "\xC1\xC2\xC3\n\xA3\xC1\n");
+' || framework_failure_
+
+if test "${pl_have_shrunk-}" = yes; then
+  cands="shrunk:2:plain shrunk:8:plain"
+else
+  cands="rel:2:plain rel:8:plain"
+fi
+tree_cands="rel:2:plain rel:8:plain"
+if test "${pl_have_shrunk-}" = yes; then
+  tree_cands="rel:8:plain shrunk:2:plain shrunk:8:plain"
+fi
+PL_CANDS=$cands
+
+# 1. Turkish UTF-8 (setup_ok_fold -> fgrep_to_grep_pattern fallback).
+if test -n "$tr_utf8"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$tr_utf8"
+  pl_check tr - -F -i istanbul tr_chunk.txt
+  pl_check tr - -F -i -n Istanbul tr_chunk.txt
+  pl_check tr - -F -i -o -f tr_pat_Idot.txt tr_chunk.txt
+  pl_check tr - -F -i -c -f tr_pat_idotless.txt tr_chunk.txt
+  pl_check tr - -F -i -w I tr_chunk.txt
+  pl_check tr - -E -i 'i(stanbul|tle)' tr_chunk.txt
+  pl_check tr "|tr_pipe.txt" -F -i -n -f tr_pat_Idot.txt
+  pl_check tr "|tr_pipe.txt" -F -i -o -w i
+  pl_check tr "|tr_pipe.txt" -E -i -c 'i(stanbul|tle)'
+  PL_CANDS=$tree_cands
+  pl_check tr - -r -F -i istanbul tr_tree
+  PL_CANDS=$cands
+  pl_check tr - -r -F -i -n -f tr_pat_idotless.txt tr_tree
+  pl_check tr - -r -F -i -w -o I tr_tree
+  pl_check tr - -r -E -i -c 'i(stanbul|tle)' tr_tree
+fi
+
+# 2. Standard UTF-8 (quirks U+0131/U+017F, non-exempt folds, invalid UTF-8, -P).
+if test -n "$utf8_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$utf8_loc"
+  pl_check u8 - -F -i fast u8_chunk.txt
+  pl_check u8 - -F -i -n -o kelvin u8_chunk.txt
+  pl_check u8 - -F -i -w fast u8_chunk.txt
+  pl_check u8 - -F -i -x fast u8_chunk.txt
+  pl_check u8 - -F -i -c -f u8_pat_multi.txt u8_chunk.txt
+  pl_check u8 - -F -i island u8_chunk.txt
+  pl_check u8 "|u8_pipe.txt" -F -i -n -o -f u8_pat_multi.txt
+  pl_check u8 "|u8_pipe.txt" -F -i -w -c fast
+  PL_CANDS=$tree_cands
+  pl_check u8 - -r -F -i -f u8_pat_multi.txt u8_tree
+  PL_CANDS=$cands
+  pl_check u8 - -r -F -i -n -w fast u8_tree
+  pl_check u8 - -r -F -i -o -x kite u8_tree
+
+  # Real >= 2 MiB UTF-8 file exercising chunked_grep_file on release src/grep.
+  PL_CANDS="rel:2:plain rel:8:plain"
+  pl_check u8 - -F -i fast u8_big.txt
+  pl_check u8 - -F -i -n -f u8_pat_multi.txt u8_big.txt
+  PL_CANDS=$cands
+
+  # Invalid UTF-8 & truncated sequences in STDIN_SLICE, chunks, and patterns.
+  pl_check u8 "|u8_inv_pipe.txt" NEEDLE
+  pl_check u8 "|u8_inv_pipe.txt" -a -n NEEDLE
+  pl_check u8 "|u8_inv_pipe.txt" -I -c NEEDLE
+  pl_check u8 "|u8_inv_pipe.txt" -v -c NEEDLE
+  pl_check u8 - -n NEEDLE u8_inv_chunk.txt
+  pl_check u8 - -a -n NEEDLE u8_inv_chunk.txt
+  bad_e=$(printf 'bad\377pat')
+  pl_check u8 - -F -e "$bad_e" -e NEEDLE u8_inv_chunk.txt
+  pl_check u8 - -r -F -e "$bad_e" -e NEEDLE u8_tree
+  pl_check u8 - -F -f u8_badpat.txt u8_inv_chunk.txt
+  pl_check u8 - -E -f u8_badpat.txt u8_inv_chunk.txt
+  pl_check u8 - -r -F -f u8_badpat.txt u8_tree
+
+  if test "$PCRE_WORKS" = 1; then
+    pl_check u8 - -P -n '(?i)fast|\w+igma' u8_chunk.txt
+    pl_check u8 "|u8_pipe.txt" -P '(?i)fast|kelvin'
+    pl_check u8 - -r -P 'NEEDLE|(?i)fast' u8_tree
+    pl_check u8 - -P NEEDLE u8_inv_chunk.txt
+    pl_check u8 - -a -P -n NEEDLE u8_inv_chunk.txt
+  fi
+fi
+
+# 3a. EUC-JP multibyte locale (mb_goback / mb_check across workers).
+if test -n "$eucjp_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$eucjp_loc"
+  pl_check euc - -F -f euc_pat.txt euc_chunk.txt
+  pl_check euc - -F -i -w -n alpha euc_chunk.txt
+  pl_check euc - -E -n 'Alpha|hit' euc_chunk.txt
+  pl_check euc "|euc_pipe.txt" -F -n -f euc_pat.txt
+  PL_CANDS=$tree_cands
+  pl_check euc - -r -F -f euc_pat.txt euc_tree
+  PL_CANDS=$cands
+  pl_check euc - -r -F -i -w -n alpha euc_tree
+fi
+
+# 3b. GB18030 multibyte locale (ASCII bytes embedded in 2B/4B chars).
+if test -n "$gb18030_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$gb18030_loc"
+  pl_check gb - -F A gb_chunk.txt
+  pl_check gb - -F -i -w -n a gb_chunk.txt
+  pl_check gb - -E -n 'A|0' gb_chunk.txt
+  pl_check gb "|gb_pipe.txt" -F -n A
+  PL_CANDS=$tree_cands
+  pl_check gb - -r -F -f gb_pat.txt gb_tree
+  PL_CANDS=$cands
+  pl_check gb - -r -F -i -w -n a gb_tree
+fi
+
+# 3c. Shift_JIS multibyte locale (ASCII trail bytes in 2B chars).
+if test -n "$sjis_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$sjis_loc"
+  pl_check sjis - -F A sj_chunk.txt
+  pl_check sjis - -F -i -w -n a sj_chunk.txt
+  pl_check sjis - -E -n 'A|\\' sj_chunk.txt
+  pl_check sjis "|sj_pipe.txt" -F -n A
+  pl_check sjis - -r -F -f sj_pat.txt sj_tree
+fi
+
+# 4a. ISO-8859-15 single-byte locale (non-power-of-2 case pairs).
+if test -n "$iso15_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$iso15_loc"
+  pl_check i15 - -F -i -w -n -f i15_pat.txt i15_chunk.txt
+  pl_check i15 - -E -i -n -f i15_ere.txt i15_chunk.txt
+  pl_check i15 "|i15_pipe.txt" -F -i -n -f i15_pat.txt
+  PL_CANDS=$tree_cands
+  pl_check i15 - -r -F -i -n -f i15_pat.txt i15_tree
+  PL_CANDS=$cands
+fi
+
+# 4b. Turkish ISO-8859-9 single-byte locale (I/ı and İ/i).
+if test -n "$iso9_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$iso9_loc"
+  pl_check i9 - -F -i -n -f i9_pat.txt i9_chunk.txt
+  pl_check i9 - -E -i -w 'i|I' i9_chunk.txt
+  pl_check i9 "|i9_pipe.txt" -F -i -n -f i9_pat2.txt
+  pl_check i9 - -r -F -i -f i9_pat.txt i9_tree
+fi
+
+# 4c. KOI8-R single-byte locale.
+if test -n "$koi8r_loc"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$koi8r_loc"
+  pl_check k8 - -F -i -w -n -f k8_pat.txt k8_chunk.txt
+  pl_check k8 "|k8_pipe.txt" -F -i -n -f k8_pat.txt
+  pl_check k8 - -r -E -i -w -f k8_pat.txt k8_tree
+fi
+
+# 4d. ISO-8859-1 fallback if no other single-byte non-UTF-8 locale was found.
+if test -n "$sb_fallback"; then
+  tested_locales=$((tested_locales + 1))
+  PL_ENV="LC_ALL=$sb_fallback"
+  pl_check sb - -F -i -f i15_pat.txt i15_chunk.txt
+  pl_check sb - -E -i -n -f i15_ere.txt i15_chunk.txt
+  pl_check sb "|i15_pipe.txt" -F -i -n -f i15_pat.txt
+  pl_check sb - -r -F -i -w -f i15_pat.txt i15_tree
+fi
+
+PL_ENV=
+if test "$tested_locales" -eq 0; then
+  skip_ "no non-C locales available"
+fi
+
+pl_summary
+Exit $pl_fail
