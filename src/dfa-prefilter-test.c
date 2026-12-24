@@ -469,6 +469,20 @@ run_c_locale_tests (void)
                     2, "cd", false, "ef", true);
   check_branches_2 ("brk-equiv", S ("[[=e=]|x]cd|ef"), ere, false, false,
                     2, "cd", false, "ef", true);
+  /* Regression M9: [.].] and [=]=] enclose ']' inside bracket exprs.  */
+  check_branches_n ("m9-brk-collate-rbrack-ere", S ("[[.].]foobar]|zzz"),
+                    ere, false, false, -1, nullptr);
+  check_branches_n ("m9-brk-equiv-rbrack-ere", S ("[[=]=]foobar]|zzz"),
+                    ere, false, false, -1, nullptr);
+  check_branches_n ("m9-brk-collate-neg", S ("[^[.].]foobar]|zzz"),
+                    ere, false, false, -1, nullptr);
+  check_branches_n ("m9-brk-collate-rbrack-bre", S ("[[.].]foobar]\\|zzz"),
+                    bre, false, false, -1, nullptr);
+  check_branches_2 ("m9-brk-collate-after-ere", S ("[[.].]]foo|bar"), ere,
+                    false, false, 2, "foo", false, "bar", true);
+  check_branches_2 ("m9-brk-equiv-after-posixawk", S ("[[=]=]]foo|bar"),
+                    RE_SYNTAX_POSIX_AWK, false, false,
+                    2, "foo", false, "bar", true);
   check_branches_2 ("quant-chain-ere", S ("a+*?bcd|e{1,2}+fgh"), ere, false,
                     false, 2, "bcd", false, "fgh", false);
   check_branches_2 ("quant-chain-bre", S ("a\\+\\?bcd\\|e\\{1,2\\}*fgh"),
@@ -496,6 +510,12 @@ run_c_locale_tests (void)
                "ab", "cd_ef");
   check_must2 ("must2-bracket-quant", S ("ab[[:alpha:]]+cd_ef"), ere, false,
                "ab", "cd_ef");
+  check_must2 ("m9-must2-collate-rbrack", S ("aaa.*[[.].]foobar]"), ere, false,
+               "aaa", nullptr);
+  check_must2 ("m9-must2-equiv-rbrack-bre", S ("aaa.*[[=]=]foobar]"), bre,
+               false, "aaa", nullptr);
+  check_must2 ("m9-must2-collate-after", S ("aaa.*[[.].]]cd_ef"), ere, false,
+               "aaa", "cd_ef");
   check_must2 ("must2-esc-quant", S ("ab\\w+cd_ef"), ere, false, "ab",
                "cd_ef");
   check_must2 ("must2-nl-bail", S ("ab.*cd\nef_gh"), ere, false, "ab",
@@ -564,6 +584,12 @@ run_c_locale_tests (void)
                  true, 1, "_");
   check_backref ("bref-bre-alt", S ("\\(ab\\)\\|cd\\1"), bre, false,
                  false, 0, nullptr);
+  check_backref ("m9-bref-collate-rbrack", S ("([[.].]]a)\\1"), ere, false,
+                 true, 2, "");
+  check_backref ("m9-bref-collate-single", S ("([[.].]ab)\\1"), ere, false,
+                 false, 0, nullptr);
+  check_backref ("m9-bref-equiv-rbrack", S ("([[=]=]]a)\\1"), ere, false,
+                 true, 2, "");
 
   /* P-01 style back-reference filter and line matcher.  */
   char const p01[] = "\\b([a-z]{4,})_\\1\\b";
@@ -801,6 +827,43 @@ run_regex_lex_c_tests (void)
   free (iv_b5);
   free (iv_b6);
 
+  /* Regression M8: REGEX_IV_ALLOW_SPACE accepts ' ' and '\t' only when set.  */
+  char *ivs1 = exact_dup (S ("{ 0 , 2 }"));
+  char *ivs2 = exact_dup (S ("{\t0\t,\t2\t}"));
+  char *ivs3 = exact_dup (S ("{ 0 }"));
+  char *ivs4 = exact_dup (S ("{ , 2 }"));
+  char *ivs5 = exact_dup (S ("{ 0 , }"));
+  char *ivs6 = exact_dup (S ("{0 1,2}"));
+  char *ivs7 = exact_dup (S ("{ , }"));
+  char *ivs8 = exact_dup (S ("{  }"));
+  int sp_iv = REGEX_IV_ALLOW_EMPTY_MIN | REGEX_IV_ALLOW_SPACE;
+  if (!regex_parse_interval (ivs1, ivs1 + 9, sp_iv, &iv)
+      || iv.min_rep != 0 || !iv.has_comma || iv.end != ivs1 + 9
+      || regex_parse_interval (ivs1, ivs1 + 9, REGEX_IV_ALLOW_EMPTY_MIN, &iv)
+      || !regex_parse_interval (ivs2, ivs2 + 9, sp_iv, &iv)
+      || iv.min_rep != 0 || !iv.has_comma || iv.end != ivs2 + 9
+      || !regex_parse_interval (ivs3, ivs3 + 5, sp_iv, &iv)
+      || iv.min_rep != 0 || iv.has_comma || iv.end != ivs3 + 5
+      || !regex_parse_interval (ivs4, ivs4 + 7, sp_iv, &iv)
+      || iv.min_rep != 0 || !iv.has_comma || iv.end != ivs4 + 7
+      || !regex_parse_interval (ivs5, ivs5 + 7, sp_iv, &iv)
+      || iv.min_rep != 0 || !iv.has_comma || iv.end != ivs5 + 7
+      || regex_parse_interval (ivs6, ivs6 + 7, sp_iv, &iv)
+      || regex_parse_interval (ivs7, ivs7 + 5, sp_iv, &iv)
+      || regex_parse_interval (ivs8, ivs8 + 4, sp_iv, &iv))
+    {
+      fprintf (stderr, "FAIL lex-iv-space\n");
+      failures++;
+    }
+  free (ivs1);
+  free (ivs2);
+  free (ivs3);
+  free (ivs4);
+  free (ivs5);
+  free (ivs6);
+  free (ivs7);
+  free (ivs8);
+
   char *cc1 = exact_dup (S ("[:alpha:]]"));
   char *cc2 = exact_dup (S ("[:unclosed]"));
   char *cc3 = exact_dup (S ("[.ch.]]"));
@@ -809,15 +872,32 @@ run_regex_lex_c_tests (void)
   char *cc6 = exact_dup (S ("[:]"));
   char *cc7 = exact_dup (S ("[.a"));
   char *cc8 = exact_dup (S ("[a]"));
-  if (regex_bracket_class_end (cc1, cc1 + 10) != cc1 + 9
-      || regex_bracket_class_end (cc2, cc2 + 11) != nullptr
-      || regex_bracket_class_end (cc1, cc1 + 1) != nullptr
-      || regex_bracket_class_end (cc3, cc3 + 7) != cc3 + 6
-      || regex_bracket_class_end (cc4, cc4 + 6) != cc4 + 5
-      || regex_bracket_class_end (cc5, cc5 + 4) != cc5 + 4
-      || regex_bracket_class_end (cc6, cc6 + 3) != nullptr
-      || regex_bracket_class_end (cc7, cc7 + 3) != nullptr
-      || regex_bracket_class_end (cc8, cc8 + 3) != nullptr)
+  char *cc9 = exact_dup (S ("[.] .]"));
+  char *cc10 = exact_dup (S ("[.].]]"));
+  char *cc11 = exact_dup (S ("[=]=]]"));
+  char *cc12 = exact_dup (S ("[:a]b:]"));
+  char *cc13 = exact_dup (S ("[...]]"));
+  if (regex_bracket_class_end (cc1, cc1 + 10, true) != cc1 + 9
+      || regex_bracket_class_end (cc1, cc1 + 10, false) != cc1 + 9
+      || regex_bracket_class_end (cc2, cc2 + 11, true) != nullptr
+      || regex_bracket_class_end (cc2, cc2 + 11, false) != nullptr
+      || regex_bracket_class_end (cc1, cc1 + 1, true) != nullptr
+      || regex_bracket_class_end (cc3, cc3 + 7, true) != cc3 + 6
+      || regex_bracket_class_end (cc3, cc3 + 7, false) != nullptr
+      || regex_bracket_class_end (cc4, cc4 + 6, true) != cc4 + 5
+      || regex_bracket_class_end (cc4, cc4 + 6, false) != nullptr
+      || regex_bracket_class_end (cc5, cc5 + 4, true) != cc5 + 4
+      || regex_bracket_class_end (cc6, cc6 + 3, true) != nullptr
+      || regex_bracket_class_end (cc7, cc7 + 3, true) != nullptr
+      || regex_bracket_class_end (cc8, cc8 + 3, true) != nullptr
+      || regex_bracket_class_end (cc9, cc9 + 6, true) != cc9 + 6
+      || regex_bracket_class_end (cc10, cc10 + 6, true) != cc10 + 5
+      || regex_bracket_class_end (cc10, cc10 + 6, false) != nullptr
+      || regex_bracket_class_end (cc11, cc11 + 6, true) != cc11 + 5
+      || regex_bracket_class_end (cc11, cc11 + 6, false) != nullptr
+      || regex_bracket_class_end (cc12, cc12 + 7, true) != nullptr
+      || regex_bracket_class_end (cc12, cc12 + 7, false) != nullptr
+      || regex_bracket_class_end (cc13, cc13 + 6, true) != cc13 + 5)
     {
       fprintf (stderr, "FAIL lex-bracket-class\n");
       failures++;
@@ -830,6 +910,11 @@ run_regex_lex_c_tests (void)
   free (cc6);
   free (cc7);
   free (cc8);
+  free (cc9);
+  free (cc10);
+  free (cc11);
+  free (cc12);
+  free (cc13);
 }
 
 static void

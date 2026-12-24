@@ -525,6 +525,69 @@ test_utf8_quirk_normalize_and_exec (void)
   free (raw);
   Ffree (kww);
   free (wpat);
+
+  /* Regression M7: -w with empty pattern "" + UTF-8 quirk must not emit
+     phantom 0-byte matches at internal line boundaries (non-final lines).  */
+  char *ewpat = make_pat (S ("\nxyziz"));
+  struct kwsearch *kwew = Fcompile (ewpat, 6, 0, false);
+
+  char const m7_q1[] = "\304\261foo\nbar\n";
+  sbuf = make_search_buf (m7_q1, sizeof (m7_q1) - 1, '\n', &raw);
+  off = Fexecute (kwew, sbuf, sizeof (m7_q1) - 1, &msz, nullptr);
+  check_cond ("m7-quirk-line1-nomatch", off == -1);
+  off = Fexecute_with_utf8_quirk (kwew, sbuf, sizeof (m7_q1) - 1, &msz,
+                                  nullptr);
+  check_cond ("m7-quirk-line1-direct", off == -1);
+  free (raw);
+
+  char const m7_q2[] = "foo\n\304\261bar\n";
+  sbuf = make_search_buf (m7_q2, sizeof (m7_q2) - 1, '\n', &raw);
+  off = Fexecute (kwew, sbuf, sizeof (m7_q2) - 1, &msz, nullptr);
+  check_cond ("m7-quirk-line2-nomatch", off == -1);
+  free (raw);
+
+  /* Genuine empty-word matches (empty line, space-bounded line, -o start_ptr)
+     must still succeed on quirk buffers and pre/post-quirk segments.  */
+  char const m7_hit[] = "\304\261foo\n \nbar\n";
+  sbuf = make_search_buf (m7_hit, sizeof (m7_hit) - 1, '\n', &raw);
+  off = Fexecute (kwew, sbuf, sizeof (m7_hit) - 1, &msz, nullptr);
+  check_cond ("m7-quirk-real-match", off == 6 && msz == 2);
+  free (raw);
+
+  char const m7_sp[] = " \304\261 \n";
+  sbuf = make_search_buf (m7_sp, sizeof (m7_sp) - 1, '\n', &raw);
+  off = Fexecute (kwew, sbuf, sizeof (m7_sp) - 1, &msz, sbuf);
+  check_cond ("m7-startptr-0", off == 0 && msz == 0);
+  off = Fexecute (kwew, sbuf, sizeof (m7_sp) - 1, &msz, sbuf + 4);
+  check_cond ("m7-startptr-end", off == 4 && msz == 0);
+  free (raw);
+
+  char const m7_pre_o[] = "foo \n\304\261bar\n";
+  sbuf = make_search_buf (m7_pre_o, sizeof (m7_pre_o) - 1, '\n', &raw);
+  off = Fexecute_with_utf8_quirk (kwew, sbuf, sizeof (m7_pre_o) - 1, &msz,
+                                  sbuf);
+  check_cond ("m7-pre-quirk-startptr", off == 4 && msz == 0);
+  free (raw);
+
+  char const m7_post_o[] = "foo\nbar \n";
+  sbuf = make_search_buf (m7_post_o, sizeof (m7_post_o) - 1, '\n', &raw);
+  off = Fexecute_with_utf8_quirk (kwew, sbuf, sizeof (m7_post_o) - 1, &msz,
+                                  sbuf);
+  check_cond ("m7-post-quirk-startptr", off == 8 && msz == 0);
+  free (raw);
+  Ffree (kwew);
+
+  /* -z NUL-delimited records with empty pattern + -w + UTF-8 quirk.  */
+  eolbyte = '\0';
+  kwew = Fcompile (ewpat, 6, 0, false);
+  char const m7_z[] = "\304\261foo\0bar\0";
+  sbuf = make_search_buf (m7_z, sizeof (m7_z) - 1, '\0', &raw);
+  off = Fexecute (kwew, sbuf, sizeof (m7_z) - 1, &msz, nullptr);
+  check_cond ("m7-z-nomatch", off == -1);
+  free (raw);
+  Ffree (kwew);
+  free (ewpat);
+  eolbyte = '\n';
   match_words = false;
 
   /* -x (match_lines=true) with UTF-8 quirk, both '\n' and '\0' eolbyte.  */

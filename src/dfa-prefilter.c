@@ -95,7 +95,7 @@ skip_bracket_expr (char const *s, char const *lim, reg_syntax_t syntax_bits)
           s += 2;
           continue;
         }
-      char const *end = regex_bracket_class_end (s, lim);
+      char const *end = regex_bracket_class_end (s, lim, true);
       if (end)
         s = end;
       else

@@ -218,7 +218,8 @@ is_pcre_brace_quantifier (char const *pat, idx_t p, idx_t size)
 {
   struct regex_interval iv;
   return regex_parse_interval (pat + p, pat + size,
-                               REGEX_IV_ALLOW_EMPTY_MIN, &iv);
+                               REGEX_IV_ALLOW_EMPTY_MIN | REGEX_IV_ALLOW_SPACE,
+                               &iv);
 }
 
 static idx_t _GL_ATTRIBUTE_PURE
@@ -230,7 +231,8 @@ skip_pcre_quantifiers (char const *pat, idx_t p, idx_t size)
       if (pat[p] == '*' || pat[p] == '?' || pat[p] == '+')
         p++;
       else if (regex_parse_interval (pat + p, pat + size,
-                                     REGEX_IV_ALLOW_EMPTY_MIN, &iv))
+                                     (REGEX_IV_ALLOW_EMPTY_MIN
+                                      | REGEX_IV_ALLOW_SPACE), &iv))
         p = iv.end - pat;
       else
         break;
@@ -324,7 +326,8 @@ skip_pcre_char_class (char const *pat, idx_t p, idx_t size)
         p = skip_pcre_escape (pat, p, size, true);
       else
         {
-          char const *end = regex_bracket_class_end (pat + p, pat + size);
+          char const *end = regex_bracket_class_end (pat + p, pat + size,
+                                                     false);
           if (end)
             p = end - pat;
           else

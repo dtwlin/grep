@@ -307,6 +307,27 @@ test_group_header_class_and_must_literal (void)
   check_must ("must-brace-quant", S ("ab{1,3}cdef"), "cdef");
   check_must ("must-brace-empty-min", S ("ab{,2}cdef"), "cdef");
   check_must ("must-brace-nonquant", S ("ab{notq}cd"), "notq");
+  /* Regression M8: PCRE2 allows ASCII space and tab inside {min,max}.  */
+  check_must ("m8-space-both", S ("ab{ 0, 2 }cd"), "cd");
+  check_must ("m8-space-after-comma", S ("ab{0, 2}cd"), "cd");
+  check_must ("m8-space-exact", S ("ab{ 0}cd"), "cd");
+  check_must ("m8-tab-range", S ("ab{\t0,2}cd"), "cd");
+  check_must ("m8-space-empty-min", S ("ab{ , 2 }cd"), "cd");
+  check_must ("m8-space-empty-max", S ("ab{0 , }cd"), "cd");
+  check_must ("m8-space-lazy", S ("ab{ 0, 2 }?cd"), "cd");
+  check_must ("m8-space-possessive", S ("ab{ 0, 2 }+cd"), "cd");
+  check_must ("m8-space-group", S ("(?:foo){\t0,1}bar"), "bar");
+  check_must ("m8-space-lookahead", S ("(?=foobar){0, 1}baz"), "baz");
+  check_must ("m8-space-esc-lit", S ("a\\.{ 0, 1 }cd"), "cd");
+  check_must ("m8-nonquant-space-digit", S ("abcd{0 1,2}e"), "abcd");
+  check_must ("m8-nonquant-empty-both", S ("ab{ , }cd"), "ab");
+  check_must ("m8-nonquant-blank", S ("ab{  }cd"), "ab");
+  /* Regression M9 caveat: PCRE2 supports only [:...:], not [....]/[=...=],
+     and closes [...] at ']' before a malformed [:a]...:]/[.].]/[=]=].  */
+  check_must ("m9-pcre-collate-closes", S ("[a[.].]foo|bar]xyz"), nullptr);
+  check_must ("m9-pcre-equiv-closes", S ("[a[=]=]foo|bar]xyz"), nullptr);
+  check_must ("m9-pcre-bad-posix-closes", S ("[a[:a]foo|bar:]xyz"), nullptr);
+  check_must ("m9-pcre-neg-posix-class", S ("[a[:^alpha:]]xyz"), "xyz");
   check_must ("must-neg-la-skip", S ("(?!ignore_me)keep_me"), "keep_me");
   check_must ("must-neg-lb-skip", S ("(?<!ignore_me)keep_me"), "keep_me");
   check_must ("must-pos-lb-enter", S ("(?<=prefix_tok)x"), "prefix_tok");

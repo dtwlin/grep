@@ -487,7 +487,8 @@ Fexecute_with_utf8_quirk (struct kwsearch *kwsearch, char const *buf,
         {
           ptrdiff_t off = Fexecute_core (kwsearch, p, buflim - p, match_size,
                                          cur_start);
-          return off < 0 ? -1 : (p - buf) + off;
+          return (off >= 0 && (cur_start || off < buflim - p))
+                 ? (p - buf) + off : -1;
         }
 
       char const *quirk_line_start = memrchr (p, eol, quirk_pos - p);
@@ -497,7 +498,7 @@ Fexecute_with_utf8_quirk (struct kwsearch *kwsearch, char const *buf,
         {
           ptrdiff_t off = Fexecute_core (kwsearch, p, quirk_line_start - p,
                                          match_size, cur_start);
-          if (off >= 0)
+          if (off >= 0 && (cur_start || off < quirk_line_start - p))
             return (p - buf) + off;
           p = quirk_line_start;
         }
@@ -516,7 +517,7 @@ Fexecute_with_utf8_quirk (struct kwsearch *kwsearch, char const *buf,
       idx_t norm_msize = 0;
       ptrdiff_t norm_off = Fexecute_core (kwsearch, norm, nlen, &norm_msize,
                                           norm_start);
-      if (norm_off >= 0)
+      if (norm_off >= 0 && (norm_start || norm_off < nlen))
         {
           idx_t orig_mstart = kwsearch->quirk_orig[norm_off];
           idx_t orig_mend = kwsearch->quirk_orig[norm_off + norm_msize];

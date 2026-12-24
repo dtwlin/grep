@@ -51,8 +51,19 @@ enum
   /* Accept '{,n}' (empty lower bound with at least one upper digit).  */
   REGEX_IV_ALLOW_EMPTY_MIN = 1 << 1,
   /* Accept '{,}' (both bounds empty when a comma is present).  */
-  REGEX_IV_ALLOW_EMPTY_BOTH = 1 << 2
+  REGEX_IV_ALLOW_EMPTY_BOTH = 1 << 2,
+  /* Accept ASCII space and tab around bounds and comma (PCRE2 10.43+).  */
+  REGEX_IV_ALLOW_SPACE = 1 << 3
 };
+
+static inline char const * _GL_ATTRIBUTE_PURE
+skip_iv_space (char const *p, char const *lim, bool allow_sp)
+{
+  if (allow_sp)
+    while (p < lim && (*p == ' ' || *p == '\t'))
+      p++;
+  return p;
+}
 
 struct regex_interval
 {
@@ -68,6 +79,7 @@ regex_parse_interval (char const *p, char const *lim, int flags,
                       struct regex_interval *out)
 {
   bool bk = (flags & REGEX_IV_BACKSLASH) != 0;
+  bool allow_sp = (flags & REGEX_IV_ALLOW_SPACE) != 0;
   if (bk)
     {
       if (lim - p < 2 || p[0] != '\\' || p[1] != '{')
@@ -81,6 +93,8 @@ regex_parse_interval (char const *p, char const *lim, int flags,
       p++;
     }
 
+  p = skip_iv_space (p, lim, allow_sp);
+
   idx_t min_rep = 0;
   idx_t min_digits = 0;
   while (p < lim && '0' <= *p && *p <= '9')
@@ -92,17 +106,20 @@ regex_parse_interval (char const *p, char const *lim, int flags,
       p++;
     }
 
+  p = skip_iv_space (p, lim, allow_sp);
+
   bool has_comma = false;
   idx_t max_digits = 0;
   if (p < lim && *p == ',')
     {
       has_comma = true;
-      p++;
+      p = skip_iv_space (p + 1, lim, allow_sp);
       while (p < lim && '0' <= *p && *p <= '9')
         {
           max_digits++;
           p++;
         }
+      p = skip_iv_space (p, lim, allow_sp);
     }
 
   if (min_digits == 0)
@@ -137,17 +154,23 @@ regex_parse_interval (char const *p, char const *lim, int flags,
   return true;
 }
 
-/* End of the '[:', '[.', or '[=' class token at P inside a bracket
-   expression bounded by LIM, or nullptr if unclosed before ']' or LIM.  */
+/* End of a POSIX bracket class token at P inside a bracket expression
+   bounded by LIM, or nullptr if P does not start a closed token.
+   Always recognizes '[:...:]' (stopping at ']' since class names never
+   contain ']').  When ALLOW_COLLATING is true, also recognizes collating
+   symbols '[....]' and equivalence classes '[=...=]', which may enclose
+   ']' (e.g., '[.].]' and '[=]=]') as in lib/dfa.c.  */
 static inline char const * _GL_ATTRIBUTE_PURE
-regex_bracket_class_end (char const *p, char const *lim)
+regex_bracket_class_end (char const *p, char const *lim, bool allow_collating)
 {
-  if (lim - p < 2 || p[0] != '['
-      || (p[1] != ':' && p[1] != '.' && p[1] != '='))
+  if (lim - p < 2 || p[0] != '[')
     return nullptr;
   char ctype = p[1];
+  if (ctype != ':' && !(allow_collating && (ctype == '.' || ctype == '=')))
+    return nullptr;
   char const *q = p + 2;
-  while (lim - q >= 2 && *q != ']' && !(q[0] == ctype && q[1] == ']'))
+  while (lim - q >= 2 && !(q[0] == ctype && q[1] == ']')
+         && (ctype != ':' || *q != ']'))
     q++;
   if (lim - q >= 2 && q[0] == ctype && q[1] == ']')
     return q + 2;
