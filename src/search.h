@@ -108,6 +108,8 @@ mb_clen (char const *s, idx_t n, mbstate_t *mbs)
 }
 
 extern char const *input_filename (void);
+extern void grep_fatal_error (char const *fmt, ...)
+  _GL_ATTRIBUTE_FORMAT_PRINTF_STANDARD (1, 2);
 
 _GL_INLINE_HEADER_END
 

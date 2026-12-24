@@ -249,4 +249,30 @@ for flags in "-F" "-F -n -b" "-F -o -b" "-F -C 2" "-E" "-E -n -b"; do
   compare bs_p1 bs_p8 || fail=1
 done
 
+# 6. P3 regression: CHAOS_FAIL_PTHREAD_AT=2 with 2 chunked files under
+#    GREP_THREADS=4 exercises concurrent pool_nthreads update on pthread_create
+#    failure while chunk_create_state reads pool_nthreads.
+if ${CC:-cc} -shared -fPIC -O2 "$abs_srcdir/chaos-shim.c" -o chaos-shim.so \
+     -ldl -lpthread 2>/dev/null; then
+  if test -z "${ASAN_OPTIONS-}" && test -z "${TSAN_OPTIONS-}" \
+     && test "$(printf 'ok\n' | env LD_PRELOAD="$PWD/chaos-shim.so" \
+                  grep ok 2>/dev/null)" = ok; then
+    for p3_flags in "-F" "-F -n" "-F -c"; do
+      GREP_THREADS=1 grep $p3_flags 'OVERFLOW_TOK' \
+        overflow_3a.txt overflow_ctx.txt > p3_exp.out 2> p3_exp.err
+      p3_exp_rc=$?
+      LD_PRELOAD="$PWD/chaos-shim.so" CHAOS_FAIL_PTHREAD_AT=2 GREP_THREADS=4 \
+        grep $p3_flags 'OVERFLOW_TOK' \
+        overflow_3a.txt overflow_ctx.txt > p3_got.out 2> p3_got.err
+      p3_got_rc=$?
+      test "$p3_exp_rc" -eq "$p3_got_rc" || {
+        echo "FAIL [P3 $p3_flags]: rc=$p3_got_rc expected=$p3_exp_rc" >&2
+        fail=1
+      }
+      compare p3_exp.out p3_got.out || fail=1
+      compare p3_exp.err p3_got.err || fail=1
+    done
+  fi
+fi
+
 Exit $fail

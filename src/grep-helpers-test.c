@@ -658,6 +658,100 @@ test_pattern_helpers_c (void)
                    E_MATCHER_INDEX, nullptr);
   check_try_fgrep ("bad-esc", E_MATCHER_INDEX, "abc\\d", false, false,
                    E_MATCHER_INDEX, nullptr);
+
+  /* Regression tests for C1 (stray escapes), M4 (-z + NUL), and M5
+     (unmatched ')' with -w/-x) parity between 1-pattern/alt and 2-pattern.  */
+  {
+    /* C1: 2-pattern stray escape converts to -F; 1-pattern & alt reject.  */
+    match_icase = false;
+    match_words = false;
+    match_lines = false;
+    eolbyte = '\n';
+
+    n_patterns = 2;
+    char k1[] = "a\\-b\nzz\n";
+    idx_t l1 = (idx_t) (sizeof k1 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k1, &l1) == F_MATCHER_INDEX
+           && l1 == 6 && memcmp (k1, "a-b\nzz", 6) == 0,
+           "try_fgrep C1 2-pat bre stray escape");
+
+    n_patterns = 1;
+    char k2[] = "a\\-b\\|zz\n";
+    idx_t l2 = (idx_t) (sizeof k2 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k2, &l2) == G_MATCHER_INDEX,
+           "try_fgrep C1 1-pat bre alt stray escape rejects");
+
+    n_patterns = 2;
+    char k3[] = "foo\\tbar|qux\nbaz\n";
+    idx_t l3 = (idx_t) (sizeof k3 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k3, &l3) == E_MATCHER_INDEX,
+           "try_fgrep C1 2-pat ere alt stray escape rejects");
+
+    /* M4: -z + embedded NUL rejects for 1-pattern & alt, converts for 2.  */
+    eolbyte = '\0';
+    n_patterns = 1;
+    char k4[] = "foo\0bar\n";
+    idx_t l4 = (idx_t) (sizeof k4 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k4, &l4) == G_MATCHER_INDEX,
+           "try_fgrep M4 1-pat -z NUL rejects");
+
+    n_patterns = 2;
+    char k5[] = "foo\0bar\nzz\n";
+    idx_t l5 = (idx_t) (sizeof k5 - 2);
+    CHECK (try_fgrep_pattern (G_MATCHER_INDEX, k5, &l5) == F_MATCHER_INDEX,
+           "try_fgrep M4 2-pat -z NUL converts");
+
+    n_patterns = 2;
+    char k6[] = "foo\0bar|cc\nzz\n";
+    idx_t l6 = (idx_t) (sizeof k6 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k6, &l6) == E_MATCHER_INDEX,
+           "try_fgrep M4 alt -z NUL rejects");
+    eolbyte = '\n';
+
+    /* M5: -E with -x/-w and unmatched ')' rejects for 1-pat/alt, converts
+       for 2-pat and for escaped '\\)'.  */
+    match_lines = true;
+    n_patterns = 1;
+    char k7[] = "a)b\n";
+    idx_t l7 = (idx_t) (sizeof k7 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k7, &l7) == E_MATCHER_INDEX,
+           "try_fgrep M5 1-pat -E -x rparen rejects");
+
+    n_patterns = 2;
+    char k8[] = "a)b\nzz\n";
+    idx_t l8 = (idx_t) (sizeof k8 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k8, &l8) == F_MATCHER_INDEX,
+           "try_fgrep M5 2-pat -E -x rparen converts");
+
+    n_patterns = 1;
+    char k9[] = "a\\)b\n";
+    idx_t l9 = (idx_t) (sizeof k9 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k9, &l9) == F_MATCHER_INDEX,
+           "try_fgrep M5 escaped rparen converts");
+
+    n_patterns = 2;
+    char k10[] = "a)b|cc\nzz\n";
+    idx_t l10 = (idx_t) (sizeof k10 - 2);
+    CHECK (try_fgrep_pattern (E_MATCHER_INDEX, k10, &l10) == E_MATCHER_INDEX,
+           "try_fgrep M5 alt -E -x rparen rejects");
+    match_lines = false;
+  }
+
+  /* Deferred fatal error capture and first-error preservation.  */
+  {
+    defer_fatal_errors = true;
+    free (tls_fatal_msg);
+    tls_fatal_msg = nullptr;
+    grep_fatal_error ("%s: first error %d", "f1", 42);
+    grep_fatal_error ("%s: second error", "f2");
+    CHECK (tls_fatal_msg != nullptr
+           && STREQ (tls_fatal_msg, "f1: first error 42"),
+           "grep_fatal_error deferred first-message capture");
+    free (tls_fatal_msg);
+    tls_fatal_msg = nullptr;
+    defer_fatal_errors = false;
+  }
+
   match_icase = false;
   match_words = false;
 

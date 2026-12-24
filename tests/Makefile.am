@@ -155,6 +155,7 @@ TESTS =						\
   parallel-chunk-matrix-gaps			\
   parallel-chunked-mmap				\
   parallel-cli-flags				\
+  parallel-correctness-regressions		\
   parallel-coverage-complete			\
   parallel-coverage-edge-cases			\
   parallel-delay-sites				\

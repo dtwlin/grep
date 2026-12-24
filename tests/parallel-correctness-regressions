@@ -1,0 +1,444 @@
+#! /bin/sh
+# Regression tests for matcher prefilter, CLI option, and parallel engine
+# correctness bugs (M1-M5, C1, P1, P4, P5, P6).
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+path_prepend_ .
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_shrunk=no
+pl_have_bin shrunk && pl_have_shrunk=yes
+
+rel_path="$(pl_bin_dir rel):$PATH"
+shrunk_path="$(pl_bin_dir shrunk):$PATH"
+fail=0
+
+# Probe a UTF-8 locale if available on this host.
+utf8_loc=
+for loc in en_US.UTF-8 en_US.utf8 "${LOCALE_FR_UTF8-}" C.UTF-8 C.utf8; do
+  test -n "$loc" && test "$loc" != none || continue
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [3456]) utf8_loc=$loc; break;;
+  esac
+done
+
+have_pcre=no
+if test "${PCRE_WORKS-}" = 1 \
+   || (printf '.\n' | grep -Pq . >/dev/null 2>&1); then
+  have_pcre=yes
+fi
+
+# Assert exit status $2, stdout matching file $3, and stderr matching file $4
+# (or '-' to skip exact stderr comparison, or 'NONEMPTY' to require non-empty
+# stderr) under GREP_THREADS=1 and GREP_THREADS=4 (and grep-shrunk if built).
+check_exact ()
+{
+  ce_tag=$1 ce_rc=$2 ce_exp_out=$3 ce_exp_err=$4 ce_loc=$5
+  shift 5
+  for ce_pair in "rel:1" "rel:4" "shrunk:4"; do
+    ce_bin=${ce_pair%%:*}
+    ce_thr=${ce_pair#*:}
+    if test "$ce_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+      continue
+    fi
+    if test "$ce_bin" = shrunk; then
+      ce_path=$shrunk_path
+    else
+      ce_path=$rel_path
+    fi
+    $pl_timeout env LC_ALL="$ce_loc" GREP_THREADS="$ce_thr" PATH="$ce_path" \
+      grep "$@" > ce_got.out 2> ce_got.err
+    ce_got_rc=$?
+    if test "$ce_got_rc" -ne "$ce_rc"; then
+      echo "FAIL [$ce_tag $ce_bin T=$ce_thr]: rc=$ce_got_rc expected=$ce_rc" >&2
+      cat ce_got.err >&2
+      fail=1
+      continue
+    fi
+    compare "$ce_exp_out" ce_got.out || {
+      echo "FAIL [$ce_tag $ce_bin T=$ce_thr]: stdout mismatch" >&2
+      fail=1
+    }
+    case $ce_exp_err in
+      -) ;;
+      NONEMPTY)
+        test -s ce_got.err || {
+          echo "FAIL [$ce_tag $ce_bin T=$ce_thr]: expected stderr" >&2
+          fail=1
+        };;
+      *)
+        compare "$ce_exp_err" ce_got.err || {
+          echo "FAIL [$ce_tag $ce_bin T=$ce_thr]: stderr mismatch" >&2
+          fail=1
+        };;
+    esac
+  done
+}
+
+# Compare GREP_THREADS=1 against GREP_THREADS=4 (and grep-shrunk if built)
+# for exact parity on stdout, stderr, and exit status.
+check_parity ()
+{
+  cp_tag=$1
+  shift 1
+  $pl_timeout env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+    grep "$@" > cp_ref.out 2> cp_ref.err
+  echo $? > cp_ref.rc
+  for cp_bin in rel shrunk; do
+    if test "$cp_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+      continue
+    fi
+    if test "$cp_bin" = shrunk; then
+      cp_path=$shrunk_path
+    else
+      cp_path=$rel_path
+    fi
+    $pl_timeout env LC_ALL=C GREP_THREADS=4 PATH="$cp_path" \
+      grep "$@" > cp_got.out 2> cp_got.err
+    echo $? > cp_got.rc
+    if ! compare cp_ref.rc cp_got.rc || ! compare cp_ref.out cp_got.out \
+       || ! compare cp_ref.err cp_got.err; then
+      echo "FAIL [$cp_tag $cp_bin T=4 vs T=1]: grep $*" >&2
+      fail=1
+    fi
+  done
+}
+
+# =========================================================================
+# M1: prefilter_backref_filter must ignore back-reference filtering when
+#     RE_NO_BK_REFS is set (-X awk), where \1 matches literal '1'.
+# =========================================================================
+printf 'ab1\nabab\n' > m1.in || framework_failure_
+printf 'ab1\n' > m1.exp || framework_failure_
+printf '\033[01;31m\033[Kab1\033[m\033[K\n' > m1_col.exp || framework_failure_
+
+check_exact "M1 awk -o" 0 m1.exp NONEMPTY C -X awk -o -- '(ab)\1' m1.in
+check_exact "M1 awk --color" 0 m1_col.exp NONEMPTY C \
+  -X awk --color=always -- '(ab)\1' m1.in
+if test -n "$utf8_loc"; then
+  check_exact "M1 awk -w utf8" 0 m1.exp NONEMPTY "$utf8_loc" \
+    -X awk -w -- '(ab)\1' m1.in
+fi
+
+# =========================================================================
+# M2: split_top_level_branches must only split on '\n' when RE_NEWLINE_ALT
+#     is set (not in -X awk, -X gawk, or -X posixawk).
+# =========================================================================
+printf 'foo\nbar\nqux\nbaz\n' > m2.in || framework_failure_
+printf 'foo\nbaz\n' > m2.exp || framework_failure_
+printf 'qux\nbar\n' > m2_no.in || framework_failure_
+printf 'foo\0bar\0qux\0baz\0qux\nbar\0' > m2z.in || framework_failure_
+printf 'foo\0baz\0qux\nbar\0' > m2z.exp || framework_failure_
+
+for m in awk gawk posixawk; do
+  check_exact "M2 $m multi-e" 0 m2.exp /dev/null C \
+    -X "$m" -e 'foo|qux' -e 'bar|baz' m2.in
+  check_exact "M2 $m -o no match" 1 /dev/null /dev/null C \
+    -X "$m" -o -e 'foo|qux' -e 'bar' m2_no.in
+  check_exact "M2 $m -z multi-e" 0 m2z.exp /dev/null C \
+    -X "$m" -z -e 'foo|qux' -e 'bar|baz' m2z.in
+done
+
+# =========================================================================
+# M3 & M4: Embedded NUL in -f pattern under -z must not match across NUL
+#          record boundaries via try_fgrep_pattern or kwsmusts_multi.
+# =========================================================================
+printf 'foo\0bar\0' > m34.in || framework_failure_
+printf 'foo\0bar\n' > pat_nul1 || framework_failure_
+printf 'foo\0bar|xyz.*\n' > pat_nul_alt || framework_failure_
+printf 'foo\0bar\nxyz.*\n' > pat_nul_bre2 || framework_failure_
+printf 'foo\0bar\\|xyz\n' > pat_nul_brealt || framework_failure_
+
+check_exact "M4 -G -z single NUL" 1 /dev/null /dev/null C \
+  -G -a -z -f pat_nul1 m34.in
+check_exact "M4 -E -z single NUL" 1 /dev/null /dev/null C \
+  -E -a -z -f pat_nul1 m34.in
+check_exact "M4 -X awk -z single NUL" 1 /dev/null /dev/null C \
+  -X awk -a -z -f pat_nul1 m34.in
+check_exact "M3 -E -z alt NUL" 1 /dev/null /dev/null C \
+  -E -a -z -f pat_nul_alt m34.in
+check_exact "M3 -G -z multi NUL" 1 /dev/null /dev/null C \
+  -G -a -z -f pat_nul_bre2 m34.in
+check_exact "M4 -G -z bre-alt NUL" 1 /dev/null /dev/null C \
+  -G -a -z -f pat_nul_brealt m34.in
+for m in awk gawk posixawk; do
+  check_exact "M3 $m -z alt NUL" 1 /dev/null /dev/null C \
+    -X "$m" -a -z -f pat_nul_alt m34.in
+done
+
+# =========================================================================
+# M5: Unmatched ')' under -x/-w with RE_NO_BK_PARENS (-E, -X awk/gawk/
+#     posixawk) must match wrap_word_or_line_motif semantics.
+# =========================================================================
+printf 'a)b\nab)\n' > m5_ab.in || framework_failure_
+printf 'ab)\n' > m5_ab.exp || framework_failure_
+printf 'a)b\nab)\ncd\n' > m5_abcd.in || framework_failure_
+printf 'ab\nab)\n' > m5_ab2.in || framework_failure_
+printf 'xab)\nxa)b\ncd\n' > m5_dot.in || framework_failure_
+printf 'xab)\n' > m5_dot.exp || framework_failure_
+printf 'xfoo123\nxfoo)\nbar\n' > m5_dotw.in || framework_failure_
+printf 'xfoo123\nxfoo)\n' > m5_dotw.exp || framework_failure_
+printf 'foo bar\n123 foo123\nbar\n' > m5_fw.in || framework_failure_
+printf 'foo bar\n123 foo123\n' > m5_fw.exp || framework_failure_
+printf 'foo bar\nfoo)\nbar\n' > m5_fx.in || framework_failure_
+printf 'foo bar\nfoo)\n' > m5_fx.exp || framework_failure_
+printf 'a)b\n' > m5_only.in || framework_failure_
+
+check_exact "M5 -E -x a)b" 0 m5_ab.exp /dev/null C -E -x -- 'a)b' m5_ab.in
+check_exact "M5 -E -x a)b|cd" 0 m5_ab.exp /dev/null C \
+  -E -x -- 'a)b|cd' m5_abcd.in
+check_exact "M5 -E -x a)b|foo.*" 0 m5_ab2.in /dev/null C \
+  -E -x -- 'a)b|foo.*' m5_ab2.in
+check_exact "M5 -E -x .a)b|cd" 0 m5_dot.exp /dev/null C \
+  -E -x -- '.a)b|cd' m5_dot.in
+check_exact "M5 -E -w .foo)|bar" 0 m5_dotw.exp /dev/null C \
+  -E -w -- '.foo)|bar' m5_dotw.in
+check_exact "M5 -E -w foo)|bar" 0 m5_fw.exp /dev/null C \
+  -E -w -- 'foo)|bar' m5_fw.in
+check_exact "M5 -E -x foo)|bar" 0 m5_fx.exp /dev/null C \
+  -E -x -- 'foo)|bar' m5_fx.in
+for m in awk gawk posixawk; do
+  check_exact "M5 $m -x a)b|cd" 0 m5_ab.exp /dev/null C \
+    -X "$m" -x -- 'a)b|cd' m5_abcd.in
+  check_exact "M5 $m -w foo)|bar" 0 m5_fw.exp /dev/null C \
+    -X "$m" -w -- 'foo)|bar' m5_fw.in
+done
+if test -n "$utf8_loc"; then
+  check_exact "M5 -E -w utf8 a)b" 1 /dev/null /dev/null "$utf8_loc" \
+    -E -w -- 'a)b' m5_only.in
+fi
+
+# =========================================================================
+# C1: Multi-pattern -G/-E escaped non-meta characters emit no stray-backslash
+#     warning, while single-pattern and '|'-alternation preserve warnings.
+# =========================================================================
+printf 'a-b\nzz\nfoo\tbar\nbaz\n' > c1.in || framework_failure_
+printf 'a-b\nzz\n' > c1_az.exp || framework_failure_
+printf 'a-b\n' > c1_a.exp || framework_failure_
+printf 'baz\n' > c1_baz.exp || framework_failure_
+
+check_exact "C1 -G 2pat escaped dash" 0 c1_az.exp /dev/null C \
+  -G -e 'a\-b' -e 'zz' c1.in
+check_exact "C1 -E 2pat escaped tab" 0 c1_baz.exp /dev/null C \
+  -E -e 'foo\tbar' -e 'baz' c1.in
+check_exact "C1 -G 2pat escaped tab" 0 c1_baz.exp /dev/null C \
+  -G -e 'foo\tbar' -e 'baz' c1.in
+check_exact "C1 -E 2pat escaped leading dash" 1 /dev/null /dev/null C \
+  -E -e '-foo' -e '\-bar' c1.in
+
+# Single-pattern and alternation still emit stray-backslash warning.
+for c1_case in \
+  "G1:-G:--:a\\-b:c1_a.exp" \
+  "E1:-E:--:a\\-b:c1_a.exp" \
+  "Ealt:-E:--:a\\-b|zz:c1_az.exp" \
+  "Galt:-G:--:a\\-b\\|zz:c1_az.exp"
+do
+  c1_name=$(printf '%s' "$c1_case" | cut -d: -f1)
+  c1_m=$(printf '%s' "$c1_case" | cut -d: -f2)
+  c1_pat=$(printf '%s' "$c1_case" | cut -d: -f4)
+  c1_exp=$(printf '%s' "$c1_case" | cut -d: -f5)
+  check_exact "C1 warn $c1_name" 0 "$c1_exp" NONEMPTY C \
+    "$c1_m" -- "$c1_pat" c1.in
+  grep -q 'stray \\ before -' ce_got.err || {
+    echo "FAIL [C1 warn $c1_name]: missing expected warning text" >&2
+    cat ce_got.err >&2
+    fail=1
+  }
+done
+
+# =========================================================================
+# P1: Stale _Thread_local seek_failed after non-seekable stdin '-' must not
+#     suppress sparse-file hole detection in chunk_try_early_quiet_match or
+#     chunk_mmap_file_with_sentinels.
+# =========================================================================
+$PERL -e '
+  open my $fh, ">", "p1_sparse.bin" or die $!;
+  binmode $fh;
+  print $fh "needle\n" . ("a" x 131072);
+  seek $fh, 3 * 1024 * 1024, 0 or die $!;
+  print $fh "end\n";
+  close $fh or die $!;
+' || framework_failure_
+
+# Only check P1 if the file system supports sparse hole detection (T=1 exits 1).
+if returns_ 1 env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+     grep -q -I needle p1_sparse.bin; then
+  for p1_bin in rel shrunk; do
+    if test "$p1_bin" = shrunk && test "$pl_have_shrunk" != yes; then
+      continue
+    fi
+    if test "$p1_bin" = shrunk; then
+      p1_path=$shrunk_path
+    else
+      p1_path=$rel_path
+    fi
+    returns_ 1 sh -c 'printf "no\n" | env LC_ALL=C GREP_THREADS=4 \
+      PATH="$1" grep -q -I needle - p1_sparse.bin' sh "$p1_path" || {
+        echo "FAIL [P1 $p1_bin -q -I]: sparse hole missed after pipe stdin" >&2
+        fail=1
+      }
+    returns_ 1 sh -c 'printf "no\n" | env LC_ALL=C GREP_THREADS=4 \
+      PATH="$1" grep -I needle - p1_sparse.bin > p1_i.out 2> p1_i.err' \
+      sh "$p1_path" || {
+        echo "FAIL [P1 $p1_bin -I]: sparse hole missed after pipe stdin" >&2
+        fail=1
+      }
+    compare /dev/null p1_i.out || fail=1
+    compare /dev/null p1_i.err || fail=1
+  done
+fi
+rm -f p1_sparse.bin
+
+# =========================================================================
+# P4 & P5: PCRE2 chunked NUL early-skip (P4) and deferred fatal PCRE2
+#          backtracking error ordering (P5).
+# =========================================================================
+if test "$have_pcre" = yes; then
+  # P4: multi-MiB NUL run after a >96 KiB text prefix (past GOOD_READSIZE_MIN)
+  #     must not run PCRE2 catastrophic backtracking across NUL chunks.
+  $PERL -e '
+    open my $fh, ">", "p4_nul.bin" or die $!;
+    binmode $fh;
+    print $fh ("abc\n" x 26000) . ("\0" x (2400 * 1024));
+    close $fh or die $!;
+    open my $fh2, ">", "p4_nul_hit.bin" or die $!;
+    binmode $fh2;
+    print $fh2 ("abc\n" x 25999) . "abcZ\n" . ("\0" x (2400 * 1024));
+    close $fh2 or die $!;
+  ' || framework_failure_
+
+  for p4_pat in '.*.*.*Z' '(.*)+Z'; do
+    check_parity "P4 nul $p4_pat default" -P -- "$p4_pat" p4_nul.bin
+    check_parity "P4 nul $p4_pat -n" -P -n -- "$p4_pat" p4_nul.bin
+    check_parity "P4 nul $p4_pat -c" -P -c -- "$p4_pat" p4_nul.bin
+    check_parity "P4 nul $p4_pat -C1" -P -C 1 -- "$p4_pat" p4_nul.bin
+    check_parity "P4 nul $p4_pat -q" -P -q -- "$p4_pat" p4_nul.bin
+    check_parity "P4 nul $p4_pat -l" -P -l -- "$p4_pat" p4_nul.bin
+    check_parity "P4 hit $p4_pat default" -P -- "$p4_pat" p4_nul_hit.bin
+    check_parity "P4 hit $p4_pat -n" -P -n -- "$p4_pat" p4_nul_hit.bin
+    check_parity "P4 hit $p4_pat -c" -P -c -- "$p4_pat" p4_nul_hit.bin
+    check_parity "P4 hit $p4_pat -C1" -P -C 1 -- "$p4_pat" p4_nul_hit.bin
+    check_parity "P4 hit $p4_pat -q" -P -q -- "$p4_pat" p4_nul_hit.bin
+    check_parity "P4 hit $p4_pat -l" -P -l -- "$p4_pat" p4_nul_hit.bin
+  done
+  rm -f p4_nul.bin p4_nul_hit.bin
+
+  # P5: Probe that (a+)+$ triggers PCRE2 backtracking limit (rc=2) here.
+  $PERL -e 'print (("a" x 40) . "x\n")' > p5_probe.txt || framework_failure_
+  $pl_timeout env LC_ALL=C GREP_THREADS=1 PATH="$rel_path" \
+    grep -P '(a+)+$' p5_probe.txt > /dev/null 2> p5_probe.err
+  if test $? -eq 2 && test -s p5_probe.err; then
+    # (a) Single chunked file (>= 2.2 MiB): match early, fatal error late.
+    $PERL -e '
+      open my $fh, ">", "p5_big.txt" or die $!;
+      print $fh ("x\n" x 53248) . "aaa\n" . ("x\n" x 1153434)
+                . ("a" x 40) . "x\n";
+      close $fh or die $!;
+    ' || framework_failure_
+    printf 'aaa\n' > p5_aaa.exp || framework_failure_
+    printf 'p5_big.txt\n' > p5_big_l.exp || framework_failure_
+
+    check_exact "P5 big -q" 0 /dev/null /dev/null C -q -P '(a+)+$' p5_big.txt
+    check_exact "P5 big -l" 0 p5_big_l.exp /dev/null C \
+      -l -P '(a+)+$' p5_big.txt
+    check_parity "P5 big default" -P '(a+)+$' p5_big.txt
+    compare p5_aaa.exp cp_ref.out || fail=1
+    check_parity "P5 big -c" -c -P '(a+)+$' p5_big.txt
+
+    # (b) Multi-file pool: slow matching f1 before fast failing f2.
+    $PERL -e '
+      open my $f1, ">", "p5_f1.txt" or die $!;
+      print $f1 ((("a" x 21) . "x\n") x 25) . "aaa\n";
+      close $f1 or die $!;
+      open my $f2, ">", "p5_f2.txt" or die $!;
+      print $f2 ("a" x 40) . "x\n";
+      close $f2 or die $!;
+    ' || framework_failure_
+
+    check_exact "P5 2file -q" 0 /dev/null /dev/null C \
+      -q -P '(a+)+$' p5_f1.txt p5_f2.txt
+    check_parity "P5 2file -l" -l -P '(a+)+$' p5_f1.txt p5_f2.txt
+    check_parity "P5 2file -c" -c -P '(a+)+$' p5_f1.txt p5_f2.txt
+    check_parity "P5 2file default" -P '(a+)+$' p5_f1.txt p5_f2.txt
+
+    # (c) Recursive walk (-r): place matching file before failing file in
+    #     directory entry order so -q/-l/-c/default all test ordered commits.
+    mkdir -p p5_dir || framework_failure_
+    $PERL -e '
+      open my $a, ">", "p5_dir/a.txt" or die $!;
+      print $a "placeholder\n";
+      close $a or die $!;
+      open my $b, ">", "p5_dir/b.txt" or die $!;
+      print $b "placeholder\n";
+      close $b or die $!;
+      opendir my $dh, "p5_dir" or die $!;
+      my @ents = grep { $_ ne "." && $_ ne ".." } readdir $dh;
+      closedir $dh;
+      my ($first, $second) = @ents[0, 1];
+      open my $f1, ">", "p5_dir/$first" or die $!;
+      print $f1 ((("a" x 21) . "x\n") x 25) . "aaa\n";
+      close $f1 or die $!;
+      open my $f2, ">", "p5_dir/$second" or die $!;
+      print $f2 ("a" x 40) . "x\n";
+      close $f2 or die $!;
+    ' || framework_failure_
+
+    check_exact "P5 -r -q" 0 /dev/null /dev/null C -r -q -P '(a+)+$' p5_dir
+    check_parity "P5 -r -l" -r -l -P '(a+)+$' p5_dir
+    check_parity "P5 -r -c" -r -c -P '(a+)+$' p5_dir
+    check_parity "P5 -r default" -r -P '(a+)+$' p5_dir
+
+    rm -f p5_big.txt p5_f1.txt p5_f2.txt
+    rm -rf p5_dir
+  fi
+  rm -f p5_probe.txt p5_probe.err
+fi
+
+# =========================================================================
+# P6: retained_mmaps in cleanup_chunk_file_state must respect RLIMIT_AS so
+#     multiple >= 16 MiB chunked files + a long-line file do not OOM.
+# =========================================================================
+if test -z "${ASAN_OPTIONS-}" && test -z "${TSAN_OPTIONS-}" \
+   && (ulimit -v 262144 2>/dev/null \
+       && PATH="$rel_path" grep --version >/dev/null 2>&1); then
+  $PERL -e '
+    my $block = ("x" x 63 . "\n") x 16384; # 1 MiB
+    for my $i (0 .. 7) {
+      open my $fh, ">", "p6_f$i.txt" or die $!;
+      for (1 .. 28) { print $fh $block; }
+      print $fh "NEEDLE\n";
+      close $fh or die $!;
+    }
+    open my $lh, ">", "p6_long.txt" or die $!;
+    my $chunk = "a" x (1024 * 1024);
+    for (1 .. 32) { print $lh $chunk; }
+    print $lh "NEEDLE\n";
+    close $lh or die $!;
+  ' || framework_failure_
+
+  printf 'p6_f0.txt:1\np6_f1.txt:1\np6_f2.txt:1\np6_f3.txt:1\np6_f4.txt:1\np6_f5.txt:1\np6_f6.txt:1\np6_f7.txt:1\np6_long.txt:1\n' \
+    > p6.exp || framework_failure_
+
+  (
+    ulimit -v 262144 2>/dev/null || exit 0
+    env LC_ALL=C GREP_THREADS=4 PATH="$rel_path" \
+      grep -c -F NEEDLE p6_f0.txt p6_f1.txt p6_f2.txt p6_f3.txt p6_f4.txt \
+        p6_f5.txt p6_f6.txt p6_f7.txt p6_long.txt > p6.out 2> p6.err
+  ) || {
+    echo "FAIL [P6 RLIMIT_AS]: grep failed under 256 MiB RLIMIT_AS" >&2
+    cat p6.err >&2
+    fail=1
+  }
+  compare p6.exp p6.out || fail=1
+  compare /dev/null p6.err || fail=1
+  rm -f p6_f?.txt p6_long.txt
+fi
+
+Exit $fail

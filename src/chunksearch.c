@@ -45,7 +45,8 @@ cleanup_chunk_file_state (void *arg)
   if (map_addr && map_addr != MAP_FAILED)
     {
       if (state->mmap_size >= RETAINED_MMAP_MIN
-          && map_size <= RETAINED_MMAP_BYTES_MAX)
+          && map_size <= RETAINED_MMAP_BYTES_MAX
+          && !rlimit_as_limited ())
         {
           while (retained_mmaps_count > 0
                  && (retained_mmaps_count >= MAX_RETAINED_MMAPS
@@ -113,7 +114,9 @@ chunk_search_to_slot (struct chunk_file_state *state, struct rob_slot *slot)
   struct search_tls_state saved;
   save_search_tls (&saved);
   tls_out = tls_err = tls_big = (struct membuf) { .data = nullptr };
+  tls_fatal_msg = nullptr;
   buffering_enabled = true;
+  defer_fatal_errors = true;
   task_reset ();
   slot->status = chunk_search_sequentially (state, state->fname);
   rob_capture_tls_output (slot);
@@ -152,9 +155,13 @@ chunk_slot_done_locked (struct chunk_file_state *state)
   if (++state->chunks_done < state->num_chunks)
     return;
 
-  if (atomic_load_explicit (&state->has_nul, memory_order_relaxed))
+  bool has_nul = atomic_load_explicit (&state->has_nul, memory_order_relaxed);
+  bool has_fatal = atomic_load_explicit (&state->has_fatal,
+                                         memory_order_relaxed);
+  if (has_nul || has_fatal)
     {
-      GREP_TEST_ROUTE (CHUNK_NUL_RESEARCH, state->fname);
+      if (has_nul)
+        GREP_TEST_ROUTE (CHUNK_NUL_RESEARCH, state->fname);
       struct rob_slot *result = xzalloc (sizeof *result);
       pthread_mutex_unlock (&pool_mutex);
       GREP_TEST_DELAY ("chunk_nul_research");
@@ -224,7 +231,9 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
   save_search_tls (&saved);
   membuf_init (&tls_out, 64 * 1024);
   tls_err = tls_big = (struct membuf) { .data = nullptr };
+  tls_fatal_msg = nullptr;
   buffering_enabled = true;
+  defer_fatal_errors = true;
   task_reset ();
   filename = fname;
   bufbeg = state->mmap_data;
@@ -236,11 +245,15 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
 
   for (size_t i = 0; i < state->match_count; ++i)
     {
-      if (outleft == 0)
+      if (outleft == 0 || __builtin_expect (tls_fatal_msg != nullptr, 0))
         break;
       struct match_record *m = &state->matches[i];
       if (!out_quiet && pending > 0)
-        prpending ((char *) m->line_beg);
+        {
+          prpending ((char *) m->line_beg);
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+            break;
+        }
 
       if (out_line && !out_invert)
         {
@@ -264,11 +277,12 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
 
       prtext ((char *) m->line_beg, (char *) m->line_end);
     }
-  if (pending > 0)
+  if (pending > 0 && !__builtin_expect (tls_fatal_msg != nullptr, 0))
     prpending (buflim);
 
   bool status = false;
-  if ((0 <= out_before || 0 <= out_after) && encoding_error_output)
+  if (!tls_fatal_msg && (0 <= out_before || 0 <= out_after)
+      && encoding_error_output)
     {
       /* After omitting a line with an encoding error, single-threaded
          grep prints context lines that depend on where its read buffers
@@ -283,7 +297,7 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
   else
     {
       task_had_prtext = true;
-      if (binary_files == BINARY_BINARY_FILES && !out_quiet
+      if (!tls_fatal_msg && binary_files == BINARY_BINARY_FILES && !out_quiet
           && encoding_error_output)
         task_error (0, _("%s: binary file matches"), fname);
     }
@@ -414,6 +428,7 @@ chunk_try_early_quiet_match (int fd, char const *fname, struct stat *st)
   do
     n = pread (fd, prebuf + 1, GOOD_READSIZE_MIN, 0);
   while (n < 0 && errno == EINTR);
+  seek_failed = false;
   if (n > 0
       && (!eolbyte || binary_files == TEXT_BINARY_FILES
           || (!patterns_have_nul
@@ -510,6 +525,7 @@ chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
 
   char const *saved_filename = filename;
   filename = fname;
+  seek_failed = false;
   bool has_nulls = (eolbyte && binary_files != TEXT_BINARY_FILES
                     && (memchr (data, '\0', MIN (file_size, GOOD_READSIZE_MIN)) != nullptr
                         || file_must_have_nulls (0, fd, st)));
@@ -540,7 +556,8 @@ chunk_create_state (int fd, bool close_fd, char const *fname,
                     struct stat const *st, char *base, size_t total_alloc,
                     char *data, size_t effective_size)
 {
-  size_t eff_threads = MAX (1, pool_nthreads);
+  int nthreads = atomic_load (&pool_nthreads);
+  size_t eff_threads = MAX (1, nthreads);
   size_t num_chunks = MIN (eff_threads * 2, MAX_FILE_CHUNKS);
   size_t min_chunk_size = CHUNK_MIN_SIZE;
   if (effective_size / num_chunks < min_chunk_size)
@@ -760,9 +777,10 @@ chunked_grep_fd (int fd, bool close_fd, char const *fname,
     }
 
   chunk_run_mmap_scan_pass1 (state);
-  if (atomic_load (&state->has_nul))
+  if (atomic_load (&state->has_nul) || atomic_load (&state->has_fatal))
     {
-      GREP_TEST_ROUTE (CHUNK_NUL_SEQUENTIAL, fname);
+      if (atomic_load (&state->has_nul))
+        GREP_TEST_ROUTE (CHUNK_NUL_SEQUENTIAL, fname);
       chunk_sequential_to_rob (fname, state);
       return;
     }
@@ -1150,6 +1168,7 @@ init_stream_slice_tls (char *beg, char *lim, off_t slice_totalcc,
                        intmax_t slice_totalnl, char const *slice_lastnl)
 {
   buffering_enabled = false;
+  defer_fatal_errors = false;
   filename = label;
   bufbeg = beg;
   buflim = lim;
@@ -1187,7 +1206,14 @@ stream_commit_binary (struct rob_slot *slot)
   if (!slot->stream_chunk_data)
     {
       /* A worker searched the slice, which has no null byte, and its
-         count and status hold.  */
+         count and status hold.  If an earlier slice already matched in
+         binary mode, single-threaded grep would have stopped before
+         this slice, so discard any deferred fatal matcher error.  */
+      if (!count_matches && stream_binary_match && slot->fatal_msg)
+        {
+          free (slot->fatal_msg);
+          slot->fatal_msg = nullptr;
+        }
       if (!count_matches && !slot->status)
         stream_binary_match = true;
       return;

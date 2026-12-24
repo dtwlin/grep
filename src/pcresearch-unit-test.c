@@ -17,6 +17,7 @@
 #include <config.h>
 #include "pcresearch.c"
 
+#include <stdarg.h>
 #include <stdio.h>
 
 #define S(lit) (lit), (idx_t) (sizeof (lit) - 1)
@@ -32,6 +33,26 @@ char const * _GL_ATTRIBUTE_CONST
 input_filename (void)
 {
   return "pcresearch-unit-input";
+}
+
+static bool capture_fatal;
+static char captured_fatal[256];
+
+void
+grep_fatal_error (char const *fmt, ...)
+{
+  va_list ap;
+  va_start (ap, fmt);
+  if (capture_fatal)
+    {
+      vsnprintf (captured_fatal, sizeof captured_fatal, fmt, ap);
+      va_end (ap);
+      return;
+    }
+  vfprintf (stderr, fmt, ap);
+  fputc ('\n', stderr);
+  va_end (ap);
+  exit (EXIT_TROUBLE);
 }
 
 static int failures;
@@ -519,6 +540,30 @@ main (int argc, char **argv)
       test_group_header_class_and_must_literal ();
       test_pclone_pexecute_and_jit_limits (false);
     }
+
+  /* Verify deferred fatal error handling in Pexecute on backtracking
+     limit exhaustion.  */
+  {
+    char *pat = make_pat (S ("(a+)+$"));
+    struct pcre_comp *pc = Pcompile (pat, 6, 0, false);
+    char input[48];
+    memset (input, 'a', 40);
+    input[40] = 'x';
+    input[41] = '\n';
+    char *raw = nullptr;
+    char *sbuf = make_search_buf (input, 42, '\n', &raw);
+    capture_fatal = true;
+    captured_fatal[0] = '\0';
+    idx_t msize = 0;
+    ptrdiff_t off = Pexecute (pc, sbuf, 42, &msize, nullptr);
+    capture_fatal = false;
+    check_cond ("pexec-deferred-fatal-rc", off == -1);
+    check_cond ("pexec-deferred-fatal-msg",
+                strstr (captured_fatal, "backtracking limit") != nullptr);
+    free (raw);
+    Pfree (pc);
+    free (pat);
+  }
 
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -529,6 +529,11 @@ struct membuf
   /* Pending lines of output.  Always kept 0 if out_quiet is true.  */      \
   X (intmax_t, pending, pending = 0)                                        \
   X (bool, buffering_enabled, GREP_TLS_KEEP)                                \
+  /* Defer fatal matcher errors to the ordered committer; see               \
+     grep_fatal_error.  */                                                  \
+  X (bool, defer_fatal_errors, GREP_TLS_KEEP)                               \
+  X (char *, tls_fatal_msg,                                                 \
+     (free (tls_fatal_msg), tls_fatal_msg = nullptr))                       \
   /* Suppress all normal output.  */                                        \
   X (bool, out_quiet, out_quiet = initial_out_quiet)                        \
   /* Stop scanning file on first match.  */                                 \
@@ -1082,6 +1087,26 @@ die_write_error (void)
   die (EXIT_TROUBLE, stdout_errno, _("write error"));
 }
 
+/* Report a fatal matcher error.  Outside a parallel worker (when
+   DEFER_FATAL_ERRORS is false), terminate immediately as die does;
+   inside a worker, save the first message in TLS_FATAL_MSG so the
+   ordered committer can report it in sequence order.  */
+void
+grep_fatal_error (char const *fmt, ...)
+{
+  char buf[1024];
+  va_list ap;
+  va_start (ap, fmt);
+  char *msg = format_message (buf, sizeof buf, fmt, ap);
+  va_end (ap);
+  if (!defer_fatal_errors)
+    die (EXIT_TROUBLE, 0, "%s", msg);
+  if (!tls_fatal_msg)
+    tls_fatal_msg = (msg == buf) ? xstrdup (buf) : msg;
+  else if (msg != buf)
+    free (msg);
+}
+
 /* A cast to TYPE of VAL.  Use this when TYPE is a pointer type, VAL
    is properly aligned for TYPE, and 'gcc -Wcast-align' cannot infer
    the alignment and would otherwise complain about the cast.  */
@@ -1349,22 +1374,26 @@ enum { GOOD_READSIZE_MIN = 96 * 1024 };
    ? (val) \
    : (val) + ((alignment) - (uintptr_t) (val) % (alignment)))
 
+static bool
+rlimit_as_limited (void)
+{
+#ifdef RLIMIT_AS
+  struct rlimit aslim;
+  return (getrlimit (RLIMIT_AS, &aslim) == 0
+          && aslim.rlim_cur != RLIM_INFINITY
+          && aslim.rlim_cur < (rlim_t) 4 * 1024 * 1024 * 1024);
+#else
+  return false;
+#endif
+}
+
 static void
 init_worker_buffer (void)
 {
   if (buffer)
     return;
 
-#ifdef RLIMIT_AS
-  struct rlimit aslim;
-  bool as_limited = (getrlimit (RLIMIT_AS, &aslim) == 0
-                     && aslim.rlim_cur != RLIM_INFINITY
-                     && aslim.rlim_cur < (rlim_t) 4 * 1024 * 1024 * 1024);
-#else
-  bool as_limited = false;
-#endif
-
-  if (!as_limited)
+  if (!rlimit_as_limited ())
     {
       size_t target_sizes[] = {
         16 * 1024 * 1024,
@@ -2039,7 +2068,7 @@ prline (char *beg, char *lim, char sep)
       if (matching && (only_matching || *match_color))
         {
           beg = print_line_middle (beg, lim, line_color, match_color);
-          if (! beg)
+          if (! beg || __builtin_expect (tls_fatal_msg != nullptr, 0))
             return;
         }
 
@@ -2074,6 +2103,8 @@ prpending (char const *lim)
     {
       char *nl = rawmemchr (lastout, eolbyte);
       prline (lastout, nl + 1, SEP_CHAR_REJECTED);
+      if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+        return;
     }
 }
 
@@ -2190,6 +2221,8 @@ grepbuf (char *beg, char const *lim)
                                         &match_size, nullptr);
       if (match_offset < 0)
         {
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+            break;
           if (!out_invert)
             break;
           match_offset = lim - p;
@@ -2207,6 +2240,8 @@ grepbuf (char *beg, char const *lim)
           char *prbeg = out_invert ? p : b;
           char *prend = out_invert ? b : endp;
           prtext (prbeg, prend);
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+            break;
           if (!outleft || done_on_match)
             {
               if (exit_on_match)
@@ -2445,9 +2480,10 @@ grep (int fd, struct stat *st, bool *ineof)
         {
           if (outleft)
             nlines += grepbuf (beg, lim);
-          if (pending)
+          if (pending && !__builtin_expect (tls_fatal_msg != nullptr, 0))
             prpending (lim);
-          if ((!outleft && !pending)
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0)
+              || (!outleft && !pending)
               || (done_on_match && MAX (0, nlines_first_null) < nlines))
             goto finish_grep;
         }
@@ -2494,14 +2530,14 @@ grep (int fd, struct stat *st, bool *ineof)
       *buflim++ = eol;
       if (outleft)
         nlines += grepbuf (bufbeg + save - residue, buflim);
-      if (pending)
+      if (pending && !__builtin_expect (tls_fatal_msg != nullptr, 0))
         prpending (buflim);
     }
 
  finish_grep:
   done_on_match = done_on_match_0;
   out_quiet = out_quiet_0;
-  if (binary_files == BINARY_BINARY_FILES && !out_quiet
+  if (!tls_fatal_msg && binary_files == BINARY_BINARY_FILES && !out_quiet
       && (encoding_error_output
           || (0 <= nlines_first_null && nlines_first_null < nlines)))
     task_error (0, _("%s: binary file matches"), input_filename ());
@@ -2795,6 +2831,8 @@ grepdesc (int desc, bool command_line)
 
   count = grep (desc, &st, &ineof);
  post_grep:
+  if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+    goto closeout;
   status = !count;
   if (walk_ent_defer_post && tls_err.len == 0
       && (count_matches || list_files != LISTFILES_NONE))
@@ -3336,6 +3374,8 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
   char const *q = keys;
   mbstate_t mb_state; mbszero (&mb_state);
   idx_t n_alts = 0;
+  bool saw_stray_escape = false;
+  bool saw_unmatched_rparen = false;
 
   while (len != 0)
     {
@@ -3345,10 +3385,15 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
           goto fail;
 
         case '(': case '+': case '?': case '{':
-          /* There is no "case ')'" here, as "grep -E ')'" acts like
-             "grep -E '\)'".  */
           if (matcher != G_MATCHER_INDEX)
             goto fail;
+          break;
+
+        case ')':
+          /* In -E with -w or -x, GEAcompile wraps the pattern in
+             parentheses, so an unmatched ')' closes the wrapper.  */
+          if (matcher == E_MATCHER_INDEX)
+            saw_unmatched_rparen = true;
           break;
 
         case '|':
@@ -3369,7 +3414,10 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
 
         case '\\':
           if (len <= 1)
-            goto fail;
+            {
+              saw_stray_escape = true;
+              break;
+            }
           if (matcher == G_MATCHER_INDEX && q[1] == '|')
             {
               if (p > new_keys && p[-1] != '\n'
@@ -3386,7 +3434,15 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
             }
           switch (q[1])
             {
-            case '\\': case '^': case '$': case '*': case '.': case '[': case ']':
+            case '\n':
+            case 'B': case 'S': case 'W': case '\'': case '<':
+            case 'b': case 's': case 'w': case '`': case '>':
+            case '1': case '2': case '3': case '4':
+            case '5': case '6': case '7': case '8': case '9':
+              goto fail;
+
+            case '\\': case '^': case '$': case '*': case '.':
+            case '[': case ']':
               q++, len--;
               break;
 
@@ -3401,7 +3457,9 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
               break;
 
             default:
-              goto fail;
+              saw_stray_escape = true;
+              q++, len--;
+              break;
             }
           break;
         }
@@ -3415,6 +3473,12 @@ try_fgrep_pattern (int matcher, char *keys, idx_t *len_p)
       q += clen;
       len -= clen;
     }
+
+  if ((n_patterns == 1 || n_alts > 0)
+      && (saw_stray_escape
+          || (!eolbyte && memchr (new_keys, '\0', p - new_keys) != nullptr)
+          || (saw_unmatched_rparen && (match_words || match_lines))))
+    goto fail;
 
   if (matcher != F_MATCHER_INDEX && n_patterns + n_alts <= 1
       && (match_words && !localeinfo.multibyte))

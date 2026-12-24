@@ -86,6 +86,8 @@ struct rob_slot
   size_t stderr_len;
   size_t stderr_cap;
 
+  char *fatal_msg;
+
   size_t *big;
   size_t nbig;
 
@@ -192,6 +194,7 @@ struct chunk_file_state
      FIRST_SEQ, and DECIDED tells whether they are final.  These three
      are protected by pool_mutex.  */
   _Atomic bool has_nul;
+  _Atomic bool has_fatal;
   size_t chunks_done;
   bool decided;
   uint64_t first_seq;
@@ -248,7 +251,7 @@ static char *grow_slice_buf (char *chunk_alloc, size_t used_len,
                              size_t new_cap);
 static void cleanup_slice_freelist (void);
 
-static int pool_nthreads;
+static atomic_int pool_nthreads;
 static pthread_t *pool_threads;
 
 /* The number of worker threads to use, and whether they have been
@@ -448,6 +451,8 @@ rob_slot_discard_output (struct rob_slot *slot)
   free (slot->stderr_buf);
   slot->stderr_buf = nullptr;
   slot->stderr_len = 0;
+  free (slot->fatal_msg);
+  slot->fatal_msg = nullptr;
   slot->errseen = false;
 }
 
@@ -470,6 +475,7 @@ rob_slot_move_output (struct rob_slot *dst, struct rob_slot const *src)
   dst->stderr_buf = src->stderr_buf;
   dst->stderr_len = src->stderr_len;
   dst->stderr_cap = src->stderr_cap;
+  dst->fatal_msg = src->fatal_msg;
   dst->big = src->big;
   dst->nbig = src->nbig;
 }
@@ -500,6 +506,8 @@ rob_capture_tls_output (struct rob_slot *slot)
   slot->stderr_buf = tls_err.data;
   slot->stderr_len = tls_err.len;
   slot->stderr_cap = tls_err.cap;
+  slot->fatal_msg = tls_fatal_msg;
+  tls_fatal_msg = nullptr;
   slot->big = CAST_ALIGNED (size_t *, tls_big.data);
   slot->nbig = tls_big.len / (2 * sizeof (size_t));
   tls_out = tls_err = tls_big = (struct membuf) { .data = nullptr };
@@ -544,8 +552,10 @@ rob_try_commit_locked (void)
   rob_committing = true;
 
   bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
   char const *saved_outer_filename = filename;
   buffering_enabled = false;
+  defer_fatal_errors = false;
   bool committed_any = false;
 
   while (commit_seq < next_seq)
@@ -566,6 +576,13 @@ rob_try_commit_locked (void)
       if (slot->is_stream_chunk)
         slot = stream_commit_slice_locked (slot);
 
+      if (slot->fatal_msg && slot->is_chunk
+          && list_files == LISTFILES_MATCHING && chunk_has_any_match)
+        {
+          free (slot->fatal_msg);
+          slot->fatal_msg = nullptr;
+        }
+
       bool binary_message = false;
       if (slot->is_chunk)
         {
@@ -576,16 +593,19 @@ rob_try_commit_locked (void)
 
           if (slot->is_last_chunk)
             {
-              if (count_matches)
-                print_file_count (chunk_accumulated_count);
-              else
-                print_listed_file (!chunk_has_any_match);
+              if (!slot->fatal_msg)
+                {
+                  if (count_matches)
+                    print_file_count (chunk_accumulated_count);
+                  else
+                    print_listed_file (!chunk_has_any_match);
 
-              slot->status = !chunk_has_any_match;
-              binary_message = (chunk_enc_error
-                                || (stream_binary_match
-                                    && binary_files == BINARY_BINARY_FILES
-                                    && !initial_out_quiet));
+                  slot->status = !chunk_has_any_match;
+                  binary_message = (chunk_enc_error
+                                    || (stream_binary_match
+                                        && binary_files == BINARY_BINARY_FILES
+                                        && !initial_out_quiet));
+                }
               chunk_accumulated_count = 0;
               chunk_has_any_match = false;
               chunk_enc_error = false;
@@ -602,6 +622,16 @@ rob_try_commit_locked (void)
       commit_output (slot->stdout_buf ? slot->stdout_buf : slot->inline_out,
                      slot->stdout_len, slot->stderr_buf, slot->stderr_len,
                      slot->big, slot->nbig, want_sep, slot->had_prline);
+
+      if (slot->fatal_msg)
+        {
+          char *msg = slot->fatal_msg;
+          slot->fatal_msg = nullptr;
+          if (stdout_errno && slot->had_prline)
+            die_write_error ();
+          fflush (stdout);
+          die (EXIT_TROUBLE, 0, "%s", msg);
+        }
 
       /* Like single-threaded grep, report omitted lines once, after all
          the output of the file.  */
@@ -638,6 +668,7 @@ rob_try_commit_locked (void)
 
   filename = saved_outer_filename;
   buffering_enabled = saved_buffering;
+  defer_fatal_errors = saved_defer;
   rob_committing = false;
   if (committed_any)
     {
@@ -746,6 +777,10 @@ static intmax_t
 chunk_grepbuf (char *beg, char *lim, struct chunk_file_state *state,
                bool search)
 {
+  if (eolbyte && binary_files != TEXT_BINARY_FILES
+      && atomic_load_explicit (&state->has_nul, memory_order_relaxed))
+    return 0;
+
   bool check = chunk_nul_check (state);
   intmax_t n = 0;
   for (char *p = beg; p < lim && (search || check); )
@@ -758,18 +793,26 @@ chunk_grepbuf (char *beg, char *lim, struct chunk_file_state *state,
           if (nl)
             q = nl + 1;
         }
+      /* Check for null bytes before searching the piece, so matchers
+         such as PCRE do not run on an unzapped run of null bytes.  */
+      if (check)
+        {
+          if (atomic_load_explicit (&state->has_nul, memory_order_relaxed))
+            return 0;
+          if (memchr (p, '\0', q - p))
+            {
+              chunk_note_nul (state);
+              return 0;
+            }
+        }
+
       bool stop = false;
       if (search)
         {
           n += grepbuf (p, q);
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+            return 0;
           stop = n && done_on_match;
-        }
-
-      /* Check the piece after searching it, while it is in cache.  */
-      if (check && memchr (p, '\0', q - p))
-        {
-          chunk_note_nul (state);
-          check = false;
         }
 
       if (stop)
@@ -856,76 +899,106 @@ worker_run_mmap_scan (struct work_task const *task)
     {
       state->chunk_nls[idx] = chunk_count_newlines (cbeg, clim, state);
 
-      idx_t match_size;
-      ptrdiff_t off = execute (compiled_pattern, cbeg, clim - cbeg,
-                               &match_size, nullptr);
-      bool matched = (off >= 0);
-      if (!out_invert && off >= 0 && cbeg + off == clim)
-        matched = false;
-      state->chunk_has_matches[idx] = out_invert ? true : matched;
-
-      if (state->chunk_has_matches[idx] && !out_invert && !count_matches
-          && list_files == LISTFILES_NONE)
+      if ((eolbyte && binary_files != TEXT_BINARY_FILES
+           && atomic_load_explicit (&state->has_nul, memory_order_relaxed))
+          || atomic_load_explicit (&state->has_fatal, memory_order_relaxed))
         {
-          char const *nl_cursor = cbeg;
-          idx_t running_nl = 0;
-          char const *p = cbeg;
-
-          while (p < clim)
+          state->chunk_has_matches[idx] = false;
+        }
+      else
+        {
+          idx_t match_size;
+          ptrdiff_t off = execute (compiled_pattern, cbeg, clim - cbeg,
+                                   &match_size, nullptr);
+          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
             {
-              if (out_before < 0 && out_after < 0
-                  && atomic_load (&state->match_overflow))
-                break;
+              atomic_store_explicit (&state->has_fatal, true,
+                                     memory_order_relaxed);
+              free (tls_fatal_msg);
+              tls_fatal_msg = nullptr;
+              state->chunk_has_matches[idx] = false;
+            }
+          else
+            {
+              bool matched = (off >= 0);
+              if (!out_invert && off >= 0 && cbeg + off == clim)
+                matched = false;
+              state->chunk_has_matches[idx] = out_invert ? true : matched;
 
-              ptrdiff_t mo;
-              if (p == cbeg && off >= 0)
-                mo = off;
-              else
-                mo = execute (compiled_pattern, p, clim - p, &match_size,
-                              nullptr);
-
-              if (mo < 0)
-                break;
-              char const *b = p + mo;
-              char const *endp = b + match_size;
-              if (b == clim)
-                break;
-              char const *mbeg = b;
-              char const *lbeg = mbeg;
-              while (lbeg > cbeg && lbeg[-1] != eolbyte)
-                lbeg--;
-              char const *lend = memchr (mbeg, eolbyte, clim - mbeg);
-              lend = lend ? lend + 1 : clim;
-
-              if (out_line)
+              if (state->chunk_has_matches[idx] && !out_invert
+                  && !count_matches && list_files == LISTFILES_NONE)
                 {
-                  running_nl += count_newlines (nl_cursor, lbeg);
-                  nl_cursor = lbeg;
-                }
+                  char const *nl_cursor = cbeg;
+                  idx_t running_nl = 0;
+                  char const *p = cbeg;
 
-              pthread_mutex_lock (&state->match_mutex);
-              if (state->match_count >= state->match_cap)
-                {
-                  if (0 <= out_before || 0 <= out_after)
+                  while (p < clim)
                     {
-                      state->match_cap *= 2;
-                      state->matches
-                        = xrealloc (state->matches,
-                                    (state->match_cap
-                                     * sizeof *state->matches));
+                      if (out_before < 0 && out_after < 0
+                          && atomic_load (&state->match_overflow))
+                        break;
+
+                      ptrdiff_t mo;
+                      if (p == cbeg && off >= 0)
+                        mo = off;
+                      else
+                        mo = execute (compiled_pattern, p, clim - p,
+                                      &match_size, nullptr);
+
+                      if (mo < 0)
+                        {
+                          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+                            {
+                              atomic_store_explicit (&state->has_fatal, true,
+                                                     memory_order_relaxed);
+                              free (tls_fatal_msg);
+                              tls_fatal_msg = nullptr;
+                            }
+                          break;
+                        }
+                      char const *b = p + mo;
+                      char const *endp = b + match_size;
+                      if (b == clim)
+                        break;
+                      char const *mbeg = b;
+                      char const *lbeg = mbeg;
+                      while (lbeg > cbeg && lbeg[-1] != eolbyte)
+                        lbeg--;
+                      char const *lend = memchr (mbeg, eolbyte, clim - mbeg);
+                      lend = lend ? lend + 1 : clim;
+
+                      if (out_line)
+                        {
+                          running_nl += count_newlines (nl_cursor, lbeg);
+                          nl_cursor = lbeg;
+                        }
+
+                      pthread_mutex_lock (&state->match_mutex);
+                      if (state->match_count >= state->match_cap)
+                        {
+                          if (0 <= out_before || 0 <= out_after)
+                            {
+                              state->match_cap *= 2;
+                              state->matches
+                                = xrealloc (state->matches,
+                                            (state->match_cap
+                                             * sizeof *state->matches));
+                            }
+                          else
+                            atomic_store (&state->match_overflow, true);
+                        }
+                      if (state->match_count < state->match_cap)
+                        state->matches[state->match_count++]
+                          = (struct match_record) {
+                              .chunk_idx = idx,
+                              .line_beg = lbeg,
+                              .line_end = lend,
+                              .rel_nl = running_nl
+                            };
+                      pthread_mutex_unlock (&state->match_mutex);
+                      p = endp;
                     }
-                  else
-                    atomic_store (&state->match_overflow, true);
                 }
-              if (state->match_count < state->match_cap)
-                state->matches[state->match_count++] = (struct match_record) {
-                  .chunk_idx = idx,
-                  .line_beg = lbeg,
-                  .line_end = lend,
-                  .rel_nl = running_nl
-                };
-              pthread_mutex_unlock (&state->match_mutex);
-              p = endp;
             }
         }
     }
@@ -1001,6 +1074,8 @@ worker_run_stream_chunk (struct work_task const *task, bool *status_out,
               slot->stream_chunk_alloc = nullptr;
               slot->stream_chunk_data = nullptr;
               slot->status = true;
+              slot->fatal_msg = tls_fatal_msg;
+              tls_fatal_msg = nullptr;
               slot->state = ROB_SLOT_DONE;
               rob_try_commit_locked ();
               return true;
@@ -1100,8 +1175,16 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
            ? chunk_grepbuf (bufbeg, buflim, task->shared_state, true)
            : grepbuf (bufbeg, buflim));
       *status_out = (lines_matched == 0);
-      *enc_error_out = (binary_files == BINARY_BINARY_FILES && !out_quiet
-                        && encoding_error_output);
+      *enc_error_out = (!tls_fatal_msg && binary_files == BINARY_BINARY_FILES
+                        && !out_quiet && encoding_error_output);
+    }
+  if (__builtin_expect (tls_fatal_msg != nullptr, 0)
+      && task->mode != CHUNK_MODE_LINE_NUMBER)
+    {
+      struct chunk_file_state *state = task->shared_state;
+      atomic_store_explicit (&state->has_fatal, true, memory_order_relaxed);
+      free (tls_fatal_msg);
+      tls_fatal_msg = nullptr;
     }
   filename = nullptr;
 }
@@ -1166,6 +1249,7 @@ rob_complete_worker_slot_locked (struct work_task const *task, bool status,
         }
     }
 
+  slot->stderr_buf = nullptr;
   if (tls_err.len > 0)
     {
       slot->stderr_buf = tls_err.data;
@@ -1176,6 +1260,8 @@ rob_complete_worker_slot_locked (struct work_task const *task, bool status,
       tls_err.cap = 0;
       membuf_init (&tls_err, 4096);
     }
+  slot->fatal_msg = tls_fatal_msg;
+  tls_fatal_msg = nullptr;
 
   slot->state = ROB_SLOT_DONE;
   if (task->type == TASK_TYPE_CHUNK && task->mode != CHUNK_MODE_LINE_NUMBER)
@@ -1242,7 +1328,7 @@ worker_execute_task (struct work_task const *task)
 static void
 drain_queue_if_no_workers_locked (void)
 {
-  while (pool_nthreads == 0 && q_count > 0 && !pool_terminate)
+  while (atomic_load (&pool_nthreads) == 0 && q_count > 0 && !pool_terminate)
     {
       struct work_task task = work_queue[q_head];
       q_head = (q_head + 1) % WORK_QUEUE_CAP;
@@ -1252,11 +1338,15 @@ drain_queue_if_no_workers_locked (void)
       struct search_tls_state saved;
       save_search_tls (&saved);
       tls_out = tls_err = tls_big = (struct membuf) { .data = nullptr };
+      tls_fatal_msg = nullptr;
       buffering_enabled = true;
+      defer_fatal_errors = true;
       worker_execute_task (&task);
       membuf_free (&tls_out);
       membuf_free (&tls_err);
       membuf_free (&tls_big);
+      free (tls_fatal_msg);
+      tls_fatal_msg = nullptr;
       restore_search_tls (&saved);
     }
 }
@@ -1268,6 +1358,7 @@ worker_thread_func (void *arg)
 
   compiled_pattern = clone_compiled_pattern ();
   buffering_enabled = true;
+  defer_fatal_errors = true;
   membuf_init (&tls_out, 64 * 1024);
   membuf_init (&tls_err, 4096);
 
@@ -1296,6 +1387,8 @@ worker_thread_func (void *arg)
 
   membuf_free (&tls_out);
   membuf_free (&tls_err);
+  free (tls_fatal_msg);
+  tls_fatal_msg = nullptr;
   free_worker_buffer ();
   walk_free_thread_buffers ();
   membuf_free (&tls_big);
@@ -1390,7 +1483,9 @@ producer_enqueue_stdin (void)
     init_worker_buffer ();
 
   bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
   buffering_enabled = false;
+  defer_fatal_errors = false;
   out_quiet = initial_out_quiet;
   done_on_match = initial_done_on_match;
   file_used = false;
@@ -1407,6 +1502,7 @@ producer_enqueue_stdin (void)
   out_quiet = initial_out_quiet;
   done_on_match = initial_done_on_match;
   buffering_enabled = saved_buffering;
+  defer_fatal_errors = saved_defer;
 }
 
 /* Store into SLOT the diagnostic error (0, ERRNUM, "%s", MSG) would
@@ -1505,7 +1601,8 @@ pool_spawner (void *arg)
   pthread_attr_t attr;
   pthread_attr_init (&attr);
   pthread_attr_setstacksize (&attr, 1024 * 1024);
-  for (int i = 1; i < pool_nthreads; i++)
+  int target = atomic_load (&pool_nthreads);
+  for (int i = 1; i < target; i++)
     {
       GREP_TEST_DELAY ("spawn");
       if (atomic_load (&pool_stop_spawning))
@@ -1514,7 +1611,7 @@ pool_spawner (void *arg)
                           nullptr) != 0)
         {
           pthread_mutex_lock (&pool_mutex);
-          pool_nthreads = i;
+          atomic_store (&pool_nthreads, i);
           pthread_cond_broadcast (&q_not_full_cv);
           pthread_mutex_unlock (&pool_mutex);
           break;
@@ -1529,8 +1626,8 @@ static void
 start_worker_pool (int nthreads)
 {
   pool_started = true;
-  pool_nthreads = nthreads;
-  pool_threads = xnmalloc (pool_nthreads, sizeof *pool_threads);
+  atomic_store (&pool_nthreads, nthreads);
+  pool_threads = xnmalloc (nthreads, sizeof *pool_threads);
   pool_terminate = false;
 
   pthread_attr_t attr;
@@ -1542,7 +1639,7 @@ start_worker_pool (int nthreads)
   if (pthread_create (&pool_threads[0], &attr, pool_spawner, nullptr) != 0)
     {
       atomic_store (&pool_created, 0);
-      pool_nthreads = 0;
+      atomic_store (&pool_nthreads, 0);
     }
   pthread_attr_destroy (&attr);
   GREP_TEST_DELAY ("pool_started");
@@ -1576,7 +1673,7 @@ finish_worker_pool (void)
       /* Join the first worker first: once it has exited, it has created
          all the threads it will create.  */
       atomic_store (&pool_stop_spawning, true);
-      if (0 < pool_nthreads)
+      if (0 < atomic_load (&pool_nthreads))
         pthread_join (pool_threads[0], nullptr);
       int created = atomic_load (&pool_created);
       for (int i = 1; i < created; ++i)
@@ -1586,7 +1683,7 @@ finish_worker_pool (void)
 
       free (pool_threads);
       pool_threads = nullptr;
-      pool_nthreads = 0;
+      atomic_store (&pool_nthreads, 0);
     }
 
   free_compiled_pattern (primary_compiled_pattern);

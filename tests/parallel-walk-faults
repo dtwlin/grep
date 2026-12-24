@@ -305,6 +305,73 @@ cmp_walk "mutate_d2f -r --exclude" 4 "CHAOS_MUTATE_DIR_TO_FILE=was_dir" "" \
 cmp_walk "mutate_d2f broken symlink -R" 4 \
   "CHAOS_MUTATE_DIR_TO_FILE=was_dir_lnk" "" -R MATCH_D2F mut_d2f
 
+# P2 regression: >5 subdirs + 80 files so a walk_search_files batch spans the
+# mutated WALK_DIR entry (test on both shrunk and release grep).
+$PERL -e '
+  mkdir "mut_p2" or die $!;
+  for my $d (0 .. 4) {
+    mkdir "mut_p2/d$d" or die $!;
+    open my $dh, ">", "mut_p2/d$d/s.txt" or die $!;
+    print $dh "MATCH_P2 dir $d\n";
+    close $dh or die $!;
+  }
+  for my $i (0 .. 79) {
+    open my $fh, ">", sprintf ("mut_p2/f_%02d.txt", $i) or die $!;
+    print $fh sprintf ("MATCH_P2 file %02d\n", $i);
+    close $fh or die $!;
+  }
+' || framework_failure_
+
+cmp_walk "mutate_d2f P2 spanning batch -r" 4 \
+  "CHAOS_MUTATE_DIR_TO_FILE=f_40.txt" "" -r -F MATCH_P2 mut_p2
+cmp_walk "mutate_d2f P2 spanning batch -R" 4 \
+  "CHAOS_MUTATE_DIR_TO_FILE=f_40.txt" "" -R -F MATCH_P2 mut_p2
+
+# Also verify on release grep (WALK_BATCH=32) for exact parity & zero leaks.
+$pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+  grep -r -F MATCH_P2 mut_p2 < /dev/null > p2_rel.exp 2> p2_rel_e.exp
+echo $? > p2_rel_rc.exp
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_MUTATE_DIR_TO_FILE=f_40.txt PATH="$rel_path" \
+  grep -r -F MATCH_P2 mut_p2 < /dev/null > p2_rel.got 2> p2_rel_e.got
+echo $? > p2_rel_rc.got
+if ! compare p2_rel_rc.exp p2_rel_rc.got || ! compare p2_rel.exp p2_rel.got \
+   || ! compare p2_rel_e.exp p2_rel_e.got; then
+  echo "FAIL (mutate_d2f P2 spanning batch rel -r)" >&2
+  fail=1
+fi
+
+# Bonus P2 UAF regression: search_as_file + exact_stdout self-output (e->defer)
+# must pin parent directory refs and fd_users before walk_search_deferred runs.
+mkdir -p mut_p2_def/sub || framework_failure_
+printf 'MATCH_P2D sub\n' > mut_p2_def/sub/s.txt || framework_failure_
+for i in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15; do
+  printf 'MATCH_P2D %s\n' "$i" > "mut_p2_def/f_$i.txt" || framework_failure_
+done
+
+for def_args in "-r -l" "-r -c" "-R -l"; do
+  : > mut_p2_def/target.txt || framework_failure_
+  $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+    grep $def_args MATCH_P2D mut_p2_def \
+    < /dev/null > mut_p2_def/target.txt 2> p2d_exp.err
+  echo $? > p2d_exp.rc
+  cp mut_p2_def/target.txt p2d_exp.out || framework_failure_
+
+  : > mut_p2_def/target.txt || framework_failure_
+  $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+    CHAOS_MUTATE_DIR_TO_FILE=target.txt PATH="$shrunk_path" \
+    grep $def_args MATCH_P2D mut_p2_def \
+    < /dev/null > mut_p2_def/target.txt 2> p2d_got.err
+  echo $? > p2d_got.rc
+  cp mut_p2_def/target.txt p2d_got.out || framework_failure_
+
+  if ! compare p2d_exp.rc p2d_got.rc || ! compare p2d_exp.out p2d_got.out \
+     || ! compare p2d_exp.err p2d_got.err; then
+    echo "FAIL (mutate_d2f self-output defer $def_args)" >&2
+    fail=1
+  fi
+done
+
 printf 'MATCH_F2D inside dir\n' > mut_f2d/was_file/inner.txt || framework_failure_
 printf 'MATCH_F2D sibling\n' > mut_f2d/other.txt || framework_failure_
 

@@ -74,6 +74,7 @@ struct walk_ent
   ino_t ino;                    /* d_ino, for sorting */
   intmax_t count;               /* -c count when post_grep is true */
   struct walk_out *out;         /* output to commit, or null */
+  char *fatal_msg;              /* deferred fatal matcher error, or null */
   struct walk_dir *sub;         /* WALK_DIR: the directory, once read */
   unsigned short namelen;       /* length of name */
   unsigned char type;           /* d_type */
@@ -441,7 +442,10 @@ walk_unref (struct walk_dir *d)
   if (atomic_fetch_sub (&d->refs, 1) == 1)
     {
       for (size_t i = 0; i < d->nents; i++)
-        walk_free_out (d->ents[i].out);
+        {
+          walk_free_out (d->ents[i].out);
+          free (d->ents[i].fatal_msg);
+        }
       walk_free_out (d->post);
       free (d->ents);
       free (d->names);
@@ -934,6 +938,8 @@ walk_search (struct walk_dir *d, int dfd, struct walk_ent *e, bool may_defer)
   e->used = task_had_prtext;
   e->had_prline = task_had_prline;
   e->sep = task_sep;
+  e->fatal_msg = tls_fatal_msg;
+  tls_fatal_msg = nullptr;
   if (tls_deferred)
     {
       e->defer = true;
@@ -963,6 +969,29 @@ walk_search (struct walk_dir *d, int dfd, struct walk_ent *e, bool may_defer)
 static struct walk_task * walk_push_dir (struct walk_dir *d, int fd);
 static void walk_search_files (struct walk_task *t);
 static void walk_commit (void);
+
+/* Keep directory D and its descriptor alive until walk_search_deferred
+   runs for a deferred entry of D.  */
+static void
+walk_pin_for_defer (struct walk_dir *d)
+{
+  atomic_fetch_add (&d->refs, 1);
+  if (d->parent)
+    {
+      atomic_fetch_add (&d->fd_users, 1);
+      if (!walk.logical)
+        {
+          pthread_mutex_lock (&walk.fd_mu);
+          if (!d->in_fd_list)
+            {
+              int cur_fd = atomic_load_explicit (&d->fd, memory_order_relaxed);
+              if (0 <= cur_fd)
+                walk_set_fd_locked (d, cur_fd);
+            }
+          pthread_mutex_unlock (&walk.fd_mu);
+        }
+    }
+}
 
 /* Open directory entry E of parent directory P (with full path PATH),
    handling logical/physical symlink rules, exclusion checks, and directory
@@ -1064,12 +1093,15 @@ walk_open_dir_entry (struct walk_dir *p, struct walk_ent *e, char const *path,
       && (walk.logical || !S_ISLNK (st_out->st_mode))
       && !(skip_devices (false) && is_device_mode (st_out->st_mode)))
     {
-      e->kind = WALK_FILE;
       int pfd = walk.logical ? AT_FDCWD : walk_dir_fd (p);
       if (pfd < 0 && !walk.logical)
         walk_ent_error (p, e, errno);
       else
-        walk_search (p, pfd, e, true);
+        {
+          walk_search (p, pfd, e, true);
+          if (e->defer)
+            walk_pin_for_defer (p);
+        }
     }
   return -1;
 }
@@ -1230,13 +1262,14 @@ walk_recruit (unsigned int gen)
   ensure_pool ();
   GREP_TEST_DELAY ("walk_recruit");
   pthread_mutex_lock (&pool_mutex);
-  for (int i = 0; i < pool_nthreads; i++)
+  for (int i = 0; i < atomic_load (&pool_nthreads); i++)
     {
       /* Wake a worker for each task now, not after the loop: if the
          queue fills up, only workers that take tasks make room.  */
-      while (q_count >= WORK_QUEUE_CAP && i < pool_nthreads && !pool_terminate)
+      while (q_count >= WORK_QUEUE_CAP && i < atomic_load (&pool_nthreads)
+             && !pool_terminate)
         pthread_cond_wait (&q_not_full_cv, &pool_mutex);
-      if (i >= pool_nthreads || pool_terminate)
+      if (i >= atomic_load (&pool_nthreads) || pool_terminate)
         break;
       work_queue[q_tail] = (struct work_task) { .type = TASK_TYPE_WALK,
                                                 .seq = gen };
@@ -1342,25 +1375,7 @@ walk_search_files (struct walk_task *t)
           walk_search (d, dfd, e, true);
           walk_cur_task = nullptr;
           if (e->defer)
-            {
-              /* The committer will need the directory.  */
-              atomic_fetch_add (&d->refs, 1);
-              if (d->parent)
-                {
-                  atomic_fetch_add (&d->fd_users, 1);
-                  if (!walk.logical)
-                    {
-                      pthread_mutex_lock (&walk.fd_mu);
-                      if (!d->in_fd_list)
-                        {
-                          int cur_fd = atomic_load_explicit (&d->fd, memory_order_relaxed);
-                          if (0 <= cur_fd)
-                            walk_set_fd_locked (d, cur_fd);
-                        }
-                      pthread_mutex_unlock (&walk.fd_mu);
-                    }
-                }
-            }
+            walk_pin_for_defer (d);
         }
       atomic_store_explicit (&e->done, true, memory_order_release);
 
@@ -1430,7 +1445,9 @@ walk_search_deferred (struct walk_dir *d, struct walk_ent *e)
 {
   GREP_TEST_DELAY ("walk_defer");
   bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
   buffering_enabled = true;
+  defer_fatal_errors = true;
   e->defer = false;
   int dfd = (walk.logical || !d->parent) ? AT_FDCWD : walk_dir_fd (d);
   if (dfd < 0 && !walk.logical && d->parent)
@@ -1438,6 +1455,7 @@ walk_search_deferred (struct walk_dir *d, struct walk_ent *e)
   else
     walk_search (d, dfd, e, false);
   buffering_enabled = saved_buffering;
+  defer_fatal_errors = saved_defer;
   if (d->parent)
     walk_fd_release (d);
   walk_unref (d);
@@ -1475,6 +1493,15 @@ walk_commit_ent (struct walk_dir *d, struct walk_ent *e)
     }
   else if (sep)
     print_group_separator ();
+  if (e->fatal_msg)
+    {
+      char *msg = e->fatal_msg;
+      e->fatal_msg = nullptr;
+      if (stdout_errno && e->had_prline)
+        die_write_error ();
+      fflush (stdout);
+      die (EXIT_TROUBLE, 0, "%s", msg);
+    }
   if (stdout_errno && e->had_prline)
     die_write_error ();
   overall_status &= e->status;
@@ -1494,7 +1521,9 @@ static bool
 walk_commit_locked (void)
 {
   bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
   buffering_enabled = false;
+  defer_fatal_errors = false;
   size_t before_bytes = atomic_load (&walk.buffered_bytes);
   struct walk_dir *d = atomic_load_explicit (&walk.cur, memory_order_acquire);
   while (d)
@@ -1531,6 +1560,7 @@ walk_commit_locked (void)
       d->cpos++;
     }
   buffering_enabled = saved_buffering;
+  defer_fatal_errors = saved_defer;
   if (WALK_BUF_CAP <= before_bytes
       && atomic_load (&walk.buffered_bytes) < WALK_BUF_CAP)
     {
@@ -1757,11 +1787,16 @@ walk_execute_generation (unsigned int gen)
     clock_gettime (CLOCK_MONOTONIC, &walk_start);
 
   bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
   buffering_enabled = true;
+  defer_fatal_errors = true;
   walk_is_main = true;
   walk_participate (gen);
   walk_is_main = false;
+  free (tls_fatal_msg);
+  tls_fatal_msg = nullptr;
   buffering_enabled = saved_buffering;
+  defer_fatal_errors = saved_defer;
 
   pthread_mutex_lock (&walk.mu);
   while (walk.inside)

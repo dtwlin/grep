@@ -806,34 +806,40 @@ handle_pcre_error (int e)
       return;
 
     case PCRE2_ERROR_NOMEMORY:
-      die (EXIT_TROUBLE, 0, _("%s: memory exhausted"), input_filename ());
+      grep_fatal_error (_("%s: memory exhausted"), input_filename ());
+      break;
 
     case PCRE2_ERROR_JIT_STACKLIMIT:
-      die (EXIT_TROUBLE, 0, _("%s: exhausted PCRE JIT stack"),
-           input_filename ());
+      grep_fatal_error (_("%s: exhausted PCRE JIT stack"),
+                        input_filename ());
+      break;
 
     case PCRE2_ERROR_MATCHLIMIT:
-      die (EXIT_TROUBLE, 0, _("%s: exceeded PCRE's backtracking limit"),
-           input_filename ());
+      grep_fatal_error (_("%s: exceeded PCRE's backtracking limit"),
+                        input_filename ());
+      break;
 
     case PCRE2_ERROR_DEPTHLIMIT:
-      die (EXIT_TROUBLE, 0,
-           _("%s: exceeded PCRE's nested backtracking limit"),
-           input_filename ());
+      grep_fatal_error (_("%s: exceeded PCRE's nested backtracking limit"),
+                        input_filename ());
+      break;
 
     case PCRE2_ERROR_RECURSELOOP:
-      die (EXIT_TROUBLE, 0, _("%s: PCRE detected recurse loop"),
-           input_filename ());
+      grep_fatal_error (_("%s: PCRE detected recurse loop"),
+                        input_filename ());
+      break;
 
 #ifdef PCRE2_ERROR_HEAPLIMIT
     case PCRE2_ERROR_HEAPLIMIT:
-      die (EXIT_TROUBLE, 0, _("%s: exceeded PCRE's heap limit"),
-           input_filename ());
+      grep_fatal_error (_("%s: exceeded PCRE's heap limit"),
+                        input_filename ());
+      break;
 #endif
 
     default:
-      die (EXIT_TROUBLE, 0, _("%s: internal PCRE error: %d"),
-           input_filename (), e);
+      grep_fatal_error (_("%s: internal PCRE error: %d"),
+                        input_filename (), e);
+      break;
     }
 }
 
@@ -869,7 +875,10 @@ Pexecute (void *vcp, char const *buf, idx_t size, idx_t *match_size,
 
       line_end = rawmemchr (p, eolbyte);
       if (PCRE2_SIZE_MAX < line_end - p)
-        die (EXIT_TROUBLE, 0, _("exceeded PCRE's line length limit"));
+        {
+          grep_fatal_error (_("exceeded PCRE's line length limit"));
+          return -1;
+        }
 
       e = pcre_match_line (pc, sub, line_end, &p, &subject, &bol);
       if (e != PCRE2_ERROR_NOMATCH)
