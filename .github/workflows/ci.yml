@@ -429,17 +429,30 @@ jobs:
 
       - name: Run tree traversal & multi-pattern conformance
         run: |
-          python3 benchmarks/tree_conformance.py \
-            --baseline=benchmarks/grep-baseline \
-            --candidate=src/grep \
-            --work-dir=/tmp/tc-mac \
-            --quick \
-            --threads=2,4
-          python3 benchmarks/kwset_diff.py \
-            --baseline=benchmarks/grep-baseline \
-            --candidate=src/grep \
-            --cases=200 \
-            --threads=2,8
+          {
+            python3 benchmarks/tree_conformance.py \
+              --baseline=benchmarks/grep-baseline \
+              --candidate=src/grep \
+              --work-dir=/tmp/tc-mac \
+              --quick \
+              --threads=2,4 &&
+            python3 benchmarks/kwset_diff.py \
+              --baseline=benchmarks/grep-baseline \
+              --candidate=src/grep \
+              --cases=200 \
+              --threads=2,8
+          } 2>&1 | tee /tmp/mac-conf.log
+          rc=${PIPESTATUS[0]}
+          if test "$rc" -ne 0; then
+            python3 - <<'PYEOF'
+          lines = [l.strip() for l in
+                   open("/tmp/mac-conf.log", errors="replace") if l.strip()]
+          p = lines[-32:]
+          for i in range(0, len(p), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit "$rc"
+          fi
 
   coverage:
     name: ${{ matrix.name }}

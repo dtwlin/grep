@@ -269,7 +269,11 @@ static void
 clear_asan_poison (void)
 {
   if (poison_buf)
-    __asan_unpoison_memory_region (poison_buf, poison_len);
+    {
+      __asan_unpoison_memory_region (poison_buf, poison_len);
+      poison_buf = nullptr;
+      poison_len = 0;
+    }
 }
 
 static void
@@ -1437,6 +1441,7 @@ free_worker_buffer (void)
 {
   if (buffer)
     {
+      clear_asan_poison ();
       if (buffer_is_mmap)
         munmap (buffer, bufalloc);
       else
@@ -1586,6 +1591,7 @@ fillbuf (idx_t save, struct stat *st)
       memmove (readbuf - moved, buflim - moved, moved);
       if (0 < incr_min)
         {
+          clear_asan_poison ();
           if (buffer_is_mmap)
             munmap (buffer, old_bufalloc);
           else
@@ -2693,6 +2699,7 @@ drain_input (int fd, struct stat const *st)
         }
 #endif
     }
+  clear_asan_poison ();
   while ((nbytes = safe_read (fd, buffer, bufalloc)))
     if (nbytes < 0)
       return false;

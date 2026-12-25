@@ -145,23 +145,31 @@ fi
 $PERL -e '
   use strict;
   use warnings;
-  # Comb A: deep spine + side subdirs + >WALK_BATCH (12) files in root/l0
-  # so fds are evicted and reopened by both walk_open_dir_entry &
-  # walk_search_files.
-  my $p = "comb_a";
-  mkdir $p;
-  for my $i (0 .. 9) {
-    $p .= "/d$i";
-    mkdir $p;
-    mkdir "$p/side";
-    open my $sf, ">", "$p/side/s.txt" or die $!;
-    print $sf "MATCH_COMB side $i\n";
-    close $sf;
-    for my $f (0 .. 11) {
-      open my $fh, ">", sprintf ("%s/f%02d.txt", $p, $f) or die $!;
-      print $fh "MATCH_COMB level $i file $f\n";
-      close $fh;
+  # Build a depth-4 binary tree of subdirectories (b0 and b1 at every
+  # internal node) so regardless of filesystem readdir() order or worker
+  # scheduling, descending keeps ancestors open for pending siblings and
+  # deterministically exceeds WALK_FD_CAP_MAX=4, evicting open dir FDs.
+  sub mkchain {
+    my ($base, $tag, $depth) = @_;
+    $depth = 4 unless defined $depth;
+    mkdir $base or die "$base: $!";
+    open my $h, ">", "$base/x.txt" or die $!;
+    print $h "$tag $depth\n";
+    close $h;
+    if ($depth > 0) {
+      mkchain ("$base/b0", $tag, $depth - 1);
+      mkchain ("$base/b1", $tag, $depth - 1);
     }
+  }
+  # Comb A: two depth-4 binary subtrees plus >WALK_BATCH (12) files so fds
+  # are deterministically evicted and reopened under GREP_THREADS=4.
+  mkdir "comb_a" or die $!;
+  mkchain ("comb_a/c1", "MATCH_COMB");
+  mkchain ("comb_a/c2", "MATCH_COMB");
+  for my $f (0 .. 11) {
+    open my $fh, ">", sprintf ("comb_a/f%02d.txt", $f) or die $!;
+    print $fh "MATCH_COMB root file $f\n";
+    close $fh;
   }
 ' || framework_failure_
 

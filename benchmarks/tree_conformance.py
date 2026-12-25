@@ -144,9 +144,11 @@ def make_chain(base, prefix, levels, namelen, leaf_name, leaf_data,
             os.close(fd)
             fd = nfd
         lf = os.open(leaf_name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
-        os.write(lf, leaf_data)
-        os.close(lf)
-        os.chmod(leaf_name, leaf_mode, dir_fd=fd)
+        try:
+            os.write(lf, leaf_data)
+            os.fchmod(lf, leaf_mode)
+        finally:
+            os.close(lf)
     finally:
         os.close(fd)
 
@@ -324,18 +326,25 @@ def build_walk_tree(root):
 
     # Names that are not valid UTF-8, including an unreadable file and
     # a dangling symbolic link, whose diagnostics quote the name.
+    # Filesystems such as macOS APFS reject non-UTF-8 filenames (EILSEQ);
+    # skip building badname entries there and let run_walk_cases skip them.
     bad = os.fsencode(j("badname"))
     os.makedirs(bad)
     jb = lambda *p: os.path.join(bad, *p)
-    write_file(jb(b"foo\xffbar"), "needle in foo\\xffbar\n")
-    write_file(jb(b"plain.txt"), "needle plain\n")
-    write_file(jb(b"content.txt"), b"needle caf\xe9\nneedle \xc3\xa9t\xc3\xa9\n")
-    os.makedirs(jb(b"d\xfe", b"sub\xc3("))
-    write_file(jb(b"d\xfe", b"x\xfey.txt"), "needle in d\\xfe\n")
-    write_file(jb(b"d\xfe", b"sub\xc3(", b"z.txt"), "needle deeper\n")
-    write_file(jb(b"d\xfe", b"\xe2\x82\xac.txt"), "needle euro\n")
-    write_file(jb(b"noperm\xff.txt"), "needle unreadable\n", mode=0)
-    os.symlink(b"missing\xff", jb(b"dangling\xfe"))
+    try:
+        write_file(jb(b"foo\xffbar"), "needle in foo\\xffbar\n")
+    except OSError:
+        pass
+    else:
+        write_file(jb(b"plain.txt"), "needle plain\n")
+        write_file(jb(b"content.txt"),
+                   b"needle caf\xe9\nneedle \xc3\xa9t\xc3\xa9\n")
+        os.makedirs(jb(b"d\xfe", b"sub\xc3("))
+        write_file(jb(b"d\xfe", b"x\xfey.txt"), "needle in d\\xfe\n")
+        write_file(jb(b"d\xfe", b"sub\xc3(", b"z.txt"), "needle deeper\n")
+        write_file(jb(b"d\xfe", b"\xe2\x82\xac.txt"), "needle euro\n")
+        write_file(jb(b"noperm\xff.txt"), "needle unreadable\n", mode=0)
+        os.symlink(b"missing\xff", jb(b"dangling\xfe"))
 
     # Trailing dots, which --exclude-dir globs must not strip.
     for d in ("asdf.", "asdf", ".dir.", "asdf.x"):
@@ -541,8 +550,11 @@ class Runner:
         try:
             limit = None
             if nofile:
-                limit = lambda: resource.setrlimit(resource.RLIMIT_NOFILE,
-                                                   (nofile, nofile))
+                def limit(n=nofile):
+                    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                    lim = (min(n, hard)
+                           if hard != resource.RLIM_INFINITY else n)
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (lim, hard))
             p = subprocess.Popen(cmd, executable=binary, stdout=out_f,
                                  preexec_fn=limit,
                                  stderr=(subprocess.STDOUT if combined
@@ -704,27 +716,31 @@ def run_walk_cases(r, wd, quick):
                       cwd=os.path.join(walk, tree), combined=True)
 
     # Names with invalid UTF-8 bytes, in a single-byte and in a UTF-8
-    # locale (if it is available).
-    log(f"[{wd}] walk: badname")
-    locales = ["C"] + (["en_US.UTF-8"] if locale_available("en_US.UTF-8")
-                       else [])
-    for loc in locales:
-        for mode in ("-r", "-R"):
-            for opts in sets + [["-a", "-n"], ["-o", "-b"]]:
-                r.compare(f"walk-badname-{loc}{mode}", [mode] + opts,
-                          ["badname"], cwd=walk, locale=loc)
-            for opts in ([], ["-c"], ["-l", "-s"]):
-                r.compare(f"walk-badname-{loc}-2>&1{mode}", [mode] + opts,
-                          ["badname"], cwd=walk, locale=loc, combined=True)
-            for opts in (["--exclude-dir=d?"], ["--include=foo*"],
-                         ["--exclude=*bar"], ["--exclude-dir=sub*", "-l"]):
-                r.compare(f"walk-badname-{loc}-glob{mode}", [mode] + opts,
-                          ["badname"], cwd=walk, locale=loc, combined=True)
-        bad = os.fsdecode(b"badname/d\xfe")
-        r.compare(f"walk-badname-{loc}-operands", ["-r", "-c"],
-                  [bad, bad + "/", os.fsdecode(b"badname/foo\xffbar"),
-                   os.fsdecode(b"badname/noperm\xff.txt")],
-                  cwd=walk, locale=loc, combined=True)
+    # locale (if it is available and the filesystem supports them).
+    bad_probe = os.path.join(os.fsencode(walk), b"badname", b"foo\xffbar")
+    if not os.path.lexists(bad_probe):
+        log(f"[{wd}] walk: badname (skipped: non-UTF-8 names unsupported)")
+    else:
+        log(f"[{wd}] walk: badname")
+        locales = ["C"] + (["en_US.UTF-8"] if locale_available("en_US.UTF-8")
+                           else [])
+        for loc in locales:
+            for mode in ("-r", "-R"):
+                for opts in sets + [["-a", "-n"], ["-o", "-b"]]:
+                    r.compare(f"walk-badname-{loc}{mode}", [mode] + opts,
+                              ["badname"], cwd=walk, locale=loc)
+                for opts in ([], ["-c"], ["-l", "-s"]):
+                    r.compare(f"walk-badname-{loc}-2>&1{mode}", [mode] + opts,
+                              ["badname"], cwd=walk, locale=loc, combined=True)
+                for opts in (["--exclude-dir=d?"], ["--include=foo*"],
+                             ["--exclude=*bar"], ["--exclude-dir=sub*", "-l"]):
+                    r.compare(f"walk-badname-{loc}-glob{mode}", [mode] + opts,
+                              ["badname"], cwd=walk, locale=loc, combined=True)
+            bad = os.fsdecode(b"badname/d\xfe")
+            r.compare(f"walk-badname-{loc}-operands", ["-r", "-c"],
+                      [bad, bad + "/", os.fsdecode(b"badname/foo\xffbar"),
+                       os.fsdecode(b"badname/noperm\xff.txt")],
+                      cwd=walk, locale=loc, combined=True)
 
     # Trailing dots: --exclude-dir=asdf. must not exclude asdf, and
     # neither must --exclude-dir=asdf exclude asdf.
