@@ -743,6 +743,17 @@ def run_sweep(baseline, candidate, threads, workdir, full, locales, jobs,
     return nfail
 
 
+def link_binary(workdir, slot, target):
+    """Symlink TARGET as WORKDIR/SLOT/grep so macOS getprogname() agrees."""
+    d = os.path.join(workdir, slot)
+    os.makedirs(d, exist_ok=True)
+    link = os.path.join(d, 'grep')
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(os.path.abspath(target), link)
+    return link
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -771,11 +782,13 @@ def main():
     if opts.baseline == 'benchmarks/grep-baseline' and not os.path.exists(opts.baseline):
         opts.baseline = opts.candidate
 
-    baseline = os.path.abspath(opts.baseline)
-    candidate = os.path.abspath(opts.candidate)
     threads = [int(t) for t in opts.threads.split(',')]
     workdir = opts.workdir or tempfile.mkdtemp(prefix='kwset-diff-')
     os.makedirs(workdir, exist_ok=True)
+    baseline = link_binary(workdir, 'bin-base', opts.baseline)
+    candidate = link_binary(workdir, 'bin-cand', opts.candidate)
+    control = (link_binary(workdir, 'bin-ctrl', opts.control)
+               if opts.control else None)
     rng = random.Random(opts.seed)
     corpus = Corpus(opts.corpus, rng)
     locales = available_locales()
@@ -793,8 +806,7 @@ def main():
                           opts.set_size, pcre_ok=pcre_ok)
         want, failures = check_case(case, baseline, candidate, threads)
         shared = False
-        if failures and opts.control:
-            control = os.path.abspath(opts.control)
+        if failures and control:
             shared = check_case(case, baseline, control, threads)[1] == failures
         if not failures and not opts.keep:
             shutil.rmtree(case.dir, ignore_errors=True)
