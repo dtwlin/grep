@@ -127,14 +127,22 @@ check_closed_fd ()
     if test "$cf_fd" = 1; then
       case $cf_in in
         -)
-          $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
-            grep "$@" < /dev/null 1>&- 2> "cf_$side.err"
+          $pl_timeout sh -c '
+            GREP_THREADS="$1" PATH="$2"
+            export GREP_THREADS PATH
+            shift 2
+            exec grep "$@" 1>&-
+          ' sh "$cf_t" "$cf_p" "$@" < /dev/null 2> "cf_$side.err"
           echo $? > "cf_$side.rc"
           ;;
         \|*)
           pl_with_sig_dfl cat "${cf_in#\|}" 2>/dev/null \
-            | $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
-                grep "$@" 1>&- 2> "cf_$side.err"
+            | $pl_timeout sh -c '
+                GREP_THREADS="$1" PATH="$2"
+                export GREP_THREADS PATH
+                shift 2
+                exec grep "$@" 1>&-
+              ' sh "$cf_t" "$cf_p" "$@" 2> "cf_$side.err"
           echo $? > "cf_$side.rc"
           ;;
       esac
@@ -142,14 +150,22 @@ check_closed_fd ()
     else
       case $cf_in in
         -)
-          $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
-            grep "$@" < /dev/null > "cf_$side.out" 2>&-
+          $pl_timeout sh -c '
+            GREP_THREADS="$1" PATH="$2"
+            export GREP_THREADS PATH
+            shift 2
+            exec grep "$@" 2>&-
+          ' sh "$cf_t" "$cf_p" "$@" < /dev/null > "cf_$side.out"
           echo $? > "cf_$side.rc"
           ;;
         \|*)
           pl_with_sig_dfl cat "${cf_in#\|}" 2>/dev/null \
-            | $pl_timeout env GREP_THREADS="$cf_t" PATH="$cf_p" \
-                grep "$@" > "cf_$side.out" 2>&-
+            | $pl_timeout sh -c '
+                GREP_THREADS="$1" PATH="$2"
+                export GREP_THREADS PATH
+                shift 2
+                exec grep "$@" 2>&-
+              ' sh "$cf_t" "$cf_p" "$@" > "cf_$side.out"
           echo $? > "cf_$side.rc"
           ;;
       esac
@@ -186,8 +202,13 @@ for cfd in 1 2; do
 done
 
 # Verify closed stdout on matching search exits 2 (write/close_stdout EBADF).
-$pl_timeout env GREP_THREADS=4 PATH="$shrunk_path" \
-  grep MATCH_OS big.txt < /dev/null 1>&- 2> cl1_chk.err
+# Close fd 1 inside sh -c after timeout/perl starts so neither uutils
+# timeout/env nor perl reopens closed fd 1 to /dev/null.
+$pl_timeout sh -c '
+  GREP_THREADS=4 PATH="$1"
+  export GREP_THREADS PATH
+  exec grep MATCH_OS big.txt 1>&-
+' sh "$shrunk_path" < /dev/null 2> cl1_chk.err
 rc=$?
 if test "$rc" -ne 2 || ! test -s cl1_chk.err; then
   echo "FAIL (closed stdout chunk match expected rc=2): rc=$rc" >&2

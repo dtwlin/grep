@@ -106,16 +106,18 @@ if test -n "$utf8_loc"; then
     write_file ("enc_pipe_nul.txt", $epn);
   ' || framework_failure_
 
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-stateless - MATCH enc_multi.txt
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-lineno - -n MATCH enc_lineno.txt
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-lineno - -n -v NEVER enc_multi.txt
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-context - -n MATCH enc_multi.txt
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 MATCH \
+  PL_ENV="LC_ALL=$utf8_loc"
+  pl_route chunk-stateless - MATCH enc_multi.txt
+  pl_route chunk-lineno - -n MATCH enc_lineno.txt
+  pl_route chunk-lineno - -n -v NEVER enc_multi.txt
+  pl_route chunk-context - -n MATCH enc_multi.txt
+  pl_route chunk-enc-sequential - -C1 MATCH \
     small1.txt enc_ctx.txt small2.txt
-  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe.txt" MATCH
-  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe.txt" -n MATCH
-  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe_nul.txt" MATCH
-  PL_ENV="LC_ALL=$utf8_loc" pl_route stdin-slice "|enc_pipe_nul.txt" -n MATCH
+  pl_route stdin-slice "|enc_pipe.txt" MATCH
+  pl_route stdin-slice "|enc_pipe.txt" -n MATCH
+  pl_route stdin-slice "|enc_pipe_nul.txt" MATCH
+  pl_route stdin-slice "|enc_pipe_nul.txt" -n MATCH
+  PL_ENV=
 fi
 
 # -------------------------------------------------------------------------
@@ -376,21 +378,25 @@ $PERL -e '
 pl_route walk-dirs - -r MATCH_LP longpath
 
 # 5g. > 1024B diagnostic path (format_message_l heap fallback in walk_diagnostic).
+# Use chdir step-by-step so creation succeeds on macOS (PATH_MAX == 1024).
 $PERL -e '
-  my $p = "diag_long";
-  mkdir $p or die $!;
+  use Cwd qw(getcwd);
+  my $orig = getcwd ();
+  mkdir "diag_long" or die $!;
+  chdir "diag_long" or die $!;
   my $seg = "p" x 110;
   for (1 .. 10) {
-    $p .= "/$seg";
-    mkdir $p or die $!;
+    mkdir $seg or die $!;
+    chdir $seg or die $!;
   }
-  open my $fh, ">", "$p/secret.txt" or die $!;
+  open my $fh, ">", "secret.txt" or die $!;
   print $fh "MATCH_DIAG\n";
   close $fh or die $!;
-  chmod 0, "$p/secret.txt" or die $!;
-  open my $ok, ">", "$p/ok.txt" or die $!;
+  chmod 0, "secret.txt" or die $!;
+  open my $ok, ">", "ok.txt" or die $!;
   print $ok "MATCH_DIAG\n";
   close $ok or die $!;
+  chdir $orig or die $!;
 ' || framework_failure_
 pl_route walk-dirs - -r MATCH_DIAG diag_long
 chmod -R u+rwx diag_long 2>/dev/null || :

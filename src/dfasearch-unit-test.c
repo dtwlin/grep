@@ -784,9 +784,11 @@ test_searchutils_utf8 (void)
 static void
 test_searchutils_mb_non_utf8 (void)
 {
-  /* In EUC-JP (\244\263 is a valid 2-byte char) or GB18030 (\201A is a
-     valid 2-byte char), verify non-UTF-8 forward scan in mb_goback.  */
-  char const seq[] = "\244\263\377A\n";
+  /* In EUC-JP (\244\263 is a valid 2-byte char) or GB18030 (\244\263 is also
+     a valid 2-byte char), verify non-UTF-8 forward scan in mb_goback.  Use a
+     truncated lead byte (\244 right before END) so mb_clen returns -2 (< 0)
+     portably across glibc and BSD/macOS EUC-JP decoders.  */
+  char const seq[] = "\244\263\244\n";
   idx_t slen = sizeof (seq) - 1;
   char *raw = nullptr;
   char *sbuf = make_search_buf (seq, slen, '\n', &raw);
@@ -798,7 +800,8 @@ test_searchutils_mb_non_utf8 (void)
   ptrdiff_t gb = mb_goback (&mbs, &mbclen, sbuf + 1, end);
   check_cond ("mb-nonu8-interior", gb == 1 && mbs == sbuf + 2);
 
-  /* Offset 3 ('A') follows invalid byte \377 -> returns 0, mbclen == 1.  */
+  /* Offset 3 (END) follows truncated lead byte \244 -> returns 0,
+     mbclen == 1.  */
   mbs = sbuf;
   mbclen = 0;
   gb = mb_goback (&mbs, &mbclen, sbuf + 3, end);

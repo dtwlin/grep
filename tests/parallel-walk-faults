@@ -177,29 +177,24 @@ if test "$rc" -ne 2 || ! test -s sr_all.err; then
 fi
 
 # Targeted walk_open_dir_entry, walk_search_files, and walk_search_deferred:
-# use > WALK_INODE_SORT_MIN (16) entries in d0 with CHAOS_FSTATFS_TYPE=0xEF53
-# so walk_sort orders entries deterministically by creation (inode) order:
-# the multi-task deep chain (lowest inode) runs first and evicts d0 under
-# WALK_FD_CAP_MAX=4, then later subdirs / file batches / deferred output file
-# (higher inodes) must reopen d0 via walk_reopen_locked.
+# each chain is a depth-4 binary tree of subdirectories (b0 and b1 at every
+# internal node) so regardless of filesystem readdir() order, descending into
+# either child keeps the parent open for its sibling and deterministically
+# exceeds WALK_FD_CAP_MAX=4, evicting d0 so later operations must reopen d0
+# via walk_reopen_locked.
 $PERL -e '
   use strict;
   use warnings;
   sub mkchain {
-    my ($base, $tag) = @_;
-    my $p = $base;
-    mkdir $p;
-    for my $lvl (1 .. 7) {
-      my $c = "$p/a$lvl";
-      mkdir $c;
-      mkdir "$c/s";
-      open my $h1, ">", "$c/x.txt" or die $!;
-      print $h1 "$tag $lvl\n";
-      close $h1;
-      open my $h2, ">", "$c/s/y.txt" or die $!;
-      print $h2 "$tag side $lvl\n";
-      close $h2;
-      $p = $c;
+    my ($base, $tag, $depth) = @_;
+    $depth = 4 unless defined $depth;
+    mkdir $base or die "$base: $!";
+    open my $h, ">", "$base/x.txt" or die $!;
+    print $h "$tag $depth\n";
+    close $h;
+    if ($depth > 0) {
+      mkchain ("$base/b0", $tag, $depth - 1);
+      mkchain ("$base/b1", $tag, $depth - 1);
     }
   }
   # (a) walk_open_dir_entry: two deep chains in d0; whichever runs second

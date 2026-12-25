@@ -149,7 +149,9 @@ for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
   esac
 done
 if test -n "$utf8_loc"; then
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 MATCH ctxenc.txt
+  PL_ENV="LC_ALL=$utf8_loc"
+  pl_route chunk-enc-sequential - -C1 MATCH ctxenc.txt
+  PL_ENV=
 fi
 # Context options with the counting modes (ripgrep r693).
 for opts in '-c' '-l' '-L' '-q'; do

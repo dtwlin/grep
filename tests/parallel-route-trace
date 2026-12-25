@@ -60,7 +60,9 @@ $PERL -e '
 ' || framework_failure_
 
 # Top-level dispatch.
-PL_ROUTE_THREADS=1 pl_route serial - 7 s1 s2
+PL_ROUTE_THREADS=1
+pl_route serial - 7 s1 s2
+unset PL_ROUTE_THREADS
 pl_route serial - 7 s1
 pl_route file-queue - 7 s1 s2
 pl_route walk-files - -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 ops9 \
@@ -107,7 +109,9 @@ for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
   esac
 done
 if test -n "$utf8_loc"; then
-  PL_ENV="LC_ALL=$utf8_loc" pl_route chunk-enc-sequential - -C1 needle enc.txt
+  PL_ENV="LC_ALL=$utf8_loc"
+  pl_route chunk-enc-sequential - -C1 needle enc.txt
+  PL_ENV=
 else
   exempt=chunk-enc-sequential
 fi

@@ -111,10 +111,12 @@ awk -F '\t' '$1 == "dfa-pat" && length($2) == 321 { f = 1 } END { exit !f }' \
 
 # 8. Closed stdin (0<&-): init_test_prefilter must relocate its fd above 2 so
 #    grep still diagnoses EBADF on "-" identically to release src/grep.
+#    Set env vars directly in the shell (not via env) because uutils env
+#    reopens closed fd 0 to /dev/null.
 GREP_THREADS=1 grep -E '^alpha_lit' - > closed.exp 2>&1 0<&-
 echo "rc=$?" >> closed.exp
 rm -f closed_pf.log
-GREP_THREADS=1 env GREP_PREFILTER_LOG="$PWD/closed_pf.log" \
+GREP_THREADS=1 GREP_PREFILTER_LOG="$PWD/closed_pf.log" \
   "$hooks" -E '^alpha_lit' - > closed.out 2>&1 0<&-
 echo "rc=$?" >> closed.out
 sed "s,$hooks,grep," closed.out > closed.got || framework_failure_

@@ -952,18 +952,22 @@ test_pattern_helpers_utf8 (void)
     free (keys);
   }
 
-  /* Turkish locale check if installed on host.  */
+  /* Turkish locale check if installed on host and implements Turkic
+     dotless/dotted-I folding (macOS BSD tr_TR.UTF-8 folds 'i' to 'I').  */
   char *saved_loc = xstrdup (setlocale (LC_ALL, nullptr));
   if (setlocale (LC_ALL, "tr_TR.UTF-8") || setlocale (LC_ALL, "tr_TR.utf8"))
     {
       init_localeinfo (&localeinfo);
-      setup_ok_fold ();
-      CHECK (ok_fold['i'] == -1 && ok_fold['I'] == -1,
-             "ok_fold tr_TR rejects i/I");
-      CHECK (!fgrep_icase_available (S ("istanbul"), nullptr),
-             "fgrep_icase tr_TR rejects i");
-      check_try_fgrep ("tr-icase-i", E_MATCHER_INDEX, "istanbul", true, false,
-                       E_MATCHER_INDEX, nullptr);
+      if (c32toupper ('i') != 'I' || c32tolower ('I') != 'i')
+        {
+          setup_ok_fold ();
+          CHECK (ok_fold['i'] == -1 && ok_fold['I'] == -1,
+                 "ok_fold tr_TR rejects i/I");
+          CHECK (!fgrep_icase_available (S ("istanbul"), nullptr),
+                 "fgrep_icase tr_TR rejects i");
+          check_try_fgrep ("tr-icase-i", E_MATCHER_INDEX, "istanbul",
+                           true, false, E_MATCHER_INDEX, nullptr);
+        }
     }
 
   setlocale (LC_ALL, saved_loc);

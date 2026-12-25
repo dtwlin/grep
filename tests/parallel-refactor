@@ -55,7 +55,12 @@ check_parallel_eq "offset-width-large-context-T-n-b" -T -n -b -C 2 -H MATCH_TOKE
 
 for t in 1 4 8; do
   cat large_2m.txt | GREP_THREADS=$t grep -T -n -b -H --label=pipe_in MATCH_TOKEN_LINE > pipe_out_$t 2> pipe_err_$t
-  test $? -eq 0 || fail=1
+  rc=$?
+  if test $rc -ne 0; then
+    echo "FAIL (pipe_out t=$t): rc=$rc" >&2
+    cat pipe_err_$t >&2
+    fail=1
+  fi
 done
 compare pipe_out_1 pipe_out_4 || fail=1
 compare pipe_out_1 pipe_out_8 || fail=1
@@ -110,11 +115,26 @@ check_parallel_eq "mmap-scan-q" -q MATCH_TOKEN_LINE large_4m.txt empty.txt
 # 3c. stream_commit_binary & stream_commit_slice_locked on >2 MiB piped stdin
 for t in 1 4 8; do
   cat large_inline_then_nul.bin | GREP_THREADS=$t grep SMALL_INLINE_HIT > pipe_bin_out_$t 2> pipe_bin_err_$t
-  test $? -eq 0 || fail=1
+  rc=$?
+  if test $rc -ne 0; then
+    echo "FAIL (pipe_bin t=$t): rc=$rc" >&2
+    cat pipe_bin_err_$t >&2
+    fail=1
+  fi
   cat large_inline_then_nul.bin | GREP_THREADS=$t grep -a -T -n -b SMALL_INLINE_HIT > pipe_bina_out_$t 2> pipe_bina_err_$t
-  test $? -eq 0 || fail=1
+  rc=$?
+  if test $rc -ne 0; then
+    echo "FAIL (pipe_bina t=$t): rc=$rc" >&2
+    cat pipe_bina_err_$t >&2
+    fail=1
+  fi
   cat large_2m.txt | GREP_THREADS=$t grep -C 1 -T -n -b -H --label=stdin_lbl MATCH_TOKEN_LINE - nine.txt > pipe_ctx_out_$t 2> pipe_ctx_err_$t
-  test $? -eq 0 || fail=1
+  rc=$?
+  if test $rc -ne 0; then
+    echo "FAIL (pipe_ctx t=$t): rc=$rc" >&2
+    cat pipe_ctx_err_$t >&2
+    fail=1
+  fi
 done
 compare pipe_bin_out_1 pipe_bin_out_4 || fail=1
 compare pipe_bin_out_1 pipe_bin_out_8 || fail=1

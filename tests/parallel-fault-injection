@@ -96,8 +96,21 @@ cat << 'EOF' > fail_mmap.c
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+
+__attribute__ ((constructor)) static void
+fail_mmap_init (void)
+{
+  char const *probe = getenv ("FAIL_MMAP_PROBE");
+  if (probe && *probe)
+    {
+      FILE *fp = fopen (probe, "w");
+      if (fp)
+        fclose (fp);
+    }
+}
 
 void *
 mmap (void *addr, size_t length, int prot, int flags, int fd, off_t offset)
@@ -130,10 +143,16 @@ mmap64 (void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 EOF
 
 if ${CC:-cc} -shared -fPIC -O2 fail_mmap.c -o fail_mmap.so -ldl 2>/dev/null; then
-  # Probe that LD_PRELOAD works (fails under ASan/TSan or macOS SIP).
+  # Probe that LD_PRELOAD actually loads fail_mmap.so (fails under ASan/TSan
+  # and on platforms such as macOS where LD_PRELOAD is ignored).
+  rm -f fail_mmap.probe
   if test -z "$ASAN_OPTIONS" && test -z "$TSAN_OPTIONS" \
-     && test "$(echo ok | env LD_PRELOAD=./fail_mmap.so grep ok 2>/dev/null)" = ok
+     && test "$(echo ok | env LD_PRELOAD=./fail_mmap.so \
+                  FAIL_MMAP_PROBE="$PWD/fail_mmap.probe" \
+                  grep ok 2>/dev/null)" = ok \
+     && test -f fail_mmap.probe
   then
+    rm -f fail_mmap.probe
     hooks_bin="$abs_top_builddir/src/grep-hooks"
     if test -x "$hooks_bin" \
        && test "$(env GREP_DELAY_AT=probe "$hooks_bin" x </dev/null)" = grep-test-hooks

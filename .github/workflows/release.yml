@@ -21,7 +21,8 @@ env:
     grep-helpers-unit kwsearch-unit kwset-unit pcresearch-unit
     parallel-binary-boundaries parallel-boundary-cases
     parallel-chunk-matrix-gaps parallel-chunked-mmap
-    parallel-cli-flags parallel-coverage-complete
+    parallel-cli-flags parallel-correctness-regressions
+    parallel-coverage-complete
     parallel-coverage-edge-cases parallel-delay-sites
     parallel-early-exit parallel-env-limits
     parallel-exhaustive-gaps parallel-fault-injection

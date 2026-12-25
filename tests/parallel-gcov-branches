@@ -79,11 +79,15 @@ check_vs_serial -F -i 'abcdefghijkl' bm_in.txt
 #     with UTF-8 >= 0x80 searched with -F -i in UTF-8 locale).
 if test "$(locale -a 2>/dev/null | grep -i 'en_US\.utf-\?8' | head -n 1)" != ""; then
   utf8_loc=$(locale -a 2>/dev/null | grep -i 'en_US\.utf-\?8' | head -n 1)
+  LC_ALL="$utf8_loc"
+  export LC_ALL
   printf '\303\251xxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' > turk_tail.txt
-  LC_ALL="$utf8_loc" check_vs_serial -F -i 'item' turk_tail.txt
+  check_vs_serial -F -i 'item' turk_tail.txt
   # (b) Fexecute_with_utf8_quirk exact && beg > buf:
   printf 'x\304\261y\n' > turk_quirk.txt
-  LC_ALL="$utf8_loc" check_vs_serial -F -i -o 'ıy' turk_quirk.txt
+  check_vs_serial -F -i -o 'ıy' turk_quirk.txt
+  LC_ALL=C
+  export LC_ALL
 fi
 
 # 3. src/dfasearch.c:
@@ -364,7 +368,11 @@ $PERL -e '
 check_vs_serial -I -l -F 'MANY_MATCH_TOK_' multi_chunk_match.txt
 check_vs_serial -q -I -F 'MANY_MATCH_TOK_' multi_chunk_match.txt
 if test "$(LC_ALL=en_US.UTF-8 locale charmap 2>/dev/null)" = UTF-8; then
-  LC_ALL=en_US.UTF-8 check_vs_serial -C 1 -F 'MANY_MATCH_TOK_' multi_chunk_match.txt
+  LC_ALL=en_US.UTF-8
+  export LC_ALL
+  check_vs_serial -C 1 -F 'MANY_MATCH_TOK_' multi_chunk_match.txt
+  LC_ALL=C
+  export LC_ALL
 fi
 
 # walk_split_rest via -T -r on a directory with a >= 64 KiB file:
