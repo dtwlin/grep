@@ -5,64 +5,64 @@
 | Scenario | Description | G0 Exit | G1 Exit | G0 Stdout SHA-256 | G1 Stdout SHA-256 | Gate A Verdict |
 | :--- | :--- | :---: | :---: | :--- | :--- | :---: |
 | `B-01` | rare literal ($BIG) | 0 | 0 | `577b9115903a48ea...` | `577b9115903a48ea...` | **PASS** |
-| `B-02` | count dense ($BIG) | 0 | 0 | `1a2e8d12838af347...` | `1a2e8d12838af347...` | **PASS** |
-| `B-03` | moderate, line numbers ($BIG) | 0 | 0 | `a4ee27abab3ee2db...` | `a4ee27abab3ee2db...` | **PASS** |
-| `B-04` | DFA regex ($BIG) | 0 | 0 | `417f066225890de5...` | `417f066225890de5...` | **PASS** |
-| `B-05` | case-insensitive dense ($BIG) | 0 | 0 | `b3cdc2921acb455f...` | `b3cdc2921acb455f...` | **PASS** |
-| `B-06` | word match ($BIG) | 0 | 0 | `dd2228c28769d372...` | `dd2228c28769d372...` | **PASS** |
+| `B-02` | count dense ($BIG) | 0 | 0 | `0087749e84b3d84a...` | `0087749e84b3d84a...` | **PASS** |
+| `B-03` | moderate, line numbers ($BIG) | 0 | 0 | `15efa009027837fe...` | `15efa009027837fe...` | **PASS** |
+| `B-04` | DFA regex ($BIG) | 0 | 0 | `a37ae666f9a50d8b...` | `a37ae666f9a50d8b...` | **PASS** |
+| `B-05` | case-insensitive dense ($BIG) | 0 | 0 | `57e69492c07a6c41...` | `57e69492c07a6c41...` | **PASS** |
+| `B-06` | word match ($BIG) | 0 | 0 | `a4c87f4e21d6e6c1...` | `a4c87f4e21d6e6c1...` | **PASS** |
 | `B-07` | literal-free regex ($BIG) | 0 | 0 | `f96b39e81f5cd85d...` | `f96b39e81f5cd85d...` | **PASS** |
-| `B-08` | PCRE2 lookaround ($BIG) | 0 | 0 | `77cc98d8885d1307...` | `77cc98d8885d1307...` | **PASS** |
-| `B-09` | context ($BIG) | 0 | 0 | `6dc0069e67ea8ced...` | `6dc0069e67ea8ced...` | **PASS** |
-| `B-10` | only-matching ($BIG) | 0 | 0 | `9af5628abd8a637c...` | `9af5628abd8a637c...` | **PASS** |
-| `B-11` | inverted count ($BIG) | 0 | 0 | `492efdd7b0a16d22...` | `492efdd7b0a16d22...` | **PASS** |
+| `B-08` | PCRE2 lookaround ($BIG) | 0 | 0 | `2f1a055d4bd6531b...` | `2f1a055d4bd6531b...` | **PASS** |
+| `B-09` | context ($BIG) | 0 | 0 | `b946e3beb73ade77...` | `b946e3beb73ade77...` | **PASS** |
+| `B-10` | only-matching ($BIG) | 0 | 0 | `6491d2e0f1c33856...` | `6491d2e0f1c33856...` | **PASS** |
+| `B-11` | inverted count ($BIG) | 0 | 0 | `02449c2cdd097ffe...` | `02449c2cdd097ffe...` | **PASS** |
 | `B-12` | stdin redirect (< $BIG) | 0 | 0 | `577b9115903a48ea...` | `577b9115903a48ea...` | **PASS** |
-| `B-13` | FIFO pipe (cat $BIG \\|) | 0 | 0 | `a4ee27abab3ee2db...` | `a4ee27abab3ee2db...` | **PASS** |
+| `B-13` | FIFO pipe (cat $BIG \\|) | 0 | 0 | `15efa009027837fe...` | `15efa009027837fe...` | **PASS** |
 | `B-14` | real 24 MB header (big-24M.h) | 0 | 0 | `3862b23249847b1a...` | `3862b23249847b1a...` | **PASS** |
 | `L-00` | harness floor (/bin/true) | 0 | 0 | `e3b0c44298fc1c14...` | `e3b0c44298fc1c14...` | **PASS** |
-| `L-01` | one small file (init/main.c) | 0 | 0 | `b26f4931fbf919dc...` | `b26f4931fbf919dc...` | **PASS** |
-| `L-02` | tiny tree (kernel/sched) | 0 | 0 | `1cb7f41ee56d185e...` | `1cb7f41ee56d185e...` | **PASS** |
+| `L-01` | one small file (init/main.c) | 0 | 0 | `72fffd5e0667c979...` | `72fffd5e0667c979...` | **PASS** |
+| `L-02` | tiny tree (kernel/sched) | 0 | 0 | `c02a209274dcb158...` | `c02a209274dcb158...` | **PASS** |
 | `L-03` | quiet first match in big file | 0 | 0 | `e3b0c44298fc1c14...` | `e3b0c44298fc1c14...` | **PASS** |
-| `M-01` | 100 literals, tree | 0 | 0 | `12baa744282bb0f4...` | `12baa744282bb0f4...` | **PASS** |
-| `M-02` | 1,000 literals, tree | 0 | 0 | `bb127c7e0c72ff9b...` | `bb127c7e0c72ff9b...` | **PASS** |
-| `M-03` | 10,000 literals, tree | 0 | 0 | `1e6826317d3ece2a...` | `1e6826317d3ece2a...` | **PASS** |
-| `M-04` | 1,000 literals, -i | 0 | 0 | `782b6221de102b1c...` | `782b6221de102b1c...` | **PASS** |
-| `M-05` | 1,000 literals, -w | 0 | 0 | `e666fb80e6b91441...` | `e666fb80e6b91441...` | **PASS** |
-| `M-06` | 1,000 literals, $BIG | 0 | 0 | `133478ef4b3ce96a...` | `133478ef4b3ce96a...` | **PASS** |
+| `M-01` | 100 literals, tree | 0 | 0 | `2ade4b72c04d7f0a...` | `2ade4b72c04d7f0a...` | **PASS** |
+| `M-02` | 1,000 literals, tree | 0 | 0 | `42c2d7461d15ed5a...` | `42c2d7461d15ed5a...` | **PASS** |
+| `M-03` | 10,000 literals, tree | 0 | 0 | `30c3bcae5a8e0993...` | `30c3bcae5a8e0993...` | **PASS** |
+| `M-04` | 1,000 literals, -i | 0 | 0 | `246ba4b3d5a140ca...` | `246ba4b3d5a140ca...` | **PASS** |
+| `M-05` | 1,000 literals, -w | 0 | 0 | `76f1d55faeeb71ca...` | `76f1d55faeeb71ca...` | **PASS** |
+| `M-06` | 1,000 literals, $BIG | 0 | 0 | `b2b543410a9d9c0b...` | `b2b543410a9d9c0b...` | **PASS** |
 | `T-01` | zero-match literal | 1 | 1 | `e3b0c44298fc1c14...` | `e3b0c44298fc1c14...` | **PASS** |
-| `T-02` | rare literal | 0 | 0 | `7265d589c1a4c288...` | `7265d589c1a4c288...` | **PASS** |
-| `T-03` | moderate literal, line numbers | 0 | 0 | `de0565f1650b325b...` | `de0565f1650b325b...` | **PASS** |
-| `T-04` | dense literal, line numbers | 0 | 0 | `d38c05890c69c62b...` | `d38c05890c69c62b...` | **PASS** |
-| `T-05` | very dense literal | 0 | 0 | `c58ca46cf6b8d54c...` | `c58ca46cf6b8d54c...` | **PASS** |
-| `T-06` | files-with-matches | 0 | 0 | `4c05d9bbc8122c6c...` | `4c05d9bbc8122c6c...` | **PASS** |
-| `T-07` | files-without-match | 0 | 0 | `b4addaf96a000d64...` | `b4addaf96a000d64...` | **PASS** |
-| `T-08` | count per file | 0 | 0 | `7ea609d682efa8cb...` | `7ea609d682efa8cb...` | **PASS** |
-| `T-09` | case-insensitive literal | 0 | 0 | `89c9ed2595f10e24...` | `89c9ed2595f10e24...` | **PASS** |
-| `T-10` | word match | 0 | 0 | `5a9dd3354494b976...` | `5a9dd3354494b976...` | **PASS** |
-| `T-11` | DFA regex with must-literal | 0 | 0 | `a2b36fe7e849926b...` | `a2b36fe7e849926b...` | **PASS** |
-| `T-12` | anchored dense regex | 0 | 0 | `50ba3029c90ef482...` | `50ba3029c90ef482...` | **PASS** |
-| `T-13` | literal alternation + word boundary | 0 | 0 | `a6bdf20482edb7e0...` | `a6bdf20482edb7e0...` | **PASS** |
-| `T-14` | optional group + alternation | 0 | 0 | `b2232a388ddc3152...` | `b2232a388ddc3152...` | **PASS** |
-| `T-15` | literal-free regex | 0 | 0 | `9d38dd89069e3cc1...` | `9d38dd89069e3cc1...` | **PASS** |
-| `T-16` | PCRE2 lookaround, dense | 0 | 0 | `9925a782699b5009...` | `9925a782699b5009...` | **PASS** |
-| `T-17` | PCRE2 rare with literal | 0 | 0 | `c33757b23a52a946...` | `c33757b23a52a946...` | **PASS** |
-| `T-18` | only-matching | 0 | 0 | `1873072aef2dd209...` | `1873072aef2dd209...` | **PASS** |
-| `T-19` | context, rare | 0 | 0 | `c56da17108abb88f...` | `c56da17108abb88f...` | **PASS** |
-| `T-20` | context, moderate | 0 | 0 | `d45039ec994ac894...` | `d45039ec994ac894...` | **PASS** |
-| `T-21` | inverted count | 0 | 0 | `4fe6ac60b5ace1da...` | `4fe6ac60b5ace1da...` | **PASS** |
-| `T-22` | glob include | 0 | 0 | `c48a6c3950e74d17...` | `c48a6c3950e74d17...` | **PASS** |
-| `T-23` | glob + sub-scope | 0 | 0 | `4a1833d79077f973...` | `4a1833d79077f973...` | **PASS** |
-| `T-24` | max-count per file | 0 | 0 | `aabafeed7fd59195...` | `aabafeed7fd59195...` | **PASS** |
+| `T-02` | rare literal | 0 | 0 | `ecb6d3a9d1b9c215...` | `ecb6d3a9d1b9c215...` | **PASS** |
+| `T-03` | moderate literal, line numbers | 0 | 0 | `ac5c741d19899c3d...` | `ac5c741d19899c3d...` | **PASS** |
+| `T-04` | dense literal, line numbers | 0 | 0 | `0a53fa7b996e3923...` | `0a53fa7b996e3923...` | **PASS** |
+| `T-05` | very dense literal | 0 | 0 | `8aded5ed6d981b40...` | `8aded5ed6d981b40...` | **PASS** |
+| `T-06` | files-with-matches | 0 | 0 | `4507d3d657eaa047...` | `4507d3d657eaa047...` | **PASS** |
+| `T-07` | files-without-match | 0 | 0 | `77b1c47b91fac56d...` | `77b1c47b91fac56d...` | **PASS** |
+| `T-08` | count per file | 0 | 0 | `1c018c900ac96b00...` | `1c018c900ac96b00...` | **PASS** |
+| `T-09` | case-insensitive literal | 0 | 0 | `ec3043e5c6208884...` | `ec3043e5c6208884...` | **PASS** |
+| `T-10` | word match | 0 | 0 | `8297ee0ebde4581e...` | `8297ee0ebde4581e...` | **PASS** |
+| `T-11` | DFA regex with must-literal | 0 | 0 | `c8c2c35eb36344da...` | `c8c2c35eb36344da...` | **PASS** |
+| `T-12` | anchored dense regex | 0 | 0 | `cc3b85d8c6a30d04...` | `cc3b85d8c6a30d04...` | **PASS** |
+| `T-13` | literal alternation + word boundary | 0 | 0 | `9519db376f5e52c2...` | `9519db376f5e52c2...` | **PASS** |
+| `T-14` | optional group + alternation | 0 | 0 | `6acafe311bb8a7cc...` | `6acafe311bb8a7cc...` | **PASS** |
+| `T-15` | literal-free regex | 0 | 0 | `c22b84c344579bd1...` | `c22b84c344579bd1...` | **PASS** |
+| `T-16` | PCRE2 lookaround, dense | 0 | 0 | `3dfcda536304b29e...` | `3dfcda536304b29e...` | **PASS** |
+| `T-17` | PCRE2 rare with literal | 0 | 0 | `4e52dfe9a5448be5...` | `4e52dfe9a5448be5...` | **PASS** |
+| `T-18` | only-matching | 0 | 0 | `5dc4cb4a6166eb76...` | `5dc4cb4a6166eb76...` | **PASS** |
+| `T-19` | context, rare | 0 | 0 | `aa44854687b8b141...` | `aa44854687b8b141...` | **PASS** |
+| `T-20` | context, moderate | 0 | 0 | `1ee38519a3daa998...` | `1ee38519a3daa998...` | **PASS** |
+| `T-21` | inverted count | 0 | 0 | `21f5e9f93d31b0a1...` | `21f5e9f93d31b0a1...` | **PASS** |
+| `T-22` | glob include | 0 | 0 | `dcc2409d5cfc8517...` | `dcc2409d5cfc8517...` | **PASS** |
+| `T-23` | glob + sub-scope | 0 | 0 | `d214637219acd861...` | `d214637219acd861...` | **PASS** |
+| `T-24` | max-count per file | 0 | 0 | `a9f4dad3287492df...` | `a9f4dad3287492df...` | **PASS** |
 | `T-25a` | quiet, no match | 1 | 1 | `e3b0c44298fc1c14...` | `e3b0c44298fc1c14...` | **PASS** |
 | `T-25b` | quiet, immediate match | 0 | 0 | `e3b0c44298fc1c14...` | `e3b0c44298fc1c14...` | **PASS** |
-| `T-26` | byte offsets | 0 | 0 | `c22cffd7181b6057...` | `c22cffd7181b6057...` | **PASS** |
-| `T-27` | sub-scope drivers/ | 0 | 0 | `661e5c3c3d6e9e54...` | `661e5c3c3d6e9e54...` | **PASS** |
-| `T-28` | sub-scope kernel mm fs | 0 | 0 | `e69324c9b04f6387...` | `e69324c9b04f6387...` | **PASS** |
-| `U-01` | out-of-the-box UX | 0 | 0 | `de0565f1650b325b...` | `de0565f1650b325b...` | **PASS** |
-| `U-02` | naive invocation (scans 6 GB .git) | 0 | 0 | `de0565f1650b325b...` | `de0565f1650b325b...` | **PASS** |
-| `X-01` | git ls-files \\| xargs | 123 | 123 | `e8535c34e7434929...` | `e8535c34e7434929...` | **PASS** |
-| `P-01` | backreference (\b([a-z]{4,})_\1\b) | 0 | 0 | `1ac62cb0ce208e32...` | `1ac62cb0ce208e32...` | **PASS** |
-| `P-02` | 1,000-way regex alternation | 0 | 0 | `236038c5dd5034ab...` | `236038c5dd5034ab...` | **PASS** |
-| `P-03` | dot-star heavy (.*_lock.*_unlock) | 0 | 0 | `0a219b2dfbf3747f...` | `0a219b2dfbf3747f...` | **PASS** |
+| `T-26` | byte offsets | 0 | 0 | `eb989a3b79756d42...` | `eb989a3b79756d42...` | **PASS** |
+| `T-27` | sub-scope drivers/ | 0 | 0 | `39e7f8f72cd53b79...` | `39e7f8f72cd53b79...` | **PASS** |
+| `T-28` | sub-scope kernel mm fs | 0 | 0 | `ac738aaffde2cec0...` | `ac738aaffde2cec0...` | **PASS** |
+| `U-01` | out-of-the-box UX | 0 | 0 | `ac5c741d19899c3d...` | `ac5c741d19899c3d...` | **PASS** |
+| `U-02` | naive invocation (scans 6 GB .git) | 0 | 0 | `ac5c741d19899c3d...` | `ac5c741d19899c3d...` | **PASS** |
+| `X-01` | git ls-files \\| xargs | 123 | 123 | `625cf5aa60b3033b...` | `625cf5aa60b3033b...` | **PASS** |
+| `P-01` | backreference (\b([a-z]{4,})_\1\b) | 0 | 0 | `53c0c33f50666341...` | `53c0c33f50666341...` | **PASS** |
+| `P-02` | 1,000-way regex alternation | 0 | 0 | `6eb16283e719a74e...` | `6eb16283e719a74e...` | **PASS** |
+| `P-03` | dot-star heavy (.*_lock.*_unlock) | 0 | 0 | `2e6259b1a0d9c91c...` | `2e6259b1a0d9c91c...` | **PASS** |
 
 ## 2. Gate B: Cross-Tool Normalized Match Set Equivalence
 
@@ -133,9 +133,9 @@
 #### `T-07` vs R0 (`SOFT_DIFF`)
 
 ```diff
---- /dev/shm/kbench_out/ref_T-07_G0.sorted	2026-10-17 22:25:06.595708479 +0000
-+++ /dev/shm/kbench_out/ref_T-07_R0.sorted	2026-10-17 22:25:07.219383426 +0000
-@@ -2450,7 +2450,6 @@
+--- /dev/shm/kbench_out/ref_T-07_G0.sorted	2026-12-25 07:02:34.154367745 -0800
++++ /dev/shm/kbench_out/ref_T-07_R0.sorted	2026-12-25 07:02:34.629764449 -0800
+@@ -2389,7 +2389,6 @@
  $K/Documentation/iio/iio_configfs.rst
  $K/Documentation/iio/opt4060.rst
  $K/Documentation/images/COPYING-logo
@@ -150,9 +150,9 @@
 Ripgrep strips the UTF-8 BOM at the start of `Documentation/translations/zh_CN/dev-tools/sparse.rst` (`\ufeffCopyright 2004 Linus Torvalds`), whereas GNU grep prints the BOM bytes (12,577,386 vs 12,577,383 bytes).
 
 ```diff
---- /dev/shm/kbench_out/ref_T-09_G0.sorted	2026-10-17 22:50:41.902197902 +0000
-+++ /dev/shm/kbench_out/ref_T-09_R0.sorted	2026-10-17 23:32:47.655502624 +0000
-@@ -780,9 +780,9 @@
+--- /dev/shm/kbench_out/ref_T-09_G0.sorted	2026-12-25 07:03:46.580190590 -0800
++++ /dev/shm/kbench_out/ref_T-09_R0.sorted	2026-12-25 07:03:47.464190994 -0800
+@@ -790,9 +790,9 @@
  $K/Documentation/translations/sp_SP/process/kernel-enforcement-statement.rst:Aunque existe el derecho de hacer valer un copyright distinto en las
  $K/Documentation/translations/sp_SP/process/kernel-enforcement-statement.rst:nuestro y de cualquier sucesor de nuestros derechos de autor (copyright):
  $K/Documentation/translations/zh_CN/admin-guide/reporting-issues.rst:   way if you want to contribute changes to the text, but for copyright
@@ -167,9 +167,9 @@ Ripgrep strips the UTF-8 BOM at the start of `Documentation/translations/zh_CN/d
 Like ripgrep, ugrep strips the UTF-8 BOM at the start of `Documentation/translations/zh_CN/dev-tools/sparse.rst`; every other line is identical.
 
 ```diff
---- /dev/shm/kbench_out/ref_T-09_G0.sorted	2026-10-17 22:50:41.902197902 +0000
-+++ /dev/shm/kbench_out/ref_T-09_U0.sorted	2026-10-17 23:32:48.884973281 +0000
-@@ -780,9 +780,9 @@
+--- /dev/shm/kbench_out/ref_T-09_G0.sorted	2026-12-25 07:03:46.580190590 -0800
++++ /dev/shm/kbench_out/ref_T-09_U0.sorted	2026-12-25 07:03:48.156191312 -0800
+@@ -790,9 +790,9 @@
  $K/Documentation/translations/sp_SP/process/kernel-enforcement-statement.rst:Aunque existe el derecho de hacer valer un copyright distinto en las
  $K/Documentation/translations/sp_SP/process/kernel-enforcement-statement.rst:nuestro y de cualquier sucesor de nuestros derechos de autor (copyright):
  $K/Documentation/translations/zh_CN/admin-guide/reporting-issues.rst:   way if you want to contribute changes to the text, but for copyright
@@ -184,8 +184,8 @@ Like ripgrep, ugrep strips the UTF-8 BOM at the start of `Documentation/translat
 Every match and context line is identical. GNU grep also prints the `--` group separator between matches in different files (10 of its 16 separators); ugrep prints it only between groups in the same file.
 
 ```diff
---- /dev/shm/kbench_out/ref_T-19_G0.sorted	2026-10-17 22:31:53.992150827 +0000
-+++ /dev/shm/kbench_out/ref_T-19_U0.sorted	2026-10-17 22:31:54.994135902 +0000
+--- /dev/shm/kbench_out/ref_T-19_G0.sorted	2026-12-25 07:13:12.232986812 -0800
++++ /dev/shm/kbench_out/ref_T-19_U0.sorted	2026-12-25 07:13:13.016934119 -0800
 @@ -4,16 +4,6 @@
  --
  --
@@ -201,9 +201,9 @@ Every match and context line is identical. GNU grep also prints the `--` group s
 Every match and context line is identical. GNU grep also prints the `--` group separator between matches in different files (3,422 of its 15,719 separators); ugrep prints it only between groups in the same file.
 
 ```diff
---- /dev/shm/kbench_out/ref_T-20_G0.sorted	2026-10-17 22:32:17.125558853 +0000
-+++ /dev/shm/kbench_out/ref_T-20_U0.sorted	2026-10-17 22:32:18.387215236 +0000
-@@ -12295,3428 +12295,6 @@
+--- /dev/shm/kbench_out/ref_T-20_G0.sorted	2026-12-25 07:13:43.594007194 -0800
++++ /dev/shm/kbench_out/ref_T-20_U0.sorted	2026-12-25 07:13:44.663313728 -0800
+@@ -12381,3444 +12381,6 @@
  --
  --
  --
@@ -216,11 +216,11 @@ Every match and context line is identical. GNU grep also prints the `--` group s
 #### `T-21` vs R0 (`SOFT_DIFF`)
 
 ```diff
---- /dev/shm/kbench_out/ref_T-21_G0.sorted	2026-10-17 22:32:43.930745076 +0000
-+++ /dev/shm/kbench_out/ref_T-21_R0.sorted	2026-10-17 22:32:45.746919259 +0000
+--- /dev/shm/kbench_out/ref_T-21_G0.sorted	2026-12-25 07:14:20.750547107 -0800
++++ /dev/shm/kbench_out/ref_T-21_R0.sorted	2026-12-25 07:14:22.236330288 -0800
 @@ -1 +1 @@
--SUM:32347857
-+SUM:32247077
+-SUM:32928223
++SUM:32827443
 ```
 
 #### `T-21` vs U0 (`SOFT_DIFF`)
@@ -228,11 +228,11 @@ Every match and context line is identical. GNU grep also prints the `--` group s
 The counts differ in 118 of 95,932 files. In the 5 binary files GNU grep counts NUL-terminated records, because it treats NUL bytes as line ends in binary files, while ugrep counts newline-terminated lines. In the 113 files whose last line has no newline, `ugrep -v -c` reports one line fewer than the lines `ugrep -v` prints (a file holding just `a` gives 1 with GNU grep and 0 with ugrep 7.8.5).
 
 ```diff
---- /dev/shm/kbench_out/ref_T-21_G0.sorted	2026-10-17 22:32:43.930745076 +0000
-+++ /dev/shm/kbench_out/ref_T-21_U0.sorted	2026-10-17 22:32:47.161470186 +0000
+--- /dev/shm/kbench_out/ref_T-21_G0.sorted	2026-12-25 07:14:20.750547107 -0800
++++ /dev/shm/kbench_out/ref_T-21_U0.sorted	2026-12-25 07:14:23.340092609 -0800
 @@ -1 +1 @@
--SUM:32347857
-+SUM:32247256
+-SUM:32928223
++SUM:32827623
 ```
 
 #### `T-26` vs U0 (`KNOWN-SEMANTIC (-b prints the match offset)`)
@@ -240,16 +240,16 @@ The counts differ in 118 of 95,932 files. In the 5 binary files GNU grep counts 
 Every file, line number and line is identical. ugrep's `-b` prints the byte offset of the first match on the line, GNU grep's the offset of the line itself; they agree on the 14 lines where the match starts the line.
 
 ```diff
---- /dev/shm/kbench_out/ref_T-26_G0.sorted	2026-10-17 22:34:10.181491576 +0000
-+++ /dev/shm/kbench_out/ref_T-26_U0.sorted	2026-10-17 22:34:11.262111525 +0000
-@@ -1,15794 +1,15794 @@
+--- /dev/shm/kbench_out/ref_T-26_G0.sorted	2026-12-25 07:16:15.306174912 -0800
++++ /dev/shm/kbench_out/ref_T-26_U0.sorted	2026-12-25 07:16:16.204728327 -0800
+@@ -1,15895 +1,15895 @@
  $K/Documentation/PCI/msi-howto.rst:202:8393:spin_lock_irqsave() or spin_lock_irq() which disable local interrupts
 -$K/Documentation/RCU/Design/Memory-Ordering/Tree-RCU-Memory-Ordering.rst:53:2371:``raw_spin_lock_irq_rcu_node()``, and ``raw_spin_lock_irqsave_rcu_node()``.
 -$K/Documentation/RCU/Design/Requirements/Requirements.rst:2081:100199:       raw_spin_lock_irqsave_rcu_node(rnp, flags);
 -$K/Documentation/RCU/UP.rst:131:5630:	spin_lock_irqsave().
 -$K/Documentation/RCU/listRCU.rst:469:16880:			spin_lock_irqsave(&ctx->wqh.lock, flags);
 -$K/Documentation/RCU/whatisRCU.rst:1316:49662:			spin_lock_irqsave().
--$K/Documentation/core-api/dma-api.rst:762:27487:	[<ffffffff8064784f>] _spin_lock_irqsave+0x1f/0x50
+-$K/Documentation/core-api/dma-api.rst:762:27491:	[<ffffffff8064784f>] _spin_lock_irqsave+0x1f/0x50
 ```
 
 ## 3. Gate D: G1 Thread Invariance
@@ -258,13 +258,13 @@ G1 deterministic output verification across thread counts:
 
 | Scenario | Description | Threads Checked | Identical Stdout SHA-256 | Gate D Verdict |
 | :--- | :--- | :--- | :---: | :---: |
-| `B-01` | rare literal ($BIG) | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `B-04` | DFA regex ($BIG) | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `M-02` | 1,000 literals, tree | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-01` | zero-match literal | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-04` | dense literal, line numbers | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-06` | files-with-matches | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-10` | word match | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-15` | literal-free regex | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
-| `T-16` | PCRE2 lookaround, dense | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128 | YES | **PASS** |
+| `B-01` | rare literal ($BIG) | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `B-04` | DFA regex ($BIG) | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `M-02` | 1,000 literals, tree | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-01` | zero-match literal | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-04` | dense literal, line numbers | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-06` | files-with-matches | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-10` | word match | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-15` | literal-free regex | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
+| `T-16` | PCRE2 lookaround, dense | 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 72 | YES | **PASS** |
 

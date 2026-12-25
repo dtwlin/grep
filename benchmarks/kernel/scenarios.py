@@ -525,7 +525,7 @@ def make_scenarios() -> Dict[str, Scenario]:
             category="T",
             description="PCRE2 lookaround, dense",
             is_core=False,
-            is_sweep=False,
+            is_sweep=True,
             equiv_mode="sorted_lines",
             grep_args_fn=lambda c: ["-r", "--exclude-dir=.git", "--color=never", "-P", r"(?<=\bstruct\s)\w+(?=\s*\*\s*\w+;)", c["K"]],
             rg_args_fn=lambda c: ["-uu", "-g", "!.git", "--color=never", "--no-heading", "-P", r"(?<=\bstruct\s)\w+(?=\s*\*\s*\w+;)", c["K"]],

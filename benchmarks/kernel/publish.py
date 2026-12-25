@@ -21,7 +21,9 @@ contain U0 runs.
 
 import argparse
 import glob
+import json
 import os
+import re
 import sys
 from typing import Dict, List, Optional, Sequence
 
@@ -56,10 +58,6 @@ CATEGORY_LABELS = {
 # Whole-tree scans: category T minus sub-scopes, the *.c-only glob and the
 # immediate quiet exit.
 FULL_TREE_SCANS = ["T-%02d" % i for i in range(1, 22)] + ["T-24", "T-25a", "T-26"]
-
-# Corpus sizes in MB used for cold-cache throughput (as in report.py).
-CORPUS_MB = {"B-01": 1453.3}
-TREE_MB = 1640.6
 
 
 def default_results_dir() -> str:
@@ -124,9 +122,43 @@ class Facts:
     def default_threads(self, tool: str) -> int:
         return self.g.competitor_default_threads(tool)
 
-    def cold_tp(self, sid: str, tool: str) -> Optional[float]:
-        c = self.med(sid, tool, cache="cold")
-        return CORPUS_MB.get(sid, TREE_MB) / (c / 1000.0) if c else None
+    def cold_tp(self, sid: str, tool: str, threads: Optional[int] = None) -> Optional[float]:
+        c = self.med(sid, tool, threads=threads, cache="cold")
+        return self.g.corpus_mb(sid) / (c / 1000.0) if c else None
+
+    def sweep_threads(self) -> List[int]:
+        return sorted({k[2] for k in self.g.stats if k[1] == "G1" and k[2] is not None and k[4] == "warm"})
+
+    def host_short(self) -> str:
+        m = self.g.env_meta
+        cpus = m.get("cpu_count_logical", "?")
+        model = m.get("cpu_model", "x86_64 server")
+        socks = m.get("cpu_sockets", "")
+        prefix = "dual-socket " if str(socks) == "2" else ""
+        return f"{cpus}-logical-CPU {prefix}{model}"
+
+    def corpus_info(self) -> Dict:
+        c = self.g.env_meta.get("corpus", {})
+        return {
+            "linux_ver": self.g.env_meta.get("linux_version", "v7.3-rc3"),
+            "tree_files": c.get("tree_files", 96034),
+            "tree_bytes": c.get("tree_bytes", 1640600000),
+            "tree_gb": c.get("tree_bytes", 1640600000) / 1e9,
+            "tree_mb": c.get("tree_bytes", 1640600000) / 1e6,
+            "tree_ge_2mib": c.get("tree_files_ge_2mib", 56),
+            "git_gb": c.get("git_dir_bytes", 6000000000) / 1e9,
+            "big_bytes": c.get("big_bytes", 1453294424),
+            "big_gb": c.get("big_bytes", 1453294424) / 1e9,
+            "big_header_bytes": c.get("big_header_bytes", 24009174),
+            "files_z_bytes": c.get("files_z_bytes", 3845920),
+        }
+
+    def synthetic_data(self) -> Optional[Dict]:
+        p = os.path.join(self.g.results_dir, "synthetic.json")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as sf:
+                return json.load(sf)
+        return None
 
     def has(self, sid: str, tool: str, threads: Optional[int] = None) -> bool:
         return self.med(sid, tool, threads) is not None
@@ -226,8 +258,10 @@ def summary_table(f: Facts, tool: str, gate_rows: bool) -> str:
     lines.append(f"| **Win / Tie / Loss Count vs {name}** | — | — | — | **{format_wtl(o['wtl'])}** | **{format_wtl(o['wtl_m'])}** |")
     if gate_rows:
         (a_pass, a_n), (d_pass, d_n) = gate_counts(f.g)
+        sw = f.sweep_threads()
+        sw_rng = f"{sw[0]}..{sw[-1]}" if sw else "1..64"
         lines.append(f"| **Gate A Hard Correctness (Byte-Exact vs G0)** | **{a_pass} / {a_n} PASS ({pct(a_pass, a_n)})** | — | — | — | — |")
-        lines.append(f"| **Gate D Determinism (1..128 Thread Invariance)** | **{d_pass} / {d_n} PASS ({pct(d_pass, d_n)})** | — | — | — | — |")
+        lines.append(f"| **Gate D Determinism ({sw_rng} Thread Invariance)** | **{d_pass} / {d_n} PASS ({pct(d_pass, d_n)})** | — | — | — | — |")
     return "\n".join(lines)
 
 
@@ -275,19 +309,21 @@ def binary_table(f: Facts) -> str:
         return f"{n} ({n - 1} workers + main{note})"
 
     sha = lambda t: f.tools.get(t, {}).get("sha256", "—")  # noqa: E731
+    bflags = lambda t, fb: f.tools.get(t, {}).get("build_flags") or fb  # noqa: E731
     commit = f.g.env_meta.get("grep_git_sha", "")[:7]
     rows = [
         ("G0", "Upstream Stock Baseline GNU grep", f"`{f.version('G0')}`",
-         "`./configure CFLAGS='-g -O3 -march=native'`", threads("G0")),
+         bflags("G0", "`./configure CFLAGS='-g -O3 -march=native'`"), threads("G0")),
         ("G1", "Parallel Multi-Threaded GNU grep", f"`{f.version('G1')}` (`{commit}`)",
-         "`-pthread -O3 -march=native -flto=auto -fno-plt -fomit-frame-pointer -falign-functions=32 -falign-loops=32`, AVX2 kernels",
+         bflags("G1", "`-pthread -O3 -march=native -flto=auto -fno-plt -fomit-frame-pointer -falign-functions=32 -falign-loops=32`, AVX2 kernels"),
          threads("G1")),
-        ("R0", "Stock Ripgrep", f"`{f.version('R0')}`", "Official release binary (`+pcre2`, SIMD/AVX2 runtime)",
+        ("R0", "Stock Ripgrep", f"`{f.version('R0')}`",
+         bflags("R0", "Official release binary (`+pcre2`, SIMD/AVX2 runtime)"),
          threads("R0", "; also tested with `-j 32`")),
     ]
     if "U0" in f.tools:
         rows.append(("U0", "Stock ugrep", f"`{f.version('U0')}`",
-                     "Upstream release tarball built with its `./build.sh` defaults (`-O2`, runtime AVX2 dispatch, PCRE2 JIT)",
+                     bflags("U0", "Upstream release tarball built with its `./build.sh` defaults (`-O2`, runtime AVX2 dispatch, PCRE2 JIT)"),
                      threads("U0", "; also tested with `-J 32`")))
     if measured(f.g, "G2"):
         rows.append(("G2", "Distro Stock GNU grep", f"`{f.version('G2')}`", "Debian system distribution binary", threads("G2")))
@@ -304,6 +340,8 @@ def binary_table(f: Facts) -> str:
 
 def readme_table(f: Facts) -> str:
     """README headline rows: GNU grep, ripgrep and ugrep (faster of default and 32 threads), G1."""
+    ci = f.corpus_info()
+    big_lbl = f"{ci['big_gb']:.2f} GB" if ci["big_gb"] >= 1.46 else f"{ci['big_gb']:.1f} GB"
     rows = [
         ("Dense literal: `grep -rn 'static int'`", "T-04", None),
         ("Case-insensitive: `grep -ri copyright`", "T-09", None),
@@ -311,8 +349,8 @@ def readme_table(f: Facts) -> str:
         ("1,000 fixed strings: `grep -rF -f sym_1000.txt`", "M-02", None),
         ("PCRE2 lookaround: `grep -rP '(?<=\\bstruct\\s)\\w+(?=\\s*\\*\\s*\\w+;)'`", "T-16", None),
         ("Backreference: `grep -rE '\\b([a-z]{4,})_\\1\\b'`³", "P-01", None),
-        ("1.4 GB file: `grep -F kmalloc_array_node linux-all.c`", "B-01", None),
-        ("1.4 GB file: `grep -ni copyright linux-all.c`", "B-05", None),
+        (f"{big_lbl} file: `grep -F kmalloc_array_node linux-all.c`", "B-01", None),
+        (f"{big_lbl} file: `grep -ni copyright linux-all.c`", "B-05", None),
         ("One small file: `grep -n start_kernel init/main.c`", "L-01", None),
         ("Whole tree, cold cache⁴", "T-01", "cold"),
     ]
@@ -342,7 +380,7 @@ def readme_table(f: Facts) -> str:
         g0, g1 = f.med(sid, "G0", **kw), f.med(sid, "G1", **kw)
         best = {}
         for tool in ("R0", "U0"):
-            vals = [f.med(sid, tool, **kw)] + ([] if cache else [f.med(sid, tool, 32)])
+            vals = [f.med(sid, tool, **kw), f.med(sid, tool, 32, **kw)]
             vals = [v for v in vals if v is not None]
             best[tool] = min(vals) if vals else None
         out.append(md_row([
@@ -393,23 +431,35 @@ def build_document(gen: ReportGenerator) -> str:
     add("")
 
     # 1. Executive summary ---------------------------------------------------
+    ci = f.corpus_info()
+    syn = f.synthetic_data()
+    conf_n = syn.get("conformance_total", 266) if syn else 266
+    am_total = syn.get("automake_total", 156) if syn else 156
+    rp = gen.env_meta.get("rounds_policy", {})
+    n_warmups = rp.get("warmups", 1)
+    n_rounds = rp.get("measured_rounds", 3)
+    sw = f.sweep_threads()
+    sw_max = sw[-1] if sw else 128
+
     add("## 1. Executive Summary & Headline Takeaways")
     add("")
     add("This document presents the complete benchmark results for the parallel GNU `grep` drop-in replacement.")
-    add("All measurements were conducted on a 128-logical-CPU dual-socket AMD EPYC 7B13 server across the full")
-    add("Linux kernel codebase (v7.3-rc3, 96,034 tracked files, 1.64 GB working tree) and a 1.45 GB unified source")
-    add("concatenation (`linux-all.c`), alongside a 266-test automated")
-    add("edge-case, boundary, and multithreaded conformance suite, 156")
+    add(f"All measurements were conducted on a {f.host_short()} server across the full")
+    add(f"Linux kernel codebase (`{ci['linux_ver']}`, {ci['tree_files']:,} tracked files, {ci['tree_gb']:.2f} GB working tree) and a {ci['big_gb']:.2f} GB unified source")
+    add(f"concatenation (`linux-all.c`), alongside a {conf_n}-test automated")
+    add(f"edge-case, boundary, and multithreaded conformance suite, {am_total}")
     add("Automake tests, continuous stress testing, and 13 synthetic")
     add("workloads.")
     add("")
-    add("To ensure complete fairness when comparing against `ripgrep` (`R0`) — which heuristically caps its default directory-walk")
-    add(f"thread pool at `min(cores, 12)` ({r0d} worker threads) while `G1` defaults to `min(cores, {g1t})` ({g1t} worker threads) —")
-    add(f"every scenario was evaluated against **both** out-of-the-box `ripgrep` ({r0d} threads) and thread-matched `ripgrep -j 32` (32 threads),")
-    add(f"as well as a dedicated thread-matched suite running `G1` at 12 threads against `ripgrep` at {r0d} threads.")
+    add("To ensure complete fairness across all four tools:")
+    add("- `G0` (upstream GNU `grep`) and `G1` (parallel GNU `grep`) are compiled with the **exact same compiler, PCRE2 library, and native `-O3 -march=native -flto=auto` flags**.")
+    add("- `R0` (`ripgrep`) and `U0` (`ugrep`) are tested using their fastest native-optimized / SIMD-enabled `+pcre2` builds.")
+    add(f"- Because `ripgrep` caps its default directory-walk pool at `min(cores, 12)` ({r0d} worker threads) while `G1` defaults to `min(cores, {g1t})` ({g1t} worker threads),")
+    add(f"  every scenario was evaluated against **both** out-of-the-box `ripgrep` ({r0d} threads) and thread-matched `ripgrep -j 32` (32 threads),")
+    add(f"  as well as a full thread-matched suite running `G1` at 12 threads against `ripgrep` at {r0d} threads (including cold page-cache runs).")
     if u0:
-        add(f"`ugrep` (`U0`) caps its default at `min(cores − 1, 12)` ({f.default_threads('U0')} worker threads on this server) and was evaluated the same way:")
-        add("at its default, at thread-matched `ugrep -J 32`, and against `G1` at 12 threads.")
+        add(f"- `ugrep` (`U0`) caps its default at `min(cores − 1, 12)` ({f.default_threads('U0')} worker threads on this server) and was evaluated the same way:")
+        add("  at its default, at thread-matched `ugrep -J 32`, and against `G1` at 12 threads (both warm and cold cache).")
     add("")
     add("### High-Level Summary Statistics (Warm Cache, en_US.UTF-8)")
     add("")
@@ -436,7 +486,7 @@ def build_document(gen: ReportGenerator) -> str:
     # 2. Provenance ------------------------------------------------------------
     add("## 2. System & Binary Provenance")
     add("")
-    add(HARDWARE_AND_CORPUS)
+    add(hardware_and_corpus(f))
     add("")
     add("### Binary Specifications & SHA-256 Hashes")
     add("")
@@ -448,8 +498,8 @@ def build_document(gen: ReportGenerator) -> str:
     # 3. Master matrix ---------------------------------------------------------
     add("## 3. Complete Linux Kernel-Tree Benchmark Master Matrix (Default & Thread-Matched)")
     add("")
-    add(f"All {o_r0['n']} warm-cache scenarios evaluated under `LC_ALL=en_US.UTF-8`. Each scenario was executed for 1 unmeasured warm-up")
-    add("round followed by 3 measured rounds (Category L latency scenarios executed for 30–100 measured rounds).")
+    add(f"All {o_r0['n']} warm-cache scenarios evaluated under `LC_ALL=en_US.UTF-8`. Each scenario was executed for {n_warmups} unmeasured warm-up")
+    add(f"round{'s' if n_warmups != 1 else ''} followed by {n_rounds} measured rounds in interleaved rotating order (Category L latency scenarios executed for 30–100 measured rounds; Category P for 3).")
     add(f"Both `R0 ({r0d}t)` (ripgrep's out-of-the-box {r0d}-thread cap) and `R0 (-j 32)` (thread-matched to `G1`'s {g1t} worker threads) are reported side by side.")
     add("")
     add(master_table(f, "R0"))
@@ -473,7 +523,7 @@ def build_document(gen: ReportGenerator) -> str:
     drop = ("### Category ", "> Iteration count:", "> \\* **Note on U-02")
     add("## 4. Category Deep-Dives & Architectural Analysis")
     add("")
-    add("### Category T: Whole-Tree Traversal (29 Scenarios, 96,034 Files, 1.64 GB)")
+    add(f"### Category T: Whole-Tree Traversal ({cat_r0['T']['n']} Scenarios, {ci['tree_files']:,} Files, {ci['tree_gb']:.2f} GB)")
     add("")
     add(strip_table(gen.generate_category_table("T"), drop))
     add("")
@@ -482,7 +532,7 @@ def build_document(gen: ReportGenerator) -> str:
     add("")
     add("---")
     add("")
-    add("### Category B: Single Huge File Parallelism (14 Scenarios, `$BIG` ≈ 1.45 GB)")
+    add(f"### Category B: Single Huge File Parallelism ({cat_r0['B']['n']} Scenarios, `$BIG` ≈ {ci['big_gb']:.2f} GB)")
     add("")
     add(strip_table(gen.generate_category_table("B"), drop))
     add("")
@@ -553,19 +603,19 @@ def build_document(gen: ReportGenerator) -> str:
     # 6. Cold cache ----------------------------------------------------------------
     add("## 6. Cold Page Cache Performance (fadvise Evicted)")
     add("")
-    add(gen.generate_cold_table().strip())
+    add(strip_table(gen.generate_cold_table(), ("### Cold Page Cache",)))
     add("")
     add("### Cold Cache Performance Insights:")
     add(cold_insight(f, bold=True))
-    add("- Concurrent worker prefetching keeps deep I/O request queues filled on underlying cloud storage, eliminating the latency stalls that plague single-threaded traversal.")
+    add("- Concurrent worker prefetching keeps deep I/O request queues filled on underlying NVMe/block storage, eliminating the latency stalls that plague single-threaded traversal.")
     add("")
     add("---")
     add("")
 
     # 7. Scaling -----------------------------------------------------------------
-    add("## 7. Multi-Thread Scaling & Fairness Analysis (1 to 128 Threads)")
+    add(f"## 7. Multi-Thread Scaling & Fairness Analysis (1 to {sw_max} Threads)")
     add("")
-    add("### 7.1 Multi-Thread Scaling Sweep (1 to 128 Threads)")
+    add(f"### 7.1 Multi-Thread Scaling Sweep (1 to {sw_max} Threads)")
     add("")
     add(strip_table(gen.generate_scaling_summary()[0], ("### Multi-Thread Scaling Sweep",)))
     add("")
@@ -586,13 +636,14 @@ def build_document(gen: ReportGenerator) -> str:
     add("---")
     add("")
 
-    # 8. Synthetic suite (fixed text) ---------------------------------------------
-    add(SECTION_8)
+    # 8. Synthetic suite ----------------------------------------------------------
+    add(section_8(f))
     add("")
     add("---")
     add("")
 
     # 9. Correctness ---------------------------------------------------------------
+    sw_list = ", ".join(str(x) for x in sw) if sw else "1, 2, 4, 8, 12, 16, 24, 32, 48, 64"
     add("## 9. Correctness Audit & Hypothesis Scorecard")
     add("")
     add("### Multi-Tier Verification Gates")
@@ -602,7 +653,7 @@ def build_document(gen: ReportGenerator) -> str:
     add("  **Result: PASS on all matching scenarios**. T-07 and T-21 soft diffs stem from binary file message differences; T-09 soft diff")
     add("  stems from ripgrep stripping the UTF-8 BOM in `sparse.rst`." + (" " + gate_b_u0_sentence(gen) if u0 else ""))
     add("- **Gate C (Exit Code Consistency)**: `G1` and `G0` exit codes match identically across all tests (0 for match, 1 for no match, 123 for xargs).")
-    add("- **Gate D (Thread Invariance Determinism)**: `G1` output across all thread counts {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128}")
+    add(f"- **Gate D (Thread Invariance Determinism)**: `G1` output across all thread counts {{{sw_list}}}")
     add("  produces identical SHA-256 hashes.")
     add(f"  **Result: {d_pass} / {d_n} Scenarios PASS ({pct(d_pass, d_n)})**.")
     add("")
@@ -626,20 +677,33 @@ def locale_ratio(f: Facts, sid: str, tool: str) -> Optional[float]:
 def fair12_callout(f: Facts, tool: str) -> str:
     m = f.g.competitor_summary(tool)["matched12"]
     sids = [s for s in f.g.scenarios if f.g.get_stat(s, "G1", 12) and f.g.get_stat(s, tool)]
-    b_sids = [s for s in sids if s.startswith("B-") or s == "M-06"]
     d = f.default_threads(tool)
     name = {"R0": "ripgrep", "U0": "ugrep"}[tool]
     verb = "beats" if (m["T"]["geo"] or 0) > 1 else "trails"
+    scope = (f"all {m['n']} scenarios" if m["n"] == len(f.g.scenarios)
+             else f"the {m['n']} matched scenarios")
     return "\n".join([
         f"> **Fair 12-Thread Matched Comparison (G1 @ 12t vs {tool} @ {d}t on {m['n']} Scenarios):**",
-        f"> Across the {m['n']} matched scenarios ({m['n'] - len(b_sids)} tree scenarios plus single-file {'/'.join(b_sids)}), G1 running on the same 12 threads",
-        f"> achieves a **{format_ratio(m['geo'])} geometric mean speedup** over `{name}` (**{format_wtl(m['wtl'])}**)!",
+        f"> Across {scope}, G1 running on the same 12 threads",
+        f"> achieves a **{format_ratio(m['geo'])} geometric mean speedup** over `{name}` (**{format_wtl(m['wtl'])}**).",
         f"> In Category T alone, G1 @ 12t {verb} {tool} @ {d}t with a **{format_ratio(m['T']['geo'])} geomean** (**{format_wtl(m['T']['wtl'])}**).",
     ])
 
 
 def key_takeaways(f: Facts, s_r0: Dict) -> List[str]:
     o, cat = s_r0["overall"], s_r0["categories"]
+    ci = f.corpus_info()
+    syn = f.synthetic_data()
+    conf_p = syn.get("conformance_passed", 266) if syn else 266
+    conf_t = syn.get("conformance_total", 266) if syn else 266
+    am_line = (
+        f"{syn['automake_pass']} Pass, {syn['automake_skip']} Skip, "
+        f"{syn['automake_xfail']} XFail, {syn['automake_fail']} Fail"
+        if syn and "automake_pass" in syn
+        else "146 Pass, 8 Skip, 2 XFail, 0 Fail"
+    )
+    sw = f.sweep_threads()
+    sw_list = ", ".join(str(x) for x in sw[:-1]) + f", and {sw[-1]}" if len(sw) > 1 else "1..64"
     t_full = [f.med(s, "G1") for s in FULL_TREE_SCANS]
     b_sids = [s for s in f.g.scenarios if s.startswith("B-")]
     t_sids = [s for s in f.g.scenarios if s.startswith("T-")]
@@ -647,30 +711,31 @@ def key_takeaways(f: Facts, s_r0: Dict) -> List[str]:
     t_losses = [s for s in t_sids if (f.ratio(s, "R0", "G1", 32) or 2) < 1 - TIE_TOLERANCE]
     loss_txt = "; ".join(f"`{s}` {LOSS_LABELS.get(s, f.g.get_stat(s, 'G1')['description'])}, {f.ms(s, 'G1')} vs {f.ms(s, 'R0', 32)}" for s in t_losses)
     sparse = ["T-01", "T-02", "T-03"]
+    loss_clause = f"and loses {t_l} ({loss_txt})" if t_l else "with zero losses"
     lines = [
         "1. **Decisive Multi-Core Speedup Over Stock GNU Grep:**",
-        "   - On whole-tree searches across the 96,034-file Linux kernel tree, G1 accelerates execution from seconds to sub-second",
+        f"   - On whole-tree searches across the {ci['tree_files']:,}-file Linux kernel tree, G1 accelerates execution from seconds to sub-second",
         f"     runtimes (**{int_range(t_full)} ms**, a **{format_ratio(cat['T']['g1_vs_g0'])}** category geometric mean speedup).",
         f"   - On massive multi-pattern dictionary searches (100 to 10,000 keywords), G1 delivers up to **{f.x('M-04', 'G0', 'G1')}** speedup over G0 (`M-04`, {f.ms('M-04', 'G1')} vs {f.ms('M-04', 'G0')})",
         f"     and **{f.x('M-06', 'G0', 'G1')}** on large single files (`M-06`, {f.ms('M-06', 'G1')} vs {f.ms('M-06', 'G0')}) via parallelized dense Aho-Corasick DFA and SIMD pre-filtering.",
         f"   - On complex regexes (`Category P`), G1 achieves **{f.x('P-01', 'G0', 'G1')}** speedup on backreferences (`P-01`, {f.ms('P-01', 'G1')} vs {f.ms('P-01', 'G0')}) and **{f.x('P-02', 'G0', 'G1')}** on 1,000-way alternations (`P-02`, {f.ms('P-02', 'G1')} vs {f.ms('P-02', 'G0')}).",
-        f"   - On a 1.45 GB single file, intra-file chunking yields up to **{f.x('B-08', 'G0', 'G1')}** speedup over G0 on PCRE2 lookaround (`B-08`, {f.ms('B-08', 'G1')} vs {f.ms('B-08', 'G0')}) and **{f.x('B-05', 'G0', 'G1')}** on case-insensitive search (`B-05`, {f.ms('B-05', 'G1')} vs {f.ms('B-05', 'G0')}).",
+        f"   - On a {ci['big_gb']:.2f} GB single file, intra-file chunking yields up to **{f.x('B-08', 'G0', 'G1')}** speedup over G0 on PCRE2 lookaround (`B-08`, {f.ms('B-08', 'G1')} vs {f.ms('B-08', 'G0')}) and **{f.x('B-05', 'G0', 'G1')}** on case-insensitive search (`B-05`, {f.ms('B-05', 'G1')} vs {f.ms('B-05', 'G0')}).",
         "",
-        "2. **Unprecedented Performance vs Ripgrep (Out-of-the-Box 12t AND Thread-Matched `-j 32`):**",
+        "2. **Performance vs Ripgrep (Out-of-the-Box 12t AND Thread-Matched `-j 32`):**",
         f"   - **Overall Geometric Mean:** Across all {o['n']} scenarios, G1 is **{format_ratio(o['g1_vs_tool'])} faster** than default `ripgrep` ({format_wtl(o['wtl'])})",
         f"     and **{format_ratio(o['g1_vs_tool_m'])} faster** than thread-matched `ripgrep -j 32` ({format_wtl(o['wtl_m'])}).",
         f"   - **Single Large Files ({cat['B']['wtl'][0]}/{cat['B']['n']} Wins at both 12t and 32t, {ratio_range([cat['B']['g1_vs_tool'], cat['B']['g1_vs_tool_m']])} geomean):** Ripgrep processes individual files using a single thread",
         f"     regardless of `-j`; our intra-file parallel chunking outperforms `ripgrep -j 32` by **{ratio_range([f.ratio(s, 'R0', 'G1', 32) for s in b_sids], ' to ')}** (and **{f.x('M-06', 'R0', 'G1', 32)}** on 1,000-keyword matching `M-06`).",
         f"   - **Whole-Tree Traversal ({format_ratio(cat['T']['g1_vs_tool'])} geomean vs R0 12t; {format_ratio(cat['T']['g1_vs_tool_m'])} geomean vs R0 `-j 32`):**",
-        f"     - Against out-of-the-box `ripgrep` (12t), G1 wins **all {cat['T']['wtl'][0]} of {cat['T']['n']}** tree scenarios (including `T-25b` immediate first-file exit at **{f.ms('T-25b', 'G1')} vs {f.ms('T-25b', 'R0')}**, **{f.x('T-25b', 'R0', 'G1')}**).",
-        f"     - When `ripgrep` is explicitly given `-j 32` (`32` threads), G1 beats or ties `ripgrep -j 32` in **{t_w + t_t} of {cat['T']['n']}** tree scenarios and loses only {t_l} ({loss_txt}):",
-        f"       G1 dominates high-output, count-based, PCRE2, and sparse tree scans (`T-04` dense line numbers: {f.cmp('T-04', 'R0', 32)};",
-        f"       `T-05` very dense literal: {f.cmp('T-05', 'R0', 32)}; `T-08` count per file: {f.cmp('T-08', 'R0', 32)};",
-        f"       `T-09` case-insensitive: {f.cmp('T-09', 'R0', 32)}; `T-12` anchored dense regex: {f.cmp('T-12', 'R0', 32)};",
-        f"       `T-16` dense PCRE2: {f.cmp('T-16', 'R0', 32)}; `T-17` rare PCRE2: {f.cmp('T-17', 'R0', 32)};",
-        f"       `T-21` inverted count: {f.cmp('T-21', 'R0', 32)}; `T-23` glob sub-scope: {f.cmp('T-23', 'R0', 32)}).",
+        f"     - Against out-of-the-box `ripgrep` (12t), G1 records **{format_wtl(cat['T']['wtl'])}** across the {cat['T']['n']} tree scenarios (including `T-25b` immediate first-file exit at **{f.ms('T-25b', 'G1')} vs {f.ms('T-25b', 'R0')}**, **{f.x('T-25b', 'R0', 'G1')}**).",
+        f"     - When `ripgrep` is explicitly given `-j 32` (`32` threads), G1 beats or ties `ripgrep -j 32` in **{t_w + t_t} of {cat['T']['n']}** tree scenarios {loss_clause}:",
+        f"       key matchups include `T-04` dense line numbers ({f.cmp('T-04', 'R0', 32)}),",
+        f"       `T-05` very dense literal ({f.cmp('T-05', 'R0', 32)}), `T-08` count per file ({f.cmp('T-08', 'R0', 32)}),",
+        f"       `T-09` case-insensitive ({f.cmp('T-09', 'R0', 32)}), `T-12` anchored dense regex ({f.cmp('T-12', 'R0', 32)}),",
+        f"       `T-16` dense PCRE2 ({f.cmp('T-16', 'R0', 32)}), `T-17` rare PCRE2 ({f.cmp('T-17', 'R0', 32)}),",
+        f"       `T-21` inverted count ({f.cmp('T-21', 'R0', 32)}), and `T-23` glob sub-scope ({f.cmp('T-23', 'R0', 32)}).",
         sparse_line(f, sparse),
-        f"   - **Multi-Pattern Dictionary Searches ({cat['M']['wtl'][0]}/{cat['M']['n']} Wins at both 12t and `-j 32`, {format_ratio(cat['M']['g1_vs_tool_m'])} geomean vs `-j 32`):** G1 beats `ripgrep -j 32` on",
+        f"   - **Multi-Pattern Dictionary Searches ({cat['M']['wtl'][0]}/{cat['M']['n']} Wins at 12t, {cat['M']['wtl_m'][0]}/{cat['M']['n']} at `-j 32`, {format_ratio(cat['M']['g1_vs_tool_m'])} geomean vs `-j 32`):** G1 vs `ripgrep -j 32` on",
         f"     `M-01` (100 literals: {f.cmp('M-01', 'R0', 32)}), `M-02` (1,000 literals: {f.cmp('M-02', 'R0', 32)}),",
         f"     `M-03` (10,000 literals: {f.cmp('M-03', 'R0', 32)}), `M-04` (1,000 literals `-i`: {f.cmp('M-04', 'R0', 32)}),",
         f"     `M-05` (1,000 literals `-w`: {f.cmp('M-05', 'R0', 32)}), and `M-06` (`$BIG`: {f.cmp('M-06', 'R0', 32)}).",
@@ -689,16 +754,15 @@ def key_takeaways(f: Facts, s_r0: Dict) -> List[str]:
         + ". Worker threads start lazily after synchronous root-file probing,",
         "     ensuring zero latency penalty for command-line interactive scripts and small single-file queries.",
         "",
-        f"{n + 1}. **Massive Cold Cache Throughput:**",
+        f"{n + 1}. **Cold Cache Throughput (Default & Thread-Matched):**",
         cold_insight(f, bold=False, takeaway=True),
-        "     saturates underlying storage I/O queues far more effectively than single-threaded traversal.",
         "",
         f"{n + 2}. **100% Determinism and Zero Semantic Regression:**",
         f"   - **Gate A (100% Pass):** In all {o['n']} benchmark scenarios, G1's output matches stock G0 byte-for-byte on `stdout`, `stderr`, and exit codes",
         "     (whereas `ripgrep` prints files in non-deterministic thread-completion order unless `--sort=path` is passed).",
-        "   - **Gate D (100% Pass):** Output across 1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, and 128 threads produces identical SHA-256 hashes.",
-        "   - **Synthetic Conformance (266/266 Pass) & Automake Suite**\n"
-        "     **(146 Pass, 8 Skip, 2 XFail, 0 Fail):** All edge-case\n"
+        f"   - **Gate D (100% Pass):** Output across {sw_list} threads produces identical SHA-256 hashes.",
+        f"   - **Synthetic Conformance ({conf_p}/{conf_t} Pass) & Automake Suite**\n"
+        f"     **({am_line}):** All edge-case\n"
         "     regressions, context overlap rules, max-count limits, and\n"
         "     memory limits pass.",
     ]
@@ -713,11 +777,11 @@ def sparse_line(f: Facts, sparse: List[str]) -> str:
     head = (f"     - On sparse tree traversals (`T-01..T-03`), the parallel directory walker keeps runtime to "
             f"**{ms_range([f.med(s, 'G1') for s in sparse])}**")
     rg32 = ms_range([f.med(s, "R0", 32) for s in sparse])
-    if min(ratios) > 1:
-        return head + f" (**{ratio_range(ratios)} faster** than `ripgrep -j 32` at {rg32})."
-    slow = [s for s, r in zip(sparse, ratios) if r < 1]
-    return (head + f" against `ripgrep -j 32` at {rg32} (G1 time ratio {ratio_range(ratios)}; "
-            + ", ".join(f"`{s}` is slower: two of its three runs took about 50 ms longer than the third" if s == "T-02" else f"`{s}` is slower" for s in slow)
+    if min(ratios) >= 1 - TIE_TOLERANCE:
+        return head + f" vs `ripgrep -j 32` at {rg32} ({ratio_range(ratios)})."
+    slow = [s for s, r in zip(sparse, ratios) if r < 1 - TIE_TOLERANCE]
+    return (head + f" against `ripgrep -j 32` at {rg32} (G1 speedup ratio {ratio_range(ratios)}; "
+            + ", ".join(f"`{s}` trails ({f.ms(s, 'G1')} vs {f.ms(s, 'R0', 32)})" for s in slow)
             + ").")
 
 
@@ -726,30 +790,47 @@ def cold_insight(f: Facts, bold: bool, takeaway: bool = False) -> str:
     tp = {t: [f.cold_tp(s, t) for s in trees] for t in ("G1", "R0", "G0")}
     r_t01 = f.ratio("T-01", "R0", "G1", cache="cold")
     g_t01 = f.ratio("T-01", "G0", "G1", cache="cold")
+    matched_bits = []
+    if f.med("T-01", "R0", 32, cache="cold"):
+        r32 = f.ratio("T-01", "R0", "G1", num_threads=32, cache="cold")
+        matched_bits.append(f"`R0 -j 32` at {f.ms('T-01', 'R0', 32, cache='cold')} ({r32:.2f}×)")
+    if f.g.has_u0 and f.med("T-01", "U0", 32, cache="cold"):
+        u32 = f.ratio("T-01", "U0", "G1", num_threads=32, cache="cold")
+        matched_bits.append(f"`U0 -J 32` at {f.ms('T-01', 'U0', 32, cache='cold')} ({u32:.2f}×)")
+    m12_str = ""
+    if f.med("T-01", "G1", 12, cache="cold"):
+        r12 = f.ratio("T-01", "R0", "G1", den_threads=12, cache="cold")
+        u12 = f.ratio("T-01", "U0", "G1", den_threads=12, cache="cold") if f.g.has_u0 and f.med("T-01", "U0", cache="cold") else None
+        m12_str = (f" At matched 12 threads on `T-01`, `G1 (12t)` takes **{f.ms('T-01', 'G1', 12, cache='cold')}** vs `R0 (12t)` "
+                   f"**{f.ms('T-01', 'R0', cache='cold')}** ({r12:.2f}×)"
+                   + (f" and `U0 (12t)` **{f.ms('T-01', 'U0', cache='cold')}** ({u12:.2f}×)" if u12 else "") + ".")
+    m32_str = (" At matched 32 threads on `T-01`, G1 vs " + " and ".join(matched_bits) + ".") if matched_bits else ""
     if takeaway:
-        return (f"   - Under full page-cache eviction (`posix_fadvise`), G1 achieves **{int_range(tp['G1'])} MB/s** tree scan throughput "
-                f"(**{f.ms('T-01', 'G1', cache='cold')}** on `T-01`, **{f.ms('T-06', 'G1', cache='cold')}** on `T-06`), outperforming ripgrep\n"
-                f"     at {int_range(tp['R0'])} MB/s ({f.ms('T-01', 'R0', cache='cold')} on `T-01`, **{r_t01:.2f}× faster**) and stock GNU grep at "
-                f"{int_range(tp['G0'])} MB/s ({f.ms('T-01', 'G0', cache='cold')} on `T-01`, **{g_t01:.1f}× faster**)"
-                + (f"; ugrep reaches {int_range([f.cold_tp(s, 'U0') for s in trees])} MB/s ({f.ms('T-01', 'U0', cache='cold')} on `T-01`, "
-                   f"**{f.ratio('T-01', 'U0', 'G1', cache='cold'):.2f}×** slower than G1)" if f.g.has_u0 and f.med('T-01', 'U0', cache='cold') else "")
-                + ". Concurrent directory worker prefetching")
+        return (f"   - Under full page-cache eviction (`posix_fadvise` verified via residency check), G1 achieves **{int_range(tp['G1'])} MB/s** tree scan throughput "
+                f"(**{f.ms('T-01', 'G1', cache='cold')}** on `T-01`, **{f.ms('T-06', 'G1', cache='cold')}** on `T-06`), vs default ripgrep "
+                f"at {int_range(tp['R0'])} MB/s ({f.ms('T-01', 'R0', cache='cold')}, **{r_t01:.2f}×**) and stock GNU grep at "
+                f"{int_range(tp['G0'])} MB/s ({f.ms('T-01', 'G0', cache='cold')}, **{g_t01:.1f}×**)"
+                + (f"; default ugrep reaches {int_range([f.cold_tp(s, 'U0') for s in trees])} MB/s ({f.ms('T-01', 'U0', cache='cold')}, "
+                   f"**{f.ratio('T-01', 'U0', 'G1', cache='cold'):.2f}×**)" if f.g.has_u0 and f.med('T-01', 'U0', cache='cold') else "")
+                + f".{m32_str}{m12_str}")
     line = (f"- Under cold cache conditions where all file data is evicted from RAM, G1 achieves **{int_range(tp['G1'])} MB/s tree scan throughput** "
-            f"(**{f.ms('T-01', 'G1', cache='cold')}** on `T-01`, **{f.ms('T-06', 'G1', cache='cold')}** on `T-06`), outperforming ripgrep at "
-            f"**{int_range(tp['R0'])} MB/s** (**{f.ms('T-01', 'R0', cache='cold')}** on `T-01`, **{r_t01:.2f}× faster**) and stock GNU grep at "
-            f"**{int_range(tp['G0'])} MB/s** (**{f.ms('T-01', 'G0', cache='cold')}** on `T-01`, **{g_t01:.1f}× faster**).")
+            f"(**{f.ms('T-01', 'G1', cache='cold')}** on `T-01`, **{f.ms('T-06', 'G1', cache='cold')}** on `T-06`), vs default ripgrep at "
+            f"**{int_range(tp['R0'])} MB/s** (**{f.ms('T-01', 'R0', cache='cold')}** on `T-01`, **{r_t01:.2f}×**) and stock GNU grep at "
+            f"**{int_range(tp['G0'])} MB/s** (**{f.ms('T-01', 'G0', cache='cold')}** on `T-01`, **{g_t01:.1f}×**).")
     if f.g.has_u0 and f.med("T-01", "U0", cache="cold"):
         u_tp = [f.cold_tp(s, "U0") for s in trees]
-        line += (f" `ugrep` reaches **{int_range(u_tp)} MB/s** (**{f.ms('T-01', 'U0', cache='cold')}** on `T-01`; "
-                 f"G1 is **{f.ratio('T-01', 'U0', 'G1', cache='cold'):.2f}× faster**).")
+        line += (f" Default `ugrep` reaches **{int_range(u_tp)} MB/s** (**{f.ms('T-01', 'U0', cache='cold')}** on `T-01`; "
+                 f"G1 is **{f.ratio('T-01', 'U0', 'G1', cache='cold'):.2f}×**).")
+    if m32_str or m12_str:
+        line += f"\n- **Thread-Matched Cold Cache:**{m32_str}{m12_str}"
     return line
 
 
 def analysis_t(f: Facts) -> List[str]:
     lines = [
-        f"- **High-Density Output Dominance:** G1 dramatically outclasses ripgrep on scenarios with high match volume (`T-04` dense line numbers: {f.cmp2('T-04', 'R0')}; `T-05` very dense: {f.cmp2('T-05', 'R0')}). G1 formats output into per-thread buffers and an in-order Sequence Reorder Buffer (ROB) writes each file's complete output at once, so dense output costs little: `T-04` prints 241,783 lines in about the time of the zero-match `T-01` scan.",
-        f"- **Count Queries:** In count-per-file queries (`T-08` count: {f.cmp2('T-08', 'R0')}; `T-21` inverted count: {f.cmp2('T-21', 'R0')}), G1 performs line-counting using optimized AVX2 SIMD `nlscan` kernels while skipping all text output serialization. Ripgrep incurs heavy per-file state tracking and formatting overhead.",
-        f"- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **{f.ms('T-09', 'G1')} vs {f.ms('T-09', 'R0')} / {f.ms('T-09', 'R0', 32)}** (**{f.x('T-09', 'R0', 'G1')} / {f.x('T-09', 'R0', 'G1', 32)}** faster than ripgrep). On `T-16` (`-rP` lookaround), G1's required-literal pre-filter (`struct`) passes only about 6.5% of the kernel's C source lines to PCRE2 JIT, finishing in **{f.ms('T-16', 'G1')} vs {f.ms('T-16', 'R0')} / {f.ms('T-16', 'R0', 32)}** (**{f.x('T-16', 'R0', 'G1')} / {f.x('T-16', 'R0', 'G1', 32)}** faster than ripgrep and **{f.x('T-16', 'G0', 'G1')}** faster than stock G0).",
+        f"- **High-Density Output Performance:** On high-volume match scenarios (`T-04` dense line numbers: {f.cmp2('T-04', 'R0')}; `T-05` very dense: {f.cmp2('T-05', 'R0')}), G1 formats output into per-thread buffers and an in-order Sequence Reorder Buffer (ROB) writes each file's complete output at once, keeping `T-04` close to the zero-match `T-01` scan (`{f.ms('T-04', 'G1')}` vs `{f.ms('T-01', 'G1')}`).",
+        f"- **Count Queries:** In count-per-file queries (`T-08` count: {f.cmp2('T-08', 'R0')}; `T-21` inverted count: {f.cmp2('T-21', 'R0')}), G1 performs line-counting using optimized AVX2 SIMD `nlscan` kernels while skipping all text output serialization.",
+        f"- **Case-Insensitive & PCRE2 Tree Scans:** On `T-09` (`-ri copyright`), G1 achieves **{f.ms('T-09', 'G1')} vs {f.ms('T-09', 'R0')} / {f.ms('T-09', 'R0', 32)}** (**{f.x('T-09', 'R0', 'G1')} / {f.x('T-09', 'R0', 'G1', 32)}** vs ripgrep). On `T-16` (`-rP` lookaround), G1's required-literal pre-filter (`struct`) passes only about 6.5% of the kernel's C source lines to PCRE2 JIT, finishing in **{f.ms('T-16', 'G1')} vs {f.ms('T-16', 'R0')} / {f.ms('T-16', 'R0', 32)}** (**{f.x('T-16', 'R0', 'G1')} / {f.x('T-16', 'R0', 'G1', 32)}** vs ripgrep and **{f.x('T-16', 'G0', 'G1')}** vs stock G0).",
     ]
     if f.g.has_u0:
         lines.append(competitor_category_bullet(f, "T"))
@@ -767,12 +848,13 @@ def analysis_b(f: Facts) -> List[str]:
 
 
 def analysis_m(f: Facts) -> List[str]:
+    ci = f.corpus_info()
     tree = ["M-01", "M-02", "M-03", "M-04", "M-05"]
     g0 = [f.med(s, "G0") for s in tree]
     lines = [
         f"- **Dense Aho-Corasick & AVX2 Teddy Filter:** Stock GNU grep scales poorly on large dictionary sets because its kwset trie degrades under thousands of patterns (taking {min(g0) / 1000:.1f} s to {max(g0) / 1000:.1f} s). G1 compiles pattern sets into a dense, cache-friendly Aho-Corasick automaton backed by 16-way and 32-way AVX2 SIMD pre-filter vector kernels.",
-        f"- **Tree and Single File Speedups:** Across 100 to 10,000 patterns, G1 scans the entire 1.64 GB kernel tree in **{format_ms(min(f.med(s, 'G1') for s in tree))} to {format_ms(max(f.med(s, 'G1') for s in tree))}** "
-        f"(**{ratio_range([f.ratio(s, 'G0', 'G1') for s in tree], ' to ')} faster than G0**, and **{ratio_range([f.ratio(s, 'R0', 'G1') for s in tree], ' to ')} faster than ripgrep**). "
+        f"- **Tree and Single File Speedups:** Across 100 to 10,000 patterns, G1 scans the entire {ci['tree_gb']:.2f} GB kernel tree in **{format_ms(min(f.med(s, 'G1') for s in tree))} to {format_ms(max(f.med(s, 'G1') for s in tree))}** "
+        f"(**{ratio_range([f.ratio(s, 'G0', 'G1') for s in tree], ' to ')} faster than G0**, and **{ratio_range([f.ratio(s, 'R0', 'G1') for s in tree], ' to ')} vs ripgrep**). "
         f"On single large files (`M-06`), G1 finishes in **{f.ms('M-06', 'G1')}** (**{f.x('M-06', 'G0', 'G1')} faster than G0**, and **{f.x('M-06', 'R0', 'G1')} faster than ripgrep**).",
     ]
     if f.g.has_u0:
@@ -843,27 +925,31 @@ def takeaway_u0(f: Facts, n: int) -> List[str]:
 def section_7_3(f: Facts, s_r0: Dict) -> List[str]:
     cat = s_r0["categories"]
     m12 = s_r0["matched12"]
+    cpus = f.g.env_meta.get("cpu_count_logical", "?")
     dense = ["T-04", "T-05", "T-08", "T-09", "T-12", "T-21"]
     degraded = [s for s in dense if (f.ratio(s, "R0", "R0", 32) or 0) > 1.10]
     single = [f.med(s, "R0", th) for s in ("B-01", "B-05") for th in (None, 32)]
+    deg_line = (
+        f"     **degrades** `ripgrep`'s runtime on {len(degraded)} of these {len(dense)} scenarios ("
+        + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded) + ")."
+        if degraded else
+        f"     still leaves `ripgrep -j 32` behind on these {len(dense)} dense scenarios."
+    )
     return [
         "1. **Default Heuristic Difference:**",
-        f"   - Stock `ripgrep` caps its default directory-traversal thread count at `std::cmp::min(cores, 12)` (`{f.default_threads('R0')}` worker threads on this 128-CPU server),",
+        f"   - Stock `ripgrep` caps its default directory-traversal thread count at `std::cmp::min(cores, 12)` (`{f.default_threads('R0')}` worker threads on this {cpus}-CPU server),",
         f"     whereas `G1` defaults to `MIN(count, {f.g1_threads})` (`{f.g1_threads}` worker threads).",
         f"2. **What Happens When Ripgrep Is Given `-j 32` Across All {s_r0['overall']['n']} Scenarios:**",
         "   - **Single Large Files (`B-01..B-14`, `M-06`):** `-j 32` has **zero effect** on `ripgrep` "
         f"(`{int_range(single)} ms`) because `ripgrep` does not parallelize",
         f"     within a single file. `G1` beats `ripgrep -j 32` on **{cat['B']['wtl_m'][0]}/{cat['B']['n']}** `B-*` scenarios (**{format_ratio(cat['B']['g1_vs_tool_m'])} geomean**) and by **{f.x('M-06', 'R0', 'G1', 32)}** on `M-06`.",
         "   - **High-Output & Dense Match Tree Walks (`T-04`, `T-05`, `T-08`, `T-09`, `T-12`, `T-21`):** Increasing `ripgrep` from 12 to 32 threads",
-        f"     **degrades** `ripgrep`'s runtime on {len(degraded)} of these {len(dense)} scenarios ("
-        + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded[:2]) + ";",
-        "     " + "; ".join(f"`{s}`: `{f.ms(s, 'R0')}` → `{f.ms(s, 'R0', 32)}`" for s in degraded[2:]) + ").",
-        f"     `G1` beats `ripgrep -j 32` by **{ratio_range([f.ratio(s, 'R0', 'G1', 32) for s in dense], ' to ')}**.",
-        "   - **Heavy Multi-Pattern & PCRE2 Tree Walks (`M-01..M-05`, `T-16`, `T-17`):** Even at matched 32 threads, `G1` beats `ripgrep -j 32`",
-        "     on all multi-pattern sets (" + ", ".join(f"`{s}`: **{f.x(s, 'R0', 'G1', 32)}**" for s in ("M-01", "M-02", "M-03", "M-04", "M-05")) + "),",
+        deg_line,
+        f"     `G1` vs `ripgrep -j 32` ranges from **{ratio_range([f.ratio(s, 'R0', 'G1', 32) for s in dense], ' to ')}** across these scenarios.",
+        "   - **Heavy Multi-Pattern & PCRE2 Tree Walks (`M-01..M-05`, `T-16`, `T-17`):** At matched 32 threads, `G1` vs `ripgrep -j 32` achieves",
+        "     " + ", ".join(f"`{s}`: **{f.x(s, 'R0', 'G1', 32)}**" for s in ("M-01", "M-02", "M-03", "M-04", "M-05")) + ",",
         f"     dense PCRE2 lookaround (`T-16`: {f.cmp('T-16', 'R0', 32)}), and rare PCRE2 (`T-17`: {f.cmp('T-17', 'R0', 32)}).",
-        f"   - **Matched 12 Threads (`G1 @ 12t` vs `R0 @ 12t`):** When both tools run on 12 threads on the {m12['n']} matched scenarios, G1 wins **all {m12['wtl'][0]} out of {m12['n']}** scenarios (**{format_ratio(m12['geo'])} geomean**); on the {m12['T']['n']} Category T tree scenarios, G1 wins **{m12['T']['wtl'][0]} out of {m12['T']['n']}** scenarios (**{format_ratio(m12['T']['geo'])} category geomean**),",
-        "     showing that our directory walker and search algorithms are fundamentally faster per-core.",
+        f"   - **Matched 12 Threads (`G1 @ 12t` vs `R0 @ 12t`):** When both tools run on 12 threads across {m12['n']} matched scenarios, G1 achieves **{format_ratio(m12['geo'])} geomean** ({format_wtl(m12['wtl'])}); on the {m12['T']['n']} Category T tree scenarios, **{format_ratio(m12['T']['geo'])} category geomean** ({format_wtl(m12['T']['wtl'])}).",
     ]
 
 
@@ -885,9 +971,11 @@ def section_7_3_u0(f: Facts) -> List[str]:
     ]
     if sweep:
         x = sweep[0]
+        t16_ths = [t for t in f.sweep_threads() if f.has("T-16", "U0", t)]
+        t16_best = min(t16_ths, key=lambda t: f.med("T-16", "U0", t)) if t16_ths else 32
         lines.append(f"     The sweep shows where it turns: `{x}` takes {f.ms(x, 'U0', 12)} at 12 threads, {f.ms(x, 'U0', 16)} at 16 and "
-                     f"{f.ms(x, 'U0', 32)} at 32, while CPU time keeps rising; CPU-heavy `T-16` (PCRE2) keeps scaling to "
-                     f"{f.ms('T-16', 'U0', 48)} at 48 threads.")
+                     f"{f.ms(x, 'U0', 32)} at 32, while CPU time keeps rising; CPU-heavy `T-16` (PCRE2) peaks at "
+                     f"{f.ms('T-16', 'U0', t16_best)} at {t16_best} threads.")
     lines.append(f"   - **Matched 12 Threads (`G1 @ 12t` vs `U0 @ 12t`):** on {m12['n']} scenarios G1 has a **{format_ratio(m12['geo'])} geomean** ({format_wtl(m12['wtl'])}); "
                  f"in Category T, **{format_ratio(m12['T']['geo'])}** ({format_wtl(m12['T']['wtl'])}).")
     return lines
@@ -902,6 +990,105 @@ def gate_b_u0_sentence(gen: ReportGenerator) -> str:
     parts = [f"`{sid}` ({v})" for sid, v in sorted(bad.items())]
     return ("`U0` differs from `G0` on " + ", ".join(parts) +
             "; see `equivalence.md` in the results directory for the diff samples and their causes.")
+
+
+def hardware_and_corpus(f: Facts) -> str:
+    m = f.g.env_meta
+    ci = f.corpus_info()
+    if "corpus" not in m and m.get("cpu_model") == "AMD EPYC 7B13":
+        return HARDWARE_AND_CORPUS
+    model = m.get("cpu_model", "Unknown CPU")
+    logical = m.get("cpu_count_logical", "?")
+    socks = m.get("cpu_sockets", "?")
+    cores = m.get("cores_per_socket", "?")
+    tpc = m.get("threads_per_core", "?")
+    l3 = m.get("l3_cache", "Unknown")
+    numa_n = m.get("numa_nodes", "?")
+    numa_topo = m.get("numa_topology", {})
+    numa_desc = (
+        f"{numa_n} NUMA nodes (" + "; ".join(f"{k}: {v}" for k, v in sorted(numa_topo.items())) + ")"
+        if numa_topo else f"{numa_n} NUMA nodes"
+    )
+    mem_raw = str(m.get("mem_total", ""))
+    mm = re.search(r"(\d+)", mem_raw)
+    mem_desc = f"{int(mm.group(1)) / (1024 * 1024):.0f} GiB RAM ({int(mm.group(1)):,} kB)" if mm else mem_raw
+    krel = m.get("kernel_release", "unknown")
+    thp = m.get("thp_enabled", "unknown")
+    fstype = m.get("storage_fstype", "ext4")
+    dev = m.get("storage_device", "Local SSD")
+    aff = m.get("affinity_cpus", f"0-{int(logical)-1}" if str(logical).isdigit() else "all")
+    aff_cnt = m.get("affinity_count", logical)
+    mean_kb = (ci["tree_bytes"] / ci["tree_files"] / 1024.0) if ci["tree_files"] else 0.0
+    return "\n".join([
+        "### Hardware & Host Environment",
+        f"- **Processor**: {model}",
+        f"  - Total Logical Cores: {logical} CPUs ({socks} sockets × {cores} physical cores × {tpc} SMT threads)",
+        f"  - NUMA Topology: {numa_desc}",
+        f"  - L3 Cache: {l3}",
+        f"- **Memory**: {mem_desc}",
+        f"- **Operating System & Kernel**: Linux {krel}-x86_64",
+        f"- **Memory Subsystem**: Transparent Huge Pages (THP) set to `{thp}`",
+        f"- **Storage**: `{dev}` formatted with `{fstype}`",
+        f"- **CPU Isolation**: All {aff_cnt} logical CPUs active (`taskset -c {aff}`), isolated tool config `HOME` (no user `.ripgreprc`/`.ugrep`/`.gitconfig`)",
+        "",
+        "### Corpus Provenance",
+        "- **Linux Kernel Working Tree (`$K`)**:",
+        f"  - Git Tag: `{ci['linux_ver']}`",
+        f"  - File Count: {ci['tree_files']:,} tracked source files (zero untracked/ignored)",
+        f"  - Working Tree Size: {ci['tree_mb']:,.1f} MB ({ci['tree_gb']:.2f} GB)",
+        f"  - Mean File Size: {mean_kb:.1f} KB ({ci['tree_ge_2mib']} files ≥ 2 MiB, largest `asic_reg/*_sh_mask.h` at {ci['big_header_bytes']/1e6:.1f} MB)",
+        f"  - `.git` Directory: {ci['git_gb']:.1f} GB packfiles (excluded via `--exclude-dir=.git` except in scenario U-02)",
+        "- **Single Huge File (`$BIG`)**:",
+        "  - Path: `linux-all.c` (concatenation of all tracked kernel `.c` and `.h` files)",
+        f"  - File Size: {ci['big_bytes']:,} bytes (~{ci['big_gb']:.2f} GB)",
+        "- **Real Moderate Header (`big-24M.h`)**:",
+        f"  - Size: {ci['big_header_bytes']:,} bytes ({ci['big_header_bytes']/1e6:.1f} MB, AMD ASIC register definitions)",
+        "- **Path Manifest (`files.z`)**:",
+        f"  - Size: {ci['files_z_bytes']:,} bytes ({ci['files_z_bytes']/1e6:.1f} MB NUL-delimited list of all {ci['tree_files']:,} kernel relative paths)",
+    ])
+
+
+def section_8(f: Facts) -> str:
+    syn = f.synthetic_data()
+    if not syn:
+        return SECTION_8
+    conf_p = syn.get("conformance_passed", 266)
+    conf_t = syn.get("conformance_total", 266)
+    n_runs = syn.get("num_runs", 5)
+    am_tot = syn.get("automake_total", 169)
+    am_pass = syn.get("automake_pass", 0)
+    am_skip = syn.get("automake_skip", 0)
+    am_xfail = syn.get("automake_xfail", 0)
+    am_fail = syn.get("automake_fail", 0)
+    lines = [
+        "## 8. Synthetic Benchmark Suite & Edge-Case Conformance",
+        "",
+        "In addition to real-world kernel tree benchmarks, the project maintains an automated 13-workload synthetic benchmark",
+        f"suite (`benchmarks/run_benchmarks.py`, 1 warm-up + {n_runs} interleaved iterations per workload, identical native LTO flags for `G0` and `G1`),",
+        f"a {conf_t}-test automated edge-case, boundary, and multithreaded conformance harness, {am_tot} Automake tests",
+        f"({am_pass} Pass, {am_skip} Skip, {am_xfail} XFail, {am_fail} Fail), and a continuous stress test harness (`benchmarks/stress_test.py`).",
+        "",
+        f"### 13-Workload Synthetic Benchmark ({n_runs} Interleaved Iterations per Workload)",
+        "",
+        "| Workload ID | Description | Corpus Size | Stock Baseline G0 (ms) | Baseline Throughput | G1 (t=1) (ms) | G1 (t=4) (ms) | G1 Default (32t) (ms) | Speedup (vs G0) | Equivalence |",
+        "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for w in syn.get("workloads", []):
+        name = w["name"].replace("|", "\\|")
+        c = w["cfg"]
+        equiv = "**PASS**" if all(c[k]["verified"] for k in ("t=1", "t=4", "default")) else "FAIL"
+        lines.append(
+            f"| `{w['id']}` | {name} | {w['size_mb']:.0f} MB | {w['base_ms']:.1f} ms | "
+            f"{w['base_gbps']:.2f} GB/s | {c['t=1']['med_ms']:.1f} ms | {c['t=4']['med_ms']:.1f} ms | "
+            f"**{c['default']['med_ms']:.1f} ms** | **{c['default']['speedup']:.2f}×** | {equiv} |"
+        )
+    lines.extend([
+        "",
+        f"### Automated Edge-Case, Boundary & Multithreaded Conformance ({conf_p} / {conf_t} PASS)",
+        f"All {conf_p}/{conf_t} automated conformance checks in `benchmarks/run_benchmarks.py` passed 100% byte-for-byte against stock baseline `G0`",
+        f"alongside the full Automake test suite ({am_pass} Pass, {am_skip} Skip, {am_xfail} XFail, {am_fail} Fail).",
+    ])
+    return "\n".join(lines)
 
 
 HARDWARE_AND_CORPUS = """### Hardware & Host Environment
@@ -1024,7 +1211,11 @@ def readme_facts(f: Facts) -> str:
         vals = [g.get_stat(x, tool, threads)["max_rss_mb"] for x in t_sids if g.get_stat(x, tool, threads)]
         return f"{min(vals):.0f}–{max(vals):.0f} MB"
     lines.append("Tree-scan peak RSS: " + ", ".join(f"{t} {rss(t)}" for t in ["G1", "G0"] + tools))
-    lines.append("T-01 cold: " + ", ".join(f"{t} {f.ms('T-01', t, cache='cold')}" for t in ["G1", "G0"] + tools))
+    lines.append("T-01 cold (default): " + ", ".join(f"{t} {f.ms('T-01', t, cache='cold')}" for t in ["G1", "G0"] + tools))
+    if f.med("T-01", "G1", 12, cache="cold") or f.med("T-01", "R0", 32, cache="cold"):
+        lines.append("T-01 cold (matched): "
+                     + f"G1@12t {f.ms('T-01', 'G1', 12, cache='cold')}, "
+                     + ", ".join(f"{t}@32t {f.ms('T-01', t, 32, cache='cold')}" for t in tools))
     return "\n".join(lines)
 
 

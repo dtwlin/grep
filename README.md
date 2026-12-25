@@ -6,8 +6,8 @@
 
 <p align="center">
   <b>GNU grep, multi-threaded and SIMD-accelerated.</b><br>
-  Same flags. Same output, byte for byte. On average <b>22× faster</b> than GNU grep.<br>
-  And it beats <a href="https://github.com/BurntSushi/ripgrep">ripgrep</a> and <a href="https://github.com/Genivia/ugrep">ugrep</a> too: <b>about 4× faster</b> than both at their defaults.
+  Same flags. Same output, byte for byte. On average <b>20× faster</b> than GNU grep.<br>
+  And it beats <a href="https://github.com/BurntSushi/ripgrep">ripgrep</a> and <a href="https://github.com/Genivia/ugrep">ugrep</a> too: <b>3.3× faster</b> than ripgrep and <b>3.8× faster</b> than ugrep at their defaults.
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <a href="COPYING"><img alt="License: GPLv3" src="https://img.shields.io/badge/license-GPLv3-blue.svg"></a>
   <img alt="Drop-in replacement" src="https://img.shields.io/badge/GNU%20grep-drop--in%20replacement-brightgreen.svg">
   <img alt="Output" src="https://img.shields.io/badge/output-byte--identical-success.svg">
-  <a href="#-benchmarks"><img alt="Speed" src="https://img.shields.io/badge/speed-22%C3%97%20GNU%20grep%20%7C%20~4%C3%97%20ripgrep%20%26%20ugrep-brightgreen.svg"></a>
+  <a href="#-benchmarks"><img alt="Speed" src="https://img.shields.io/badge/speed-20%C3%97%20GNU%20grep%20%7C%203.3%E2%80%933.8%C3%97%20ripgrep%20%26%20ugrep-brightgreen.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20macOS%20%28experimental%29-blue.svg">
 </p>
 
@@ -25,13 +25,13 @@
 
 | Everyday search | ⚡ Supercharged grep | ripgrep | ugrep | 🚀 Speedup (vs rg / ugrep) |
 | :-- | --: | --: | --: | :-: |
-| 🔎 Search a repo: `grep -rn 'static int' .` | **158 ms** | 505 ms | 627 ms | **3.2× / 4.0×** |
-| 🔡 Ignore case: `grep -ri copyright .` | **161 ms** | 724 ms | 785 ms | **4.5× / 4.9×** |
-| 📂 List matching files: `grep -rl EXPORT_SYMBOL_GPL .` | **152 ms** | 220 ms | 461 ms | **1.4× / 3.0×** |
-| 🔢 Count per file: `grep -rc '#include <linux/' .` | **151 ms** | 1.07 s | 1.12 s | **7.1× / 7.4×** |
-| 📄 One 1.4 GB file: `grep -F kmalloc_array_node linux-all.c` | **19.7 ms** | 171 ms | 352 ms | **8.7× / 18×** |
+| 🔎 Search a repo: `grep -rn 'static int' .` | **146 ms** | 280 ms | 420 ms | **1.9× / 2.9×** |
+| 🔡 Ignore case: `grep -ri copyright .` | **142 ms** | 410 ms | 518 ms | **2.9× / 3.6×** |
+| 📂 List matching files: `grep -rl EXPORT_SYMBOL_GPL .` | **136 ms** | 145 ms | 350 ms | **1.1× / 2.6×** |
+| 🔢 Count per file: `grep -rc '#include <linux/' .` | **138 ms** | 582 ms | 771 ms | **4.2× / 5.6×** |
+| 📄 One 1.49 GB file: `grep -F kmalloc_array_node linux-all.c` | **24.4 ms** | 160 ms | 338 ms | **6.6× / 14×** |
 
-<sub>Linux kernel source tree (96,034 files, 1.64 GB), warm cache, 128-CPU server. ripgrep and ugrep get the faster of their default (12 threads) and 32-thread runs. Exact flags and the full 59-scenario matrix are in [📊 Benchmarks](#-benchmarks).</sub>
+<sub>Linux kernel source tree (`v7.4-rc6`, 97,399 files, 1.68 GB), warm cache, 72-CPU dual-socket Intel Xeon Gold 6154 server. All tools use matched native optimizations; ripgrep 16.0.0 and ugrep 7.8.5 get the faster of their default (12 threads) and 32-thread runs. Exact flags and the full 59-scenario matrix are in [📊 Benchmarks](#-benchmarks).</sub>
 
 ## 🚀 Why use it?
 
@@ -41,24 +41,26 @@ Supercharged grep drops into your `PATH` without changing your workflow:
   exit codes. Install it once and every script, editor, and coding agent
   that calls `grep` gets faster, with no new flags or config.
 - **It beats ripgrep and ugrep.** At default settings, Supercharged grep
-  wins all 58 search workloads in our Linux kernel benchmark: 3.9× faster
-  than ripgrep and 4.4× faster than ugrep on average.
-- **Small searches stay fast.** A one-file search takes 2.6 ms, matching
+  wins 57 of 58 search workloads against ripgrep 16.0.0 (3.3× faster on
+  average) and all 58 of 58 against ugrep 7.8.5 (3.8× faster on average)
+  in our Linux kernel benchmark.
+- **Small searches stay fast.** A one-file search takes 1.4 ms, matching
   GNU grep. Worker threads start only when an input is large enough to
   benefit.
 - **Output matches upstream GNU grep.** `stdout`, `stderr`, and exit codes
   are tested against GNU grep across 59 benchmark scenarios, 266 edge-case
   checks, 6,881 directory-walk comparisons, stress runs, and fuzzing at 1
-  to 128 threads. Builds pass GNU grep's test suite and run clean under
-  AddressSanitizer, UndefinedBehaviorSanitizer, and ThreadSanitizer.
+  to 128 threads. Builds pass GNU grep's 169-test Automake suite and run
+  clean under AddressSanitizer, UndefinedBehaviorSanitizer, and
+  ThreadSanitizer.
 
 ## 🤖 Built for AI coding tools
 
 AI coding agents call `grep` constantly, often across the whole repository.
-On the Linux kernel (96k files), a search takes about 0.15 s on 32 threads
-or 0.4 s on 8, down from about 4 s with GNU grep. Agents keep using the
-`grep` flags they already know, and the output is identical at every thread
-count.
+On the Linux kernel (97k files), a search takes about 0.14 s on 32 threads
+or 0.28 s on 8, down from about 2.8–3.6 s with GNU grep. Agents keep using
+the `grep` flags they already know, and the output is identical at every
+thread count.
 
 Many agent prompts tell models to prefer `rg` because stock `grep` is slow.
 The skill in
@@ -82,43 +84,50 @@ patterns into `grep` commands:
 
 ## 📊 Benchmarks
 
-We measured all four tools on the Linux kernel source tree (96,034 files,
-1.64 GB) on a 128-CPU AMD EPYC server (`LC_ALL=en_US.UTF-8`, warm cache
-unless noted, median of 3 runs). GNU grep 3.12 runs on 1 thread,
-Supercharged grep defaults to 32, and
-[ripgrep](https://github.com/BurntSushi/ripgrep) 15.1 and
-[ugrep](https://github.com/Genivia/ugrep) 7.8.5 were tested at both their
-12-thread default and 32 threads. Tree searches skip `.git` so every tool
-scans the same files:
+We measured all four tools on the Linux kernel source tree (`v7.4-rc6`,
+97,399 files, 1.68 GB) on a 72-CPU dual-socket Intel Xeon Gold 6154 server
+(`LC_ALL=en_US.UTF-8`, warm cache unless noted, 2 warm-ups + median of 5
+interleaved runs). All four tools use matched native optimizations: GNU
+grep 3.12 (1 thread) and Supercharged grep (default 32 threads) share
+identical GCC 15.2 `-O3 -march=native -flto=auto` flags and PCRE2 10.48,
+while [ripgrep](https://github.com/BurntSushi/ripgrep) 16.0.0
+(`-C target-cpu=native`, `+pcre2`, LTO) and
+[ugrep](https://github.com/Genivia/ugrep) 7.8.5
+(`-O3 -march=native -flto=auto`, `+avx512`, PCRE2 10.48 JIT) were tested at
+both their 12-thread default and 32 threads. Tree searches skip `.git` so
+every tool scans the same files:
 
 | Workload | GNU grep | ripgrep¹ | ugrep¹ | ⚡ Supercharged grep | vs GNU grep | vs ripgrep | vs ugrep |
 | :-- | --: | --: | --: | --: | --: | --: | --: |
-| Dense literal: `grep -rn 'static int'` | 4.67 s | 505 ms | 627 ms | **158 ms** | 30× | 3.2× | 4.0× |
-| Case-insensitive: `grep -ri copyright` | 5.30 s | 724 ms | 785 ms | **161 ms** | 33× | 4.5× | 4.9× |
-| Count per file: `grep -rc '#include <linux/'`² | 3.78 s | 1.07 s | 1.12 s | **151 ms** | 25× | 7.1× | 7.4× |
-| 1,000 fixed strings: `grep -rF -f sym_1000.txt` | 14.0 s | 333 ms | 571 ms | **173 ms** | 81× | 1.9× | 3.3× |
-| PCRE2 lookaround: `grep -rP '(?<=\bstruct\s)\w+(?=\s*\*\s*\w+;)'` | 27.6 s | 1.03 s | 1.02 s | **229 ms** | 121× | 4.5× | 4.5× |
-| Backreference: `grep -rE '\b([a-z]{4,})_\1\b'`³ | 41.5 s | 339 ms | 617 ms | **260 ms** | 159× | 1.3× | 2.4× |
-| 1.4 GB file: `grep -F kmalloc_array_node linux-all.c` | 537 ms | 171 ms | 352 ms | **19.7 ms** | 27× | 8.7× | 18× |
-| 1.4 GB file: `grep -ni copyright linux-all.c` | 1.97 s | 300 ms | 301 ms | **44.8 ms** | 44× | 6.7× | 6.7× |
-| One small file: `grep -n start_kernel init/main.c` | 2.6 ms | 3.6 ms | 4.7 ms | **2.6 ms** | 1.0× | 1.4× | 1.8× |
-| Whole tree, cold cache⁴ | 49.6 s | 4.85 s | 4.75 s | **1.96 s** | 25× | 2.5× | 2.4× |
+| Dense literal: `grep -rn 'static int'` | 3.60 s | 280 ms | 420 ms | **146 ms** | 25× | 1.9× | 2.9× |
+| Case-insensitive: `grep -ri copyright` | 4.40 s | 410 ms | 518 ms | **142 ms** | 31× | 2.9× | 3.6× |
+| Count per file: `grep -rc '#include <linux/'`² | 2.77 s | 582 ms | 771 ms | **138 ms** | 20× | 4.2× | 5.6× |
+| 1,000 fixed strings: `grep -rF -f sym_1000.txt` | 17.0 s | 304 ms | 424 ms | **157 ms** | 108× | 1.9× | 2.7× |
+| PCRE2 lookaround: `grep -rP '(?<=\bstruct\s)\w+(?=\s*\*\s*\w+;)'` | 31.0 s | 1.79 s | 1.15 s | **268 ms** | 115× | 6.7× | 4.3× |
+| Backreference: `grep -rE '\b([a-z]{4,})_\1\b'`³ | 47.1 s | 577 ms | 439 ms | **319 ms** | 148× | 1.8× | 1.4× |
+| 1.49 GB file: `grep -F kmalloc_array_node linux-all.c` | 612 ms | 160 ms | 338 ms | **24.4 ms** | 25× | 6.6× | 14× |
+| 1.49 GB file: `grep -ni copyright linux-all.c` | 2.09 s | 378 ms | 317 ms | **54.8 ms** | 38× | 6.9× | 5.8× |
+| One small file: `grep -n start_kernel init/main.c` | 1.4 ms | 3.5 ms | 3.5 ms | **1.4 ms** | 1.0× | 2.6× | 2.6× |
+| Whole tree, cold cache⁴ | 18.8 s | 1.31 s | 1.31 s | **1.28 s** | 15× | 1.0× | 1.0× |
 
-<sub>¹ The faster of the tool's default (12 threads) and 32-thread runs; [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) lists both. ² ripgrep needs `--include-zero` to print the `file:0` lines that `grep -c` prints; ugrep prints them by default. ³ ripgrep and ugrep need `-P` (PCRE2) for backreferences. ⁴ Zero-match literal after evicting the tree's file data from the page cache with `posix_fadvise` (directory metadata stays cached); the 32-thread runs were not measured cold.</sub>
+<sub>¹ The faster of the tool's default (12 threads) and 32-thread runs (both warm and cold); [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) lists both. ² ripgrep needs `--include-zero` to print the `file:0` lines that `grep -c` prints; ugrep prints them by default. ³ ripgrep and ugrep need `-P` (PCRE2) for backreferences. ⁴ Zero-match literal after evicting the tree's file data from the page cache with `posix_fadvise` (verified 0% resident via `mincore`; directory metadata stays cached). At matched 32 threads, all three multi-threaded tools saturate local NVMe bandwidth at 1.28–1.31 s (~1.25–1.28 GB/s); at default 12 threads, ripgrep takes 2.00 s and ugrep 2.03 s (Supercharged grep at 12 threads takes 1.79 s).</sub>
 
-**Across all 59 scenarios (geometric mean):** Supercharged grep is 22.2×
-faster than GNU grep, 3.9× faster than ripgrep, and 4.4× faster than ugrep
-at default settings, winning all 58 search scenarios (the 59th is a
-`/bin/true` startup baseline, which ties). At 32 threads, it is 2.8× faster
-than `rg -j 32` and 6.0× faster than `ugrep -J 32` (ugrep's tree searches
-slow down past 12 threads, which is why the table uses each tool's faster
-run).
+**Across all 59 scenarios (geometric mean):** Supercharged grep is 20.1×
+faster than GNU grep, 3.3× faster than ripgrep, and 3.8× faster than ugrep
+at default settings, winning 57 of 58 search scenarios against ripgrep
+(57W/1T/1L; the tie is the `/bin/true` floor and the lone loss is the
+8.9 ms vs 5.7 ms immediate quiet tree match `T-25b`) and all 58 against
+ugrep (58W/1T/0L). At 32 threads, it is 2.6× faster than `rg -j 32`
+(53W/2T/4L) and 3.9× faster than `ugrep -J 32` (57W/2T/0L; ugrep's tree
+searches slow down past 12 threads, which is why the table uses each tool's
+faster run).
 
 **Is it just more threads?** Only partly. When all three tools run on 12
-threads (`GREP_THREADS=12`), Supercharged grep is still 2.0× faster than
-ripgrep and 2.3× faster than ugrep across 40 scenarios, with zero losses.
-Capped at 8 threads, it remains 9–11× faster than GNU grep on whole-tree
-searches.
+threads (`GREP_THREADS=12`) across all 59 scenarios, Supercharged grep is
+still 2.5× faster than ripgrep (56W/1T/2L; losing only `T-25b` and 0.04 ms
+`/bin/true` jitter) and 2.8× faster than ugrep (57W/1T/1L, zero
+search-workload losses). Capped at 8 threads, it remains 9–12× faster than
+GNU grep on whole-tree searches.
 
 See [`BENCHMARK_RESULTS.md`](BENCHMARK_RESULTS.md) for the full 59-scenario
 matrix, thread-scaling curves, locale tests, and cold-cache data, and
@@ -135,22 +144,23 @@ byte-identical output; the rest comes from skipping unnecessary work:
    a single big log or source dump. Supercharged grep slices files of 2 MiB
    or more along newline boundaries (into about two chunks per thread, at
    least 2 MiB each) and searches the chunks in parallel. Pipes and `stdin`
-   are sliced the same way. That drops the 1.4 GB single-file search from
-   171 ms in ripgrep to 19.7 ms — even though on 1 thread Supercharged grep
-   is slower than ripgrep (236 ms vs 176 ms).
+   are sliced the same way. That drops the 1.49 GB single-file search from
+   160 ms in ripgrep to 24.4 ms — even though on 1 thread Supercharged grep
+   is slower than ripgrep (264 ms vs 169 ms).
 2. **Per-thread buffers keep output ordered without lock contention.** Each
    thread writes matches into its own buffer instead of locking `stdout`. A
    reorder buffer (plus a tree cursor for `-r`) flushes completed file and
    chunk buffers in GNU grep's exact order, one whole buffer at a time.
-   Printing 241,783 matching lines takes nearly the same time as a search
-   that prints nothing (158 ms vs 151 ms).
+   Printing 244,484 matching lines takes nearly the same time as a search
+   that prints nothing (146 ms vs 134 ms).
 3. **Workers share the directory walk to overlap kernel calls.** Searching a
    large source tree is mostly system calls: roughly 95% of CPU time is
    spent in the kernel opening, reading, and closing files. Workers pull
    directory-read and file-batch tasks from one shared queue ordered like
    GNU grep's traversal, keeping dozens of system calls in flight at once.
-   With cold file caches, scanning the kernel tree takes 1.96 s versus
-   4.85 s for ripgrep and 49.6 s for GNU grep.
+   With cold file caches on local NVMe, scanning the kernel tree takes
+   1.28 s versus 2.00 s for default ripgrep (1.31 s at `-j 32`) and 18.8 s
+   for GNU grep.
 4. **Literal pre-filters shield slow regex engines.** Before running PCRE2
    (`-P`), back-references (`\1`), or a large `-E -f` regex list,
    Supercharged grep scans for plain text that every match must contain and
@@ -166,7 +176,7 @@ byte-identical output; the rest comes from skipping unnecessary work:
    - Fixed-string word lists (`-F -f`) use an AVX2 filter for up to 32
      words, and a single-pass state table (Aho-Corasick) with a sampling
      pre-filter for larger sets. Searching 1,000 words on 1 thread drops
-     from 14.0 s in GNU grep to 4.07 s (and 173 ms on 32 threads).
+     from 17.0 s in GNU grep to 2.87 s (and 157 ms on 32 threads).
    - Case-insensitive UTF-8 search (`-i`) stays on the fast fixed-string
      path. Stock GNU grep abandons that path whenever a pattern contains
      `i` or `s`, because Turkish `ı` and Latin long `ſ` fold to ASCII `i`
@@ -283,17 +293,19 @@ The last two enable `-DGREP_TEST_HOOKS` (compiled out of the installed
 Keep these trade-offs and edge cases in mind:
 
 - **It trades CPU and memory for wall-clock speed.** Whole-tree searches use
-  more total CPU-seconds and peak at 37–132 MB of resident memory, while GNU
-  grep, ripgrep, and ugrep stay at or under 51 MB. Lower `GREP_THREADS` on
-  shared machines.
+  more total CPU-seconds and buffer per-file output in memory — staying at
+  5–7 MB peak RSS on typical tree scans (`T-01`/`T-04`/`T-09`) but reaching
+  ~65 MB on very dense 1.3M-line output (`T-05`), while GNU grep, ripgrep,
+  and ugrep stay at 5–15 MB. Lower `GREP_THREADS` on shared machines.
 - **Thread-matched ripgrep still wins a few cases.** At 32 threads
-  (`rg -j 32`), ripgrep wins 4 of the 59 scenarios: a small subdirectory
-  scan (`T-28`), a bare `grep -r` without `--exclude-dir=.git` where `grep`
-  scans 6 GB of `.git` data that ripgrep skips (`U-02`), and two whole-tree
-  searches where a ~50 ms stall hit two of the three timed runs (`T-02`,
-  `T-18`). In the 1–128-thread sweep of 9 scenarios, `rg -j 48` also edges
-  out Supercharged grep on the zero-match tree scan (`T-01`, 140 ms vs
-  151 ms); ugrep wins none.
+  (`rg -j 32`), ripgrep 16.0.0 wins 4 of the 59 scenarios: only-matching
+  (`T-18`, 156 ms vs 148 ms), glob include `*.c` (`T-22`, 75 ms vs 71 ms),
+  immediate quiet tree exit (`T-25b`, 8.9 ms vs 5.7 ms), and a bare
+  `grep -r` without `--exclude-dir=.git` where `grep` scans 6.5 GB of `.git`
+  data that ripgrep skips (`U-02`, 188 ms vs 161 ms). On cold local NVMe
+  cache at matched 32 threads, all three multi-threaded tools saturate
+  storage bandwidth within 3% (1.28 s vs 1.31 s). In the 1–72-thread sweep
+  of 9 scenarios, ugrep wins none.
 - **Piped input is the one place GNU grep itself isn't deterministic.** When
   data from a pipe contains NUL bytes or invalid text, stock GNU grep's
   output can vary with `read` chunk sizes. Supercharged grep produces
@@ -315,7 +327,7 @@ open a [GitHub issue](https://github.com/dtwlin/grep/issues) or email
 `grep --version`, and a sample input if you can share one. Please do not
 report issues with this fork to the upstream GNU grep maintainers.
 Benchmarks compare against
-[ripgrep](https://github.com/BurntSushi/ripgrep) 15.1.0, whose design
+[ripgrep](https://github.com/BurntSushi/ripgrep) 16.0.0, whose design
 inspired several techniques here, and
 [ugrep](https://github.com/Genivia/ugrep) 7.8.5.
 

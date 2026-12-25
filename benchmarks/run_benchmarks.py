@@ -12,6 +12,7 @@ Also executes automated edge-case conformance validation.
 """
 
 import hashlib
+import json
 import os
 import re
 import resource
@@ -808,17 +809,18 @@ def run_edge_case_conformance():
             f"\nAll {passed}/{total} edge-case conformance checks PASSED "
             f"100% byte-for-byte!\n"
         )
+    return passed, ran
 
-def benchmark(num_runs=5):
+def benchmark(num_runs=5, json_out=None):
     if not os.path.exists(SINGLE_FILE) or not os.path.exists(TREE_DIR):
         print("Corpus not found! Running benchmarks/gen_corpus.py first...")
         subprocess.run([sys.executable, "benchmarks/gen_corpus.py"], check=True)
 
-    run_edge_case_conformance()
+    conf_passed, conf_total = run_edge_case_conformance()
 
     print("================================================================================")
     print(f"        BENCHMARK RUN: Baseline ({BASELINE_BIN}) vs Current ({CURRENT_BIN})")
-    print(f"                       Iterations per workload: {num_runs}")
+    print(f"                       1 warmup + {num_runs} interleaved iterations per workload")
     print("================================================================================\n")
 
     sizes = {w["id"]: get_total_size(w["size_source"]) for w in WORKLOADS}
@@ -839,33 +841,38 @@ def benchmark(num_runs=5):
         size_bytes = sizes[wid]
         size_gb = size_bytes / (1024 ** 3)
 
-        # Baseline runs
-        base_times = []
-        base_rc, base_stdout_sha, base_stderr_sha = None, None, None
         base_env = {"GREP_THREADS": "1"} if BASELINE_BIN == CURRENT_BIN else None
-        for _ in range(num_runs):
-            dur, rc, out_sha, err_sha, out_len = run_once(BASELINE_BIN, args, env_vars=base_env, pipe_mode=pipe_mode)
-            base_times.append(dur)
-            base_rc, base_stdout_sha, base_stderr_sha = rc, out_sha, err_sha
-        base_med = sorted(base_times)[len(base_times) // 2]
-        base_gbps = size_gb / (base_med / 1000.0)
-
-        # Configs to test for Current
-        configs = [
-            ("t=1", {"GREP_THREADS": "1"}),
-            ("t=4", {"GREP_THREADS": "4"}),
-            ("default", {}),
+        slots = [
+            ("baseline", BASELINE_BIN, base_env),
+            ("t=1", CURRENT_BIN, {"GREP_THREADS": "1"}),
+            ("t=4", CURRENT_BIN, {"GREP_THREADS": "4"}),
+            ("default", CURRENT_BIN, {}),
         ]
 
+        # 1 unmeasured warmup pass across all slots so caches & CPU boost are warm
+        for _, bin_p, env_p in slots:
+            run_once(bin_p, args, env_vars=env_p, pipe_mode=pipe_mode)
+
+        # Interleaved rotating timed rounds to avoid thermal/drift bias
+        times_by_slot = {name: [] for name, _, _ in slots}
+        hashes_by_slot = {name: [] for name, _, _ in slots}
+        for r in range(num_runs):
+            rotated = slots[r % len(slots):] + slots[:r % len(slots)]
+            for sname, bin_p, env_p in rotated:
+                dur, rc, out_sha, err_sha, _ = run_once(
+                    bin_p, args, env_vars=env_p, pipe_mode=pipe_mode
+                )
+                times_by_slot[sname].append(dur)
+                hashes_by_slot[sname].append((rc, out_sha, err_sha))
+
+        base_med = sorted(times_by_slot["baseline"])[len(times_by_slot["baseline"]) // 2]
+        base_gbps = size_gb / (base_med / 1000.0)
+        base_sig = hashes_by_slot["baseline"][0]
+
         cfg_results = {}
-        for cname, cenv in configs:
-            cur_times = []
-            verified = True
-            for _ in range(num_runs):
-                dur, rc, out_sha, err_sha, out_len = run_once(CURRENT_BIN, args, env_vars=cenv, pipe_mode=pipe_mode)
-                cur_times.append(dur)
-                if (rc != base_rc) or (out_sha != base_stdout_sha) or (err_sha != base_stderr_sha):
-                    verified = False
+        for cname in ("t=1", "t=4", "default"):
+            cur_times = times_by_slot[cname]
+            verified = all(sig == base_sig for sig in hashes_by_slot[cname])
             cur_med = sorted(cur_times)[len(cur_times) // 2]
             cur_gbps = size_gb / (cur_med / 1000.0)
             speedup = base_med / cur_med if cur_med > 0 else 1.0
@@ -905,6 +912,17 @@ def benchmark(num_runs=5):
             f"{r['cfg']['default']['med_ms']:.1f} | {r['cfg']['default']['speedup']:.2f}x | {equiv} |"
         )
 
+    if json_out:
+        payload = {
+            "num_runs": num_runs,
+            "conformance_passed": conf_passed,
+            "conformance_total": conf_total,
+            "workloads": results,
+        }
+        with open(json_out, "w", encoding="utf-8") as jf:
+            json.dump(payload, jf, indent=2)
+        print(f"\nWrote synthetic benchmark JSON to {json_out}")
+
 if __name__ == "__main__":
     if "--conformance-only" in sys.argv:
         if not os.path.exists(SINGLE_FILE) or not os.path.exists(TREE_DIR):
@@ -913,6 +931,14 @@ if __name__ == "__main__":
         run_edge_case_conformance()
         sys.exit(0)
     runs = 5
-    if len(sys.argv) > 1:
-        runs = int(sys.argv[1])
-    benchmark(runs)
+    json_out = None
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--json-out" and i + 1 < len(argv):
+            json_out = argv[i + 1]
+            i += 2
+        else:
+            runs = int(argv[i])
+            i += 1
+    benchmark(runs, json_out=json_out)

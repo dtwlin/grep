@@ -412,6 +412,8 @@ def capture_env_metadata(
     binaries: Dict[str, str],
     affinity_cpus: Optional[List[int]] = None,
     note: str = "",
+    build_flags: Optional[Dict[str, str]] = None,
+    rounds_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     k_rel = platform.release()
     m_k = re.search(r"\b(\d+\.\d+\.\d+)\b", k_rel)
@@ -437,20 +439,95 @@ def capture_env_metadata(
     }
     if note:
         meta["note"] = note
+    if rounds_policy:
+        meta["rounds_policy"] = rounds_policy
 
     # CPU info summary
     try:
         res = subprocess.run(["lscpu"], capture_output=True, text=True)
         cpu_dict = {}
+        numa_topo = {}
         for line in res.stdout.splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
-                cpu_dict[k.strip()] = v.strip()
+                ks, vs = k.strip(), v.strip()
+                cpu_dict[ks] = vs
+                if ks.startswith("NUMA node") and ks.endswith("CPU(s)"):
+                    numa_topo[ks] = vs
         meta["cpu_model"] = cpu_dict.get("Model name", "Unknown")
         meta["numa_nodes"] = cpu_dict.get("NUMA node(s)", "Unknown")
         meta["l3_cache"] = cpu_dict.get("L3 cache", "Unknown")
+        meta["cpu_sockets"] = cpu_dict.get("Socket(s)", "Unknown")
+        meta["cores_per_socket"] = cpu_dict.get("Core(s) per socket", "Unknown")
+        meta["threads_per_core"] = cpu_dict.get("Thread(s) per core", "Unknown")
+        if numa_topo:
+            meta["numa_topology"] = numa_topo
     except Exception:
         pass
+
+    # Storage info for ksrc
+    try:
+        fm = subprocess.run(
+            ["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", ksrc],
+            capture_output=True, text=True,
+        )
+        if fm.returncode == 0 and fm.stdout.strip():
+            parts = fm.stdout.strip().split()
+            if len(parts) >= 2:
+                meta["storage_fstype"] = parts[1]
+        lb = subprocess.run(
+            ["lsblk", "-d", "-n", "-o", "MODEL,TRAN,ROTA"],
+            capture_output=True, text=True,
+        )
+        if lb.returncode == 0 and lb.stdout.strip():
+            models = [" ".join(ln.split()) for ln in lb.stdout.splitlines() if ln.strip()]
+            if models:
+                meta["storage_device"] = models[0]
+    except Exception:
+        pass
+
+    # Corpus provenance metadata (computed in a child process to avoid
+    # inflating the harness parent RSS inherited by wait4 ru_maxrss).
+    corpus_meta: Dict[str, Any] = {}
+    try:
+        helper = (
+            "import json, os, subprocess, sys; k = sys.argv[1]; "
+            "r = subprocess.run(['git', 'ls-files', '-z'], cwd=k, capture_output=True, check=True); "
+            "fs = [p for p in r.stdout.split(b'\\0') if p]; "
+            "kb = k.encode('utf-8'); tot = 0; ge = 0\n"
+            "for rel in fs:\n"
+            "  try:\n"
+            "    sz = os.path.getsize(os.path.join(kb, rel)); tot += sz; ge += (sz >= 2097152)\n"
+            "  except OSError:\n"
+            "    pass\n"
+            "print(json.dumps({'tree_files': len(fs), 'tree_bytes': tot, 'tree_files_ge_2mib': ge}))"
+        )
+        cres = subprocess.run(
+            [sys.executable, "-c", helper, ksrc],
+            capture_output=True, text=True, check=True,
+        )
+        corpus_meta.update(json.loads(cres.stdout.strip()))
+    except Exception:
+        pass
+    try:
+        du = subprocess.run(
+            ["du", "-sb", os.path.join(ksrc, ".git")],
+            capture_output=True, text=True,
+        )
+        if du.returncode == 0 and du.stdout.strip():
+            corpus_meta["git_dir_bytes"] = int(du.stdout.split()[0])
+    except Exception:
+        pass
+    for fname, key in (
+        ("linux-all.c", "big_bytes"),
+        ("big-24M.h", "big_header_bytes"),
+        ("files.z", "files_z_bytes"),
+    ):
+        fpath = os.path.join(kbench_dir, fname)
+        if os.path.exists(fpath):
+            corpus_meta[key] = os.path.getsize(fpath)
+    if corpus_meta:
+        meta["corpus"] = corpus_meta
 
     # Memory info
     try:
@@ -531,6 +608,8 @@ def capture_env_metadata(
             t_info["version_line"] = v_line.strip()
         except Exception:
             t_info["version"] = "unknown"
+        if build_flags and tool_name in build_flags and build_flags[tool_name]:
+            t_info["build_flags"] = build_flags[tool_name]
         tools_meta[tool_name] = t_info
     meta["tools"] = tools_meta
 
@@ -565,9 +644,15 @@ def run_process_timed(
     in_fp = None
     pipe_proc = None
 
+    iso_home = os.path.join(os.path.dirname(tmp_out), "empty_home")
+    os.makedirs(iso_home, exist_ok=True)
     full_env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "HOME": iso_home,
+        "RIPGREP_CONFIG_PATH": "",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GREP_OPTIONS": "",
     }
     full_env.update(env)
 
@@ -781,11 +866,15 @@ def main():
     parser.add_argument("--bin-U0", default=shutil.which("ugrep") or "/usr/bin/ugrep", help="Path to U0 ugrep binary")
     parser.add_argument("--bin-G2", default="/usr/bin/grep", help="Path to G2 distro grep binary")
     parser.add_argument("--bin-X1", default="/usr/bin/git", help="Path to X1 git binary")
+    parser.add_argument("--build-flags-G0", default="", help="Build description/flags recorded for G0 in env.json")
+    parser.add_argument("--build-flags-G1", default="", help="Build description/flags recorded for G1 in env.json")
+    parser.add_argument("--build-flags-R0", default="", help="Build description/flags recorded for R0 in env.json")
+    parser.add_argument("--build-flags-U0", default="", help="Build description/flags recorded for U0 in env.json")
     parser.add_argument("--categories", default="", help="Comma-separated categories to run (e.g. T,B,M,L,X,U,P)")
     parser.add_argument("--scenarios", default="", help="Comma-separated scenario IDs to run (e.g. T-01,T-03)")
     parser.add_argument("--core-only", action="store_true", help="Run only core (★) scenarios")
     parser.add_argument("--locales", default="en_US.UTF-8,C", help="Comma-separated locales (e.g. en_US.UTF-8,C)")
-    parser.add_argument("--threads-sweep", default="1,2,4,8,12,16,24,32,48,64", help="Thread counts for sweep scenarios")
+    parser.add_argument("--threads-sweep", default="1,2,4,8,12,16,24,32,48,64,72,96,128", help="Thread counts for sweep scenarios")
     parser.add_argument("--rounds", type=int, default=None, help="Number of measured rounds per scenario")
     parser.add_argument("--warmups", type=int, default=None, help="Number of warmup rounds per scenario")
     parser.add_argument("--timeout", type=int, default=600, help="Per-run timeout in seconds")
@@ -865,8 +954,38 @@ def main():
     tmp_scratch = "/dev/shm/kbench_out"
     os.makedirs(tmp_scratch, exist_ok=True)
 
-    # Save scrubbed env.json
-    env_meta = capture_env_metadata(args.ksrc, args.kbench_dir, repo_dir, binaries, affinity_cpus, args.note)
+    # Configure rounds & warmups
+    if args.dry_run:
+        warmup_count = 0
+        measured_rounds = 1
+    elif args.quick:
+        warmup_count = 1 if args.warmups is None else args.warmups
+        measured_rounds = 3 if args.rounds is None else args.rounds
+    else:
+        warmup_count = 2 if args.warmups is None else args.warmups
+        measured_rounds = 5 if args.rounds is None else args.rounds
+
+    build_flags_map = {
+        "G0": args.build_flags_G0,
+        "G1": args.build_flags_G1,
+        "R0": args.build_flags_R0,
+        "U0": args.build_flags_U0,
+    }
+    rounds_policy = {
+        "warmups": warmup_count,
+        "measured_rounds": measured_rounds,
+        "cold_rounds": args.cold_rounds,
+        "sweep_warmups": args.sweep_warmups,
+        "sweep_rounds": args.sweep_rounds,
+    }
+
+    # Save scrubbed env.json (only active tools so unused system binaries
+    # never leak unrelated versions into metadata)
+    active_binaries = {t: binaries[t] for t in tools if t in binaries}
+    env_meta = capture_env_metadata(
+        args.ksrc, args.kbench_dir, repo_dir, active_binaries, affinity_cpus, args.note,
+        build_flags=build_flags_map, rounds_policy=rounds_policy,
+    )
     env_json_path = os.path.join(out_dir, "env.json")
     with open(env_json_path, "w", encoding="utf-8") as f:
         json.dump(env_meta, f, indent=2)
@@ -897,17 +1016,6 @@ def main():
 
     # Sort scenarios so category P runs last
     selected_scenarios.sort(key=lambda s: (1 if s.category == "P" else 0, s.sid))
-
-    # Configure rounds & warmups
-    if args.dry_run:
-        warmup_count = 0
-        measured_rounds = 1
-    elif args.quick:
-        warmup_count = 1 if args.warmups is None else args.warmups
-        measured_rounds = 3 if args.rounds is None else args.rounds
-    else:
-        warmup_count = 2 if args.warmups is None else args.warmups
-        measured_rounds = 5 if args.rounds is None else args.rounds
 
     locales = [loc.strip() for loc in args.locales.split(",") if loc.strip()]
     primary_locale = locales[0] if locales else "en_US.UTF-8"
@@ -1222,9 +1330,22 @@ def main():
                 for tool in tools_rotated:
                     gate_passed, gate_wait = check_idle_gate(args.idle_gate, affinity_cpus)
 
-                    # Evict page cache before every run
+                    # Evict page cache before every run and verify residency
                     evict_paths(evict_target)
-                    check_fincore_sample(evict_target, sample_size=200, threshold=0.02)
+                    evict_ok, _, _, res_ratio = check_fincore_sample(
+                        evict_target, sample_size=200, threshold=0.02
+                    )
+                    if not evict_ok:
+                        evict_paths(evict_target)
+                        evict_ok, _, _, res_ratio = check_fincore_sample(
+                            evict_target, sample_size=200, threshold=0.02
+                        )
+                        if not evict_ok:
+                            print(
+                                f"  WARNING: {scenario.sid} {tool} r{r} resident ratio "
+                                f"{res_ratio*100:.2f}% > 2.0% after retry",
+                                file=sys.stderr,
+                            )
 
                     rec = execute_run(
                         scenario=scenario,
@@ -1235,7 +1356,7 @@ def main():
                         patterns_dir=args.patterns_dir,
                         repo_dir=repo_dir,
                         locale=primary_locale,
-                        threads=None,
+                        threads=run_threads(tool),
                         round_idx=r,
                         is_warmup=False,
                         tmp_dir=tmp_scratch,
@@ -1277,11 +1398,12 @@ def main():
             g1_shas = {}
 
             for th in sweep_threads:
-                for s_tool in sweep_tools:
-                    gate_passed, gate_wait = check_idle_gate(args.idle_gate, affinity_cpus)
+                gate_passed, gate_wait = check_idle_gate(args.idle_gate, affinity_cpus)
 
-                    # Warmups for this thread point
-                    for w in range(args.sweep_warmups):
+                # Interleaved warmups for this thread point
+                for w in range(args.sweep_warmups):
+                    tools_rot = sweep_tools[w % len(sweep_tools):] + sweep_tools[:w % len(sweep_tools)]
+                    for s_tool in tools_rot:
                         rec = execute_run(
                             scenario=scenario,
                             tool=s_tool,
@@ -1303,9 +1425,11 @@ def main():
                             jsonl_fp.write(json.dumps(rec) + "\n")
                             jsonl_fp.flush()
 
-                    # Measured rounds for this thread point
-                    measured_ms = []
-                    for r in range(args.sweep_rounds):
+                # Interleaved measured rounds for this thread point
+                measured_by_tool: Dict[str, List[float]] = {t: [] for t in sweep_tools}
+                for r in range(args.sweep_rounds):
+                    tools_rot = sweep_tools[r % len(sweep_tools):] + sweep_tools[:r % len(sweep_tools)]
+                    for s_tool in tools_rot:
                         rec = execute_run(
                             scenario=scenario,
                             tool=s_tool,
@@ -1326,10 +1450,12 @@ def main():
                         if rec:
                             jsonl_fp.write(json.dumps(rec) + "\n")
                             jsonl_fp.flush()
-                            measured_ms.append(rec["wall_ms"])
+                            measured_by_tool[s_tool].append(rec["wall_ms"])
                             if s_tool == "G1":
                                 g1_shas.setdefault(th, []).append(rec["stdout_sha256"])
 
+                for s_tool in sweep_tools:
+                    measured_ms = measured_by_tool[s_tool]
                     if measured_ms:
                         med = sorted(measured_ms)[len(measured_ms) // 2]
                         print(f"    {s_tool:2s} (threads={th:3d}): median {med:7.1f} ms | min {min(measured_ms):7.1f} ms | max {max(measured_ms):7.1f} ms")

@@ -13,7 +13,9 @@ Verifies eviction using `fincore -J -b` on a random sample of files.
 """
 
 import argparse
+import ctypes
 import json
+import mmap
 import os
 import random
 import subprocess
@@ -35,8 +37,12 @@ def collect_files(paths):
 
 
 def evict_file(filepath):
+    noatime = getattr(os, "O_NOATIME", 0)
     try:
-        fd = os.open(filepath, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        try:
+            fd = os.open(filepath, os.O_RDONLY | noatime)
+        except PermissionError:
+            fd = os.open(filepath, os.O_RDONLY)
         try:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
@@ -57,6 +63,47 @@ def evict_paths(paths):
     return evicted, len(files)
 
 
+def _check_mincore_sample(sample, threshold=0.01):
+    """Fallback page-cache residency check using Linux mincore(2)."""
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.mmap.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_longlong,
+    ]
+    libc.mmap.restype = ctypes.c_void_p
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.munmap.restype = ctypes.c_int
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.mincore.restype = ctypes.c_int
+    pagesize = mmap.PAGESIZE
+    map_failed = ctypes.c_void_p(-1).value
+    total_res = 0
+    total_size = 0
+    for path in sample:
+        try:
+            st = os.stat(path)
+            size = st.st_size
+            if size == 0:
+                continue
+            total_size += size
+            with open(path, "rb") as fp:
+                addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_PRIVATE, fp.fileno(), 0)
+                if addr is None or addr == map_failed:
+                    continue
+                try:
+                    n_pages = (size + pagesize - 1) // pagesize
+                    vec = ctypes.create_string_buffer(n_pages)
+                    if libc.mincore(ctypes.c_void_p(addr), size, vec) == 0:
+                        res_pages = sum(1 for b in vec.raw if b & 1)
+                        total_res += min(size, res_pages * pagesize)
+                finally:
+                    libc.munmap(ctypes.c_void_p(addr), size)
+        except OSError:
+            continue
+    ratio = (total_res / total_size) if total_size > 0 else 0.0
+    return (ratio <= threshold), total_res, total_size, ratio
+
+
 def check_fincore_sample(paths, sample_size=200, threshold=0.01):
     files = collect_files(paths)
     if not files:
@@ -74,9 +121,12 @@ def check_fincore_sample(paths, sample_size=200, threshold=0.01):
         total_size = sum(item.get("size", 0) for item in items)
         ratio = (total_res / total_size) if total_size > 0 else 0.0
         return (ratio <= threshold), total_res, total_size, ratio
-    except Exception as e:
-        print(f"Warning: fincore check failed: {e}", file=sys.stderr)
-        return True, 0, 0, 0.0
+    except Exception:
+        try:
+            return _check_mincore_sample(sample, threshold=threshold)
+        except Exception as e:
+            print(f"Warning: page-cache residency check failed: {e}", file=sys.stderr)
+            return False, 0, 0, 1.0
 
 
 def main():

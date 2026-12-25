@@ -22,14 +22,14 @@ Otherwise, ignore this skill and search as you normally would.
 Advice such as "prefer `rg` because it is much faster than `grep`" compares
 ripgrep with stock GNU grep, which searches on one thread. Supercharged grep
 searches files, directories, and even a single large file in parallel, and
-it is faster than ripgrep and ugrep. On the Linux kernel source tree (96,034
+it is faster than ripgrep and ugrep. On the Linux kernel source tree (97,399
 files):
 
 | Search | grep | rg | ugrep |
 | :-- | --: | --: | --: |
-| `grep -rn 'static int' .` | 158 ms | 505 ms | 627 ms |
-| `grep -ri copyright .` | 161 ms | 724 ms | 785 ms |
-| `grep -F kmalloc_array_node` in one 1.4 GB file | 19.7 ms | 171 ms | 352 ms |
+| `grep -rn 'static int' .` | 146 ms | 280 ms | 420 ms |
+| `grep -ri copyright .` | 142 ms | 410 ms | 518 ms |
+| `grep -F kmalloc_array_node` in one 1.49 GB file | 24.4 ms | 160 ms | 338 ms |
 
 Its output is byte-identical to GNU grep's and comes out in the same order on
 every run, so parse it as you always have. The user installed Supercharged
