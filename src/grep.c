@@ -2285,6 +2285,8 @@ grepbuf (char *beg, char const *lim)
 
 static void walk_maybe_recruit (void);
 static bool walk_bin_scan (char const *map, size_t size, size_t scan_offset);
+static bool grep_mmap_serial (int fd, struct stat *st, bool *ineof,
+                              intmax_t *count_out);
 
 /* Record that a quiet match in the current file satisfied the search,
    exiting immediately when unbuffered -q is active.  */
@@ -2856,7 +2858,11 @@ grepdesc (int desc, bool command_line)
       goto closeout;
     }
 
-  count = grep (desc, &st, &ineof);
+  if (__builtin_expect (configured_threads <= 1, 0)
+      && grep_mmap_serial (desc, &st, &ineof, &count))
+    ;
+  else
+    count = grep (desc, &st, &ineof);
  post_grep:
   if (__builtin_expect (tls_fatal_msg != nullptr, 0))
     goto closeout;

@@ -33,6 +33,7 @@ struct shared_dfa_kwset
   char must2[64];
   idx_t must2_len;
   bool begline;
+  bool kwset_has_eol;
   atomic_ptrdiff_t refs;
   char *pattern;
   idx_t size;
@@ -74,6 +75,7 @@ struct dfa_comp
   idx_t kwset_exact_matches;
 
   bool begline;
+  bool kwset_has_eol;
 };
 
 _Thread_local bool suppress_dfawarn;
@@ -118,6 +120,8 @@ kwsmusts_multi (struct dfa_comp *dc, char const *raw_pat, idx_t raw_size,
         GREP_TEST_PREFILTER ("dfa-kws", branches[i].lit,
                              branches[i].len, "exact=1");
         kwsincr (dc->kwset, branches[i].lit, branches[i].len);
+        if (memchr (branches[i].lit, eolbyte, branches[i].len) != nullptr)
+          dc->kwset_has_eol = true;
         dc->kwset_exact_matches++;
       }
 
@@ -128,6 +132,8 @@ kwsmusts_multi (struct dfa_comp *dc, char const *raw_pat, idx_t raw_size,
         GREP_TEST_PREFILTER ("dfa-kws", branches[i].lit,
                              branches[i].len, "exact=0");
         kwsincr (dc->kwset, branches[i].lit, branches[i].len);
+        if (memchr (branches[i].lit, eolbyte, branches[i].len) != nullptr)
+          dc->kwset_has_eol = true;
       }
 
   kwsprep (dc->kwset);
@@ -173,6 +179,9 @@ kwsmusts (struct dfa_comp *dc, char const *raw_pat, idx_t raw_size,
       if (dm->endline)
         mp[old_len] = eolbyte;
       GREP_TEST_PREFILTER ("dfa-kws", must, new_len, "exact=1");
+      if (dm->begline || dm->endline
+          || memchr (must, eolbyte, new_len) != nullptr)
+        dc->kwset_has_eol = true;
       kwsincr (dc->kwset, must, new_len);
       free (must);
     }
@@ -182,7 +191,10 @@ kwsmusts (struct dfa_comp *dc, char const *raw_pat, idx_t raw_size,
          search space, but we'll still have to use the regexp matcher.  */
       GREP_TEST_PREFILTER ("dfa-kws", dm->must, (idx_t) strlen (dm->must),
                            "exact=0");
-      kwsincr (dc->kwset, dm->must, strlen (dm->must));
+      idx_t must_len = strlen (dm->must);
+      if (memchr (dm->must, eolbyte, must_len) != nullptr)
+        dc->kwset_has_eol = true;
+      kwsincr (dc->kwset, dm->must, must_len);
       if (!match_icase && (!localeinfo.multibyte || localeinfo.using_utf8))
         dc->must2_len
           = prefilter_secondary_must (raw_pat, raw_size, syntax_bits,
@@ -461,6 +473,7 @@ setup_shared_dfa_and_kwset (struct dfa_comp *dc, char const *pattern,
       dc->kwset = sk->kwset;
       dc->kwset_exact_matches = sk->kwset_exact_matches;
       dc->begline = sk->begline;
+      dc->kwset_has_eol = sk->kwset_has_eol;
       dc->must2_len = sk->must2_len;
       if (sk->must2_len)
         memcpy (dc->must2, sk->must2, sk->must2_len);
@@ -492,6 +505,7 @@ setup_shared_dfa_and_kwset (struct dfa_comp *dc, char const *pattern,
       sk->kwset = dc->kwset;
       sk->kwset_exact_matches = dc->kwset_exact_matches;
       sk->begline = dc->begline;
+      sk->kwset_has_eol = dc->kwset_has_eol;
       sk->must2_len = dc->must2_len;
       if (dc->must2_len)
         memcpy (sk->must2, dc->must2, dc->must2_len);
@@ -802,6 +816,16 @@ EGexecute (void *vdc, char const *buf, idx_t size, idx_t *match_size,
          die as if we've run out of memory.  */
       if (TYPE_MAXIMUM (regoff_t) < end - beg - 1)
         xalloc_die ();
+
+      if (start_ptr && start_ptr > buf && start_ptr < buflim - 1
+          && dc->kwset && !dc->kwset_has_eol
+          && !match_words && !match_lines)
+        {
+          struct kwsmatch kwsm;
+          if (kwsexec (dc->kwset, start_ptr, (buflim - 1) - start_ptr,
+                       &kwsm, false) < 0)
+            return -1;
+        }
 
       /* Run the possible match through Regex.  */
       best_match = end;

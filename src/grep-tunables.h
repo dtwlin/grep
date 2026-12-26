@@ -85,7 +85,7 @@ enum { RETAINED_MMAP_MIN = GREP_RETAINED_MMAP_MIN };
    check for null bytes reads each piece while the search has left it in
    cache.  */
 #ifndef GREP_CHUNK_PIECE
-# define GREP_CHUNK_PIECE (128 * 1024)    /* grep-shrunk: 4 KiB */
+# define GREP_CHUNK_PIECE (32 * 1024)     /* grep-shrunk: 4 KiB */
 #endif
 enum { CHUNK_PIECE = GREP_CHUNK_PIECE };
 

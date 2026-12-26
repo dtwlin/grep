@@ -22,7 +22,12 @@
 #include "grep-test-hooks.h"
 #include "regex-lex.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdckdint.h>
+#if defined __AVX2__
+# include <immintrin.h>
+#endif
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
@@ -49,6 +54,21 @@
 # define MATCH_INVALID_UTF 0
 #endif
 
+/* Lazily compiled non-UTF/non-UCP secondary code for proven ASCII-safe
+   patterns in UTF-8 locales, shared read-only across Pclone instances.  */
+struct pcre_ascii_cache
+{
+  pthread_mutex_t mu;
+  atomic_int state; /* 0 = uninit, 1 = ready, -1 = unavailable */
+  pcre2_general_context *gcontext;
+  pcre2_code *cre;
+  bool jit_ok;
+  char *pattern;
+  idx_t size;
+  int flags;
+  uint32_t extra_options;
+};
+
 struct pcre_comp
 {
   /* General context for PCRE operations.  */
@@ -56,6 +76,10 @@ struct pcre_comp
 
   /* Compiled internal form of a Perl regular expression.  */
   pcre2_code *cre;
+
+  /* Optional lazy ASCII-only secondary matcher and per-thread match data.  */
+  struct pcre_ascii_cache *ascii;
+  pcre2_match_data *data_ascii;
 
   /* Match context and data block.  */
   pcre2_match_context *mcontext;
@@ -103,8 +127,10 @@ Pprint_version (void)
    options OPTIONS.
    Return the (nonnegative) match count or a (negative) error number.  */
 static int
-jit_exec (struct pcre_comp *pc, char const *subject, idx_t search_bytes,
-          idx_t search_offset, int options)
+jit_exec_code (struct pcre_comp *pc, pcre2_code *code,
+               pcre2_match_data *data, bool use_jit_match,
+               char const *subject, idx_t search_bytes,
+               idx_t search_offset, int options)
 {
   while (true)
     {
@@ -114,8 +140,18 @@ jit_exec (struct pcre_comp *pc, char const *subject, idx_t search_bytes,
       int STACK_GROWTH_RATE = 8192;
       idx_t jitstack_max = MIN (IDX_MAX, SIZE_MAX - (STACK_GROWTH_RATE - 1));
 
-      int e = pcre2_match (pc->cre, (PCRE2_SPTR) subject, search_bytes,
-                           search_offset, options, pc->data, pc->mcontext);
+      int e;
+      if (use_jit_match)
+        {
+          e = pcre2_jit_match (code, (PCRE2_SPTR) subject, search_bytes,
+                               search_offset, options, data, pc->mcontext);
+          if (e == PCRE2_ERROR_JIT_BADOPTION)
+            e = pcre2_match (code, (PCRE2_SPTR) subject, search_bytes,
+                             search_offset, options, data, pc->mcontext);
+        }
+      else
+        e = pcre2_match (code, (PCRE2_SPTR) subject, search_bytes,
+                         search_offset, options, data, pc->mcontext);
       if (e == PCRE2_ERROR_JIT_STACKLIMIT
           && pc->jit_stack_size <= jitstack_max / 2)
         {
@@ -143,6 +179,144 @@ jit_exec (struct pcre_comp *pc, char const *subject, idx_t search_bytes,
       else
         return e;
     }
+}
+
+static int
+jit_exec (struct pcre_comp *pc, char const *subject, idx_t search_bytes,
+          idx_t search_offset, int options)
+{
+  return jit_exec_code (pc, pc->cre, pc->data, false, subject,
+                        search_bytes, search_offset, options);
+}
+
+/* Return true if RAW_PAT[0..SIZE) is guaranteed to have identical match
+   semantics on pure-ASCII subjects without PCRE2_UTF or PCRE2_UCP.  */
+static bool
+pcre_pattern_ascii_safe (char const *pat, idx_t size)
+{
+  for (idx_t i = 0; i < size; i++)
+    {
+      unsigned char c = pat[i];
+      if (0x80 <= c)
+        return false;
+      if (c == '\\')
+        {
+          if (i + 1 >= size)
+            return false;
+          unsigned char next = pat[++i];
+          if (0x80 <= next)
+            return false;
+          switch (next)
+            {
+            case 'p': case 'P': case 'X': case 'N':
+            case 'x': case 'o': case 'C': case 'R':
+            case 'Q': case 'E': case 'c': case 'g':
+            case 'k': case '0':
+              return false;
+            default:
+              if ('1' <= next && next <= '7' && i + 1 < size
+                  && '0' <= pat[i + 1] && pat[i + 1] <= '7')
+                return false;
+              break;
+            }
+        }
+      else if (c == '(' && i + 1 < size)
+        {
+          if (pat[i + 1] == '*')
+            return false;
+          if (pat[i + 1] == '?')
+            {
+              if (i + 2 < size
+                  && (pat[i + 2] == ':' || pat[i + 2] == '='
+                      || pat[i + 2] == '!'))
+                i += 2;
+              else if (i + 3 < size && pat[i + 2] == '<'
+                       && (pat[i + 3] == '=' || pat[i + 3] == '!'))
+                i += 3;
+              else
+                return false;
+            }
+        }
+    }
+  return true;
+}
+
+/* Return true if all N bytes of S have the high bit clear.  */
+static inline bool
+is_all_ascii (char const *s, idx_t n)
+{
+#if defined __AVX2__
+  while (n >= 32)
+    {
+      __m256i v = _mm256_loadu_si256 ((__m256i const *) (void const *) s);
+      if (_mm256_movemask_epi8 (v) != 0)
+        return false;
+      s += 32;
+      n -= 32;
+    }
+#endif
+  while (n >= 8)
+    {
+      uint64_t w;
+      memcpy (&w, s, sizeof w);
+      if (w & 0x8080808080808080ULL)
+        return false;
+      s += 8;
+      n -= 8;
+    }
+  for (idx_t i = 0; i < n; i++)
+    if (s[i] & 0x80)
+      return false;
+  return true;
+}
+
+/* Lazily compile and return the shared ASCII-only pcre2_code for AC.  */
+static pcre2_code *
+pcre_get_ascii_code (struct pcre_ascii_cache *ac, bool *jit_ok_out)
+{
+  int st = atomic_load_explicit (&ac->state, memory_order_acquire);
+  if (st != 0)
+    {
+      if (st > 0)
+        {
+          *jit_ok_out = ac->jit_ok;
+          return ac->cre;
+        }
+      return nullptr;
+    }
+
+  pthread_mutex_lock (&ac->mu);
+  st = atomic_load_explicit (&ac->state, memory_order_relaxed);
+  if (st == 0)
+    {
+      ac->gcontext = pcre2_general_context_create (private_malloc,
+                                                   private_free, nullptr);
+      pcre2_compile_context *cc = pcre2_compile_context_create (ac->gcontext);
+#ifdef PCRE2_EXTRA_MATCH_LINE
+      pcre2_set_compile_extra_options (cc, ac->extra_options);
+#endif
+      int ec = 0;
+      PCRE2_SIZE e = 0;
+      pcre2_code *cre = pcre2_compile ((PCRE2_SPTR) ac->pattern, ac->size,
+                                       ac->flags, &ec, &e, cc);
+      pcre2_compile_context_free (cc);
+      if (cre)
+        {
+          ac->jit_ok = (pcre2_jit_compile (cre, PCRE2_JIT_COMPLETE) == 0);
+          ac->cre = cre;
+          atomic_store_explicit (&ac->state, 1, memory_order_release);
+        }
+      else
+        atomic_store_explicit (&ac->state, -1, memory_order_release);
+      st = atomic_load_explicit (&ac->state, memory_order_relaxed);
+    }
+  pthread_mutex_unlock (&ac->mu);
+  if (st > 0)
+    {
+      *jit_ok_out = ac->jit_ok;
+      return ac->cre;
+    }
+  return nullptr;
 }
 
 #if MATCH_INVALID_UTF == 0
@@ -660,6 +834,22 @@ Pcompile (char *pattern, idx_t size, reg_syntax_t ignored, bool exact)
       die (EXIT_TROUBLE, 0, "%s", ep);
     }
 
+  pc->ascii = nullptr;
+  pc->data_ascii = nullptr;
+  if (localeinfo.using_utf8 && pcre_pattern_ascii_safe (raw_pat, raw_size))
+    {
+      struct pcre_ascii_cache *ac = xcalloc (1, sizeof *ac);
+      pthread_mutex_init (&ac->mu, nullptr);
+      atomic_init (&ac->state, 0);
+      ac->pattern = ximemdup (pattern, size);
+      ac->size = size;
+      ac->flags = flags & ~(PCRE2_UTF | MATCH_INVALID_UTF | PCRE2_UCP);
+#ifdef PCRE2_EXTRA_MATCH_LINE
+      ac->extra_options = extra_options & ~PCRE2_EXTRA_ASCII_BSD;
+#endif
+      pc->ascii = ac;
+    }
+
   free (re_storage);
   pcre2_compile_context_free (ccontext);
 
@@ -707,6 +897,8 @@ Pclone (void const *vcp)
 
   pc->gcontext = pcre2_general_context_create (private_malloc, private_free, nullptr);
   pc->cre = orig->cre;
+  pc->ascii = orig->ascii;
+  pc->data_ascii = nullptr;
   pc->empty_match[0] = orig->empty_match[0];
   pc->empty_match[1] = orig->empty_match[1];
 
@@ -737,6 +929,29 @@ pcre_match_line (struct pcre_comp *pc, PCRE2_SIZE *sub, char const *line_end,
   char const *subject = *subject_inout;
   bool bol = *bol_inout;
   int e = PCRE2_ERROR_NOMATCH;
+
+  if (pc->ascii && p < line_end
+      && is_all_ascii (subject, line_end - subject))
+    {
+      bool jit_ok = false;
+      pcre2_code *acre = pcre_get_ascii_code (pc->ascii, &jit_ok);
+      if (acre)
+        {
+          if (!pc->data_ascii)
+            pc->data_ascii
+              = pcre2_match_data_create_from_pattern (acre, pc->gcontext);
+          int options = bol ? 0 : PCRE2_NOTBOL;
+          e = jit_exec_code (pc, acre, pc->data_ascii, jit_ok, subject,
+                             line_end - subject, p - subject, options);
+          if (e > 0)
+            {
+              PCRE2_SIZE *asub = pcre2_get_ovector_pointer (pc->data_ascii);
+              sub[0] = asub[0];
+              sub[1] = asub[1];
+            }
+          return e;
+        }
+    }
 
   for (;;)
     {
@@ -911,6 +1126,8 @@ Pfree (void *vpc)
   struct pcre_comp *pc = vpc;
   if (pc->jit_stack)
     pcre2_jit_stack_free (pc->jit_stack);
+  if (pc->data_ascii)
+    pcre2_match_data_free (pc->data_ascii);
   if (pc->data)
     pcre2_match_data_free (pc->data);
   if (pc->mcontext)
@@ -919,6 +1136,16 @@ Pfree (void *vpc)
     pcre2_general_context_free (pc->gcontext);
   if (!pc->is_clone)
     {
+      if (pc->ascii)
+        {
+          if (pc->ascii->cre)
+            pcre2_code_free (pc->ascii->cre);
+          if (pc->ascii->gcontext)
+            pcre2_general_context_free (pc->ascii->gcontext);
+          free (pc->ascii->pattern);
+          pthread_mutex_destroy (&pc->ascii->mu);
+          free (pc->ascii);
+        }
       if (pc->cre)
         pcre2_code_free (pc->cre);
       if (pc->must_kwset)

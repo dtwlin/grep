@@ -149,6 +149,7 @@ struct kwset
   uint8_t simd_first_mask;
   uint8_t simd_last_val;
   uint8_t simd_last_mask;
+  idx_t simd_first_offset;
   idx_t simd_last_offset;
 
   /* Multi-pattern AVX2 Teddy nibble filter. */
@@ -922,19 +923,68 @@ kwsprep_bm_tables (kwset_t kwset)
 }
 
 #if defined __AVX2__
+/* Approximate byte-frequency rank for ASCII/C/English text (0 = rarest).
+   Non-ASCII bytes stay 0 so exotic case-fold bytes are still preferred.  */
+static uint8_t const simd_byte_rank[256] = {
+  [' '] = 255, ['\n'] = 240, ['\t'] = 235, ['e'] = 230, ['E'] = 230,
+  ['t'] = 220, ['T'] = 220, ['_'] = 215, ['a'] = 210, ['A'] = 210,
+  ['i'] = 205, ['I'] = 205, ['n'] = 200, ['N'] = 200, ['o'] = 195,
+  ['O'] = 195, ['s'] = 190, ['S'] = 190, ['r'] = 185, ['R'] = 185,
+  ['l'] = 175, ['L'] = 175, ['c'] = 170, ['C'] = 170, ['d'] = 165,
+  ['D'] = 165, ['u'] = 160, ['U'] = 160, ['p'] = 155, ['P'] = 155,
+  ['0'] = 150, ['m'] = 145, ['M'] = 145, ['f'] = 140, ['F'] = 140,
+  ['h'] = 135, ['H'] = 135, ['g'] = 130, ['G'] = 130, ['('] = 125,
+  [')'] = 125, [';'] = 120, [','] = 118, ['='] = 115, ['*'] = 112,
+  ['1'] = 110, ['2'] = 108, ['b'] = 105, ['B'] = 105, ['v'] = 100,
+  ['V'] = 100, ['k'] = 95,  ['K'] = 95,  ['w'] = 90,  ['W'] = 90,
+  ['y'] = 85,  ['Y'] = 85,  ['x'] = 80,  ['X'] = 80,  ['.'] = 78,
+  ['-'] = 76,  ['>'] = 74,  ['/'] = 72,  ['{'] = 70,  ['}'] = 70,
+  ['['] = 68,  [']'] = 68,  [':'] = 66,  ['3'] = 64,  ['4'] = 62,
+  ['5'] = 60,  ['6'] = 58,  ['7'] = 56,  ['8'] = 54,  ['9'] = 52,
+  ['j'] = 40,  ['J'] = 40,  ['q'] = 35,  ['Q'] = 35,  ['z'] = 30,
+  ['Z'] = 30,
+};
+
 static void
 kwsprep_simd_pair (kwset_t kwset)
 {
   idx_t len = kwset->mind;
-  uint8_t c0 = (uint8_t) kwset->target[0];
-  uint8_t c1 = (uint8_t) kwset->target[len - 1];
+  idx_t off0 = 0;
+  idx_t off1 = len - 1;
+  uint8_t r0 = simd_byte_rank[U (kwset->target[off0])];
+  uint8_t r1 = simd_byte_rank[U (kwset->target[off1])];
+  if (r1 < r0)
+    {
+      idx_t to = off0; off0 = off1; off1 = to;
+      uint8_t trk = r0; r0 = r1; r1 = trk;
+    }
+  for (idx_t i = 1; i + 1 < len; i++)
+    {
+      uint8_t ri = simd_byte_rank[U (kwset->target[i])];
+      if (ri < r0)
+        {
+          off1 = off0; r1 = r0;
+          off0 = i; r0 = ri;
+        }
+      else if (ri < r1)
+        {
+          off1 = i; r1 = ri;
+        }
+    }
+  if (off1 < off0)
+    {
+      idx_t to = off0; off0 = off1; off1 = to;
+    }
+  uint8_t c0 = (uint8_t) kwset->target[off0];
+  uint8_t c1 = (uint8_t) kwset->target[off1];
 
   if (compute_simd_byte_mask (kwset->trans, c0,
                               &kwset->simd_first_mask, &kwset->simd_first_val)
       && compute_simd_byte_mask (kwset->trans, c1,
                                  &kwset->simd_last_mask, &kwset->simd_last_val))
     {
-      kwset->simd_last_offset = len - 1;
+      kwset->simd_first_offset = off0;
+      kwset->simd_last_offset = off1;
       kwset->simd_pair_ready = true;
     }
 }
@@ -1244,7 +1294,7 @@ bmexec_trans (kwset_t kwset, char const *text, idx_t size)
     }
 
 #if defined __AVX2__
-  if (kwset->simd_pair_ready && size >= 64 + len)
+  if (kwset->simd_pair_ready && size - len >= 64)
     {
       __m256i f_mask = _mm256_set1_epi8 (kwset->simd_first_mask);
       __m256i f_val  = _mm256_set1_epi8 (kwset->simd_first_val);
@@ -1252,34 +1302,46 @@ bmexec_trans (kwset_t kwset, char const *text, idx_t size)
       __m256i l_val  = _mm256_set1_epi8 (kwset->simd_last_val);
 
       char const *p = text;
-      char const *ep_simd = text + size - (64 + len);
+      char const *ep_simd = text + (size - len) - 64;
       char const *target = kwset->target;
       char const *trans = kwset->trans;
+      idx_t first_off = kwset->simd_first_offset;
       idx_t last_off = kwset->simd_last_offset;
 
       while (p <= ep_simd)
         {
-          __m256i v_f0 = _mm256_loadu_si256 ((const __m256i *) (const void *) p);
-          __m256i v_l0 = _mm256_loadu_si256 ((const __m256i *) (const void *) (p + last_off));
-          __m256i eq_f0 = _mm256_cmpeq_epi8 (_mm256_and_si256 (v_f0, f_mask), f_val);
-          __m256i eq_l0 = _mm256_cmpeq_epi8 (_mm256_and_si256 (v_l0, l_mask), l_val);
-          uint32_t mask0 = (uint32_t) _mm256_movemask_epi8 (_mm256_and_si256 (eq_f0, eq_l0));
+          __m256i v_f0 = _mm256_loadu_si256 ((__m256i const *) (void const *)
+                                             (p + first_off));
+          __m256i v_l0 = _mm256_loadu_si256 ((__m256i const *) (void const *)
+                                             (p + last_off));
+          __m256i v_f1 = _mm256_loadu_si256 ((__m256i const *) (void const *)
+                                             (p + 32 + first_off));
+          __m256i v_l1 = _mm256_loadu_si256 ((__m256i const *) (void const *)
+                                             (p + 32 + last_off));
+          if (trans)
+            {
+              v_f0 = _mm256_and_si256 (v_f0, f_mask);
+              v_l0 = _mm256_and_si256 (v_l0, l_mask);
+              v_f1 = _mm256_and_si256 (v_f1, f_mask);
+              v_l1 = _mm256_and_si256 (v_l1, l_mask);
+            }
+          __m256i eq0 = _mm256_and_si256 (_mm256_cmpeq_epi8 (v_f0, f_val),
+                                          _mm256_cmpeq_epi8 (v_l0, l_val));
+          __m256i eq1 = _mm256_and_si256 (_mm256_cmpeq_epi8 (v_f1, f_val),
+                                          _mm256_cmpeq_epi8 (v_l1, l_val));
 
-          __m256i v_f1 = _mm256_loadu_si256 ((const __m256i *) (const void *) (p + 32));
-          __m256i v_l1 = _mm256_loadu_si256 ((const __m256i *) (const void *) (p + 32 + last_off));
-          __m256i eq_f1 = _mm256_cmpeq_epi8 (_mm256_and_si256 (v_f1, f_mask), f_val);
-          __m256i eq_l1 = _mm256_cmpeq_epi8 (_mm256_and_si256 (v_l1, l_mask), l_val);
-          uint32_t mask1 = (uint32_t) _mm256_movemask_epi8 (_mm256_and_si256 (eq_f1, eq_l1));
-
-          if (__builtin_expect ((mask0 | mask1) == 0, 1))
+          if (__builtin_expect (
+                _mm256_movemask_epi8 (_mm256_or_si256 (eq0, eq1)) == 0, 1))
             {
               p += 64;
               continue;
             }
 
+          uint32_t mask0 = (uint32_t) _mm256_movemask_epi8 (eq0);
           char const *cand = bm_verify_simd_mask (mask0, p, target, len, trans);
           if (cand)
             return cand - text;
+          uint32_t mask1 = (uint32_t) _mm256_movemask_epi8 (eq1);
           cand = bm_verify_simd_mask (mask1, p + 32, target, len, trans);
           if (cand)
             return cand - text;

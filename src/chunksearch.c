@@ -30,6 +30,36 @@ static struct retained_mmap_entry retained_mmaps[MAX_RETAINED_MMAPS];
 static size_t retained_mmaps_count = 0;
 static uint64_t retained_mmap_bytes = 0;
 
+/* Release MAP_ADDR[0..MAP_SIZE), retaining large mappings up to the
+   configured caps so exit does not pay kernel TLB teardown overhead.  */
+static void
+chunk_release_mmap (void *map_addr, size_t map_size, size_t mmap_size)
+{
+  if (!map_addr || map_addr == MAP_FAILED)
+    return;
+  if (mmap_size >= RETAINED_MMAP_MIN
+      && map_size <= RETAINED_MMAP_BYTES_MAX
+      && !rlimit_as_limited ())
+    {
+      while (retained_mmaps_count > 0
+             && (retained_mmaps_count >= MAX_RETAINED_MMAPS
+                 || (retained_mmap_bytes + map_size
+                     > RETAINED_MMAP_BYTES_MAX)))
+        {
+          retained_mmaps_count--;
+          munmap (retained_mmaps[retained_mmaps_count].addr,
+                  retained_mmaps[retained_mmaps_count].size);
+          retained_mmap_bytes -= retained_mmaps[retained_mmaps_count].size;
+        }
+      retained_mmaps[retained_mmaps_count].addr = map_addr;
+      retained_mmaps[retained_mmaps_count].size = map_size;
+      retained_mmaps_count++;
+      retained_mmap_bytes += map_size;
+    }
+  else
+    munmap (map_addr, map_size);
+}
+
 static void
 cleanup_chunk_file_state (void *arg)
 {
@@ -42,30 +72,7 @@ cleanup_chunk_file_state (void *arg)
   size_t map_size = (state->base_addr && state->base_addr != MAP_FAILED)
                     ? state->base_size : state->mmap_size;
 
-  if (map_addr && map_addr != MAP_FAILED)
-    {
-      if (state->mmap_size >= RETAINED_MMAP_MIN
-          && map_size <= RETAINED_MMAP_BYTES_MAX
-          && !rlimit_as_limited ())
-        {
-          while (retained_mmaps_count > 0
-                 && (retained_mmaps_count >= MAX_RETAINED_MMAPS
-                     || (retained_mmap_bytes + map_size
-                         > RETAINED_MMAP_BYTES_MAX)))
-            {
-              retained_mmaps_count--;
-              munmap (retained_mmaps[retained_mmaps_count].addr,
-                      retained_mmaps[retained_mmaps_count].size);
-              retained_mmap_bytes -= retained_mmaps[retained_mmaps_count].size;
-            }
-          retained_mmaps[retained_mmaps_count].addr = map_addr;
-          retained_mmaps[retained_mmaps_count].size = map_size;
-          retained_mmaps_count++;
-          retained_mmap_bytes += map_size;
-        }
-      else
-        munmap (map_addr, map_size);
-    }
+  chunk_release_mmap (map_addr, map_size, state->mmap_size);
 
   if (state->close_fd && state->file_desc >= 0)
     close (state->file_desc);
@@ -454,23 +461,20 @@ chunk_try_early_quiet_match (int fd, char const *fname, struct stat *st)
   filename = saved_filename;
 }
 
+static bool can_chunk_reg_file (struct stat const *st);
+
 /* Map FD into memory with one anonymous guard page before and after the
    file mapping so data[-1] and data[effective_size] can hold eolbyte
-   sentinels.  Return false (and fall back to sequential queueing) if
-   mmap fails or if the file contains NUL bytes.  */
+   sentinels.  Return false if mmap fails or the initial probe finds NULs.  */
 static bool
-chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
-                                struct stat *st, char **base_out,
-                                size_t *total_alloc_out, char **data_out,
-                                size_t *effective_size_out)
+chunk_map_fd_with_sentinels (int fd, char const *fname, struct stat *st,
+                             char **base_out, size_t *total_alloc_out,
+                             char **data_out, size_t *effective_size_out)
 {
   size_t ps = (size_t) pagesize;
   size_t align = MAX (ps, CHUNK_MAP_ALIGN);
   if ((uintmax_t) st->st_size > SIZE_MAX - align - 2 * ps)
-    {
-      chunked_fallback_enqueue (fd, close_fd, fname);
-      return false;
-    }
+    return false;
   size_t file_size = (size_t) st->st_size;
   size_t aligned_file_size = (file_size % ps == 0
                               ? file_size
@@ -484,10 +488,7 @@ chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
   char *base = mmap (NULL, reserve, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (base == MAP_FAILED)
-    {
-      chunked_fallback_enqueue (fd, close_fd, fname);
-      return false;
-    }
+    return false;
 #ifdef MADV_NOHUGEPAGE
   /* A guard page holds just one sentinel byte; writing it must not
      clear a whole huge page.  */
@@ -500,7 +501,6 @@ chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
       == MAP_FAILED)
     {
       munmap (base, reserve);
-      chunked_fallback_enqueue (fd, close_fd, fname);
       return false;
     }
 #ifdef MADV_HUGEPAGE
@@ -526,14 +526,14 @@ chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
   char const *saved_filename = filename;
   filename = fname;
   seek_failed = false;
+  size_t probe_len = MIN (file_size, (size_t) GOOD_READSIZE_MIN);
   bool has_nulls = (eolbyte && binary_files != TEXT_BINARY_FILES
-                    && (memchr (data, '\0', MIN (file_size, GOOD_READSIZE_MIN)) != nullptr
+                    && (memchr (data, '\0', probe_len) != nullptr
                         || file_must_have_nulls (0, fd, st)));
   filename = saved_filename;
   if (has_nulls)
     {
       munmap (base, total_alloc);
-      chunked_fallback_enqueue (fd, close_fd, fname);
       return false;
     }
 
@@ -546,6 +546,219 @@ chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
   *total_alloc_out = total_alloc;
   *data_out = data;
   *effective_size_out = effective_size;
+  return true;
+}
+
+static bool
+chunk_mmap_file_with_sentinels (int fd, bool close_fd, char const *fname,
+                                struct stat *st, char **base_out,
+                                size_t *total_alloc_out, char **data_out,
+                                size_t *effective_size_out)
+{
+  if (chunk_map_fd_with_sentinels (fd, fname, st, base_out, total_alloc_out,
+                                   data_out, effective_size_out))
+    return true;
+  chunked_fallback_enqueue (fd, close_fd, fname);
+  return false;
+}
+
+/* Flush buffered serial-mmap output in TLS_OUT to stdout, honoring any
+   deferred inter-file group separator, and disable buffering.  */
+static void
+serial_mmap_flush_buffered (void)
+{
+  buffering_enabled = false;
+  defer_fatal_errors = false;
+  if (need_group_separator (task_had_prtext, task_sep))
+    print_group_separator ();
+  if (tls_out.len > 0)
+    {
+      fwrite_errno (tls_out.data, 1, tls_out.len);
+      if (line_buffered)
+        fflush_errno ();
+      if (stdout_errno && task_had_prline)
+        die_write_error ();
+    }
+  if (task_had_prtext)
+    global_used = true;
+  membuf_reset (&tls_out);
+  membuf_reset (&tls_big);
+  task_had_prtext = false;
+  task_had_prline = false;
+  task_sep = false;
+}
+
+/* Single-threaded mmap scan for large regular files when RLIMIT_AS is
+   unlimited.  Returns false (leaving FD's offset and caller state intact)
+   to fall back to grep()'s read() loop on mmap failure or NUL/context
+   encoding-error boundaries.  */
+#if defined __GNUC__ || defined __clang__
+__attribute__ ((noinline))
+#endif
+static bool
+grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
+{
+  if (rlimit_as_limited () || exit_on_match || !can_chunk_reg_file (st)
+      || SAME_INODE (*st, out_stat)
+      || (fd == STDIN_FILENO && lseek (fd, 0, SEEK_CUR) != 0))
+    return false;
+
+  char *base = nullptr;
+  char *data = nullptr;
+  size_t total_alloc = 0;
+  size_t effective_size = 0;
+  if (!chunk_map_fd_with_sentinels (fd, input_filename (), st, &base,
+                                    &total_alloc, &data, &effective_size))
+    return false;
+
+  struct search_tls_state saved;
+  save_search_tls (&saved);
+  bool saved_global_used = global_used;
+  bool saved_buffering = buffering_enabled;
+  bool saved_defer = defer_fatal_errors;
+  off_t saved_bufoffset = bufoffset;
+
+  bufbeg = data;
+  buflim = data + effective_size;
+  lastnl = bufbeg;
+  lastout = nullptr;
+  totalcc = 0;
+  totalnl = 0;
+  outleft = max_count;
+  after_last_match = 0;
+  pending = 0;
+  skip_nuls = skip_empty_lines && !eolbyte;
+  encoding_error_output = false;
+  offset_width = compute_offset_width (st);
+  bufoffset = st->st_size;
+  seek_failed = false;
+
+  bool check_nul = (eolbyte && binary_files != TEXT_BINARY_FILES);
+  bool has_ctx = (0 <= out_before || 0 <= out_after);
+  bool buffered = (check_nul && !out_quiet);
+  bool used_buffer = buffered;
+  if (buffered)
+    {
+      buffering_enabled = true;
+      defer_fatal_errors = true;
+      file_used = false;
+      task_had_prtext = false;
+      task_had_prline = false;
+      task_sep = false;
+      task_quiet_exit = false;
+      tls_out = tls_big = (struct membuf) { .data = nullptr };
+      tls_fatal_msg = nullptr;
+    }
+
+  intmax_t nlines = 0;
+  bool search = true;
+  bool fallback = false;
+  for (char *p = bufbeg; p < buflim && (search || check_nul); )
+    {
+      char *q = buflim;
+      if (CHUNK_PIECE < buflim - p)
+        {
+          char *nl = memchr (p + CHUNK_PIECE, eolbyte,
+                             buflim - (p + CHUNK_PIECE));
+          if (nl)
+            q = nl + 1;
+        }
+
+      if (check_nul && memchr (p, '\0', q - p) != nullptr)
+        {
+          fallback = true;
+          break;
+        }
+
+      if (search)
+        {
+          nlines += grepbuf (p, q);
+          if (buffered && tls_fatal_msg != nullptr)
+            break;
+          if (out_line && !has_ctx && lastnl < q)
+            nlscan (q);
+          if (buffered && has_ctx && encoding_error_output)
+            {
+              fallback = true;
+              break;
+            }
+          if (nlines && done_on_match)
+            {
+              search = false;
+              if (binary_files != WITHOUT_MATCH_BINARY_FILES
+                  && !patterns_have_nul && skip_empty_lines)
+                check_nul = false;
+            }
+        }
+
+      p = q;
+      if (buffered && search && tls_out.len >= (16u << 20))
+        {
+          if (check_nul && memchr (p, '\0', buflim - p) != nullptr)
+            {
+              fallback = true;
+              break;
+            }
+          check_nul = false;
+          if (!has_ctx)
+            {
+              serial_mmap_flush_buffered ();
+              file_used = (file_used || saved.file_used);
+              buffered = false;
+            }
+        }
+    }
+
+  if (!fallback && (!buffered || tls_fatal_msg == nullptr) && pending)
+    {
+      prpending (buflim);
+      if (buffered && has_ctx && encoding_error_output)
+        fallback = true;
+    }
+
+  if (fallback)
+    {
+      if (used_buffer)
+        {
+          membuf_free (&tls_out);
+          membuf_free (&tls_big);
+          free (tls_fatal_msg);
+          tls_fatal_msg = nullptr;
+        }
+      restore_search_tls (&saved);
+      global_used = saved_global_used;
+      buffering_enabled = saved_buffering;
+      defer_fatal_errors = saved_defer;
+      bufoffset = saved_bufoffset;
+      munmap (base, total_alloc);
+      return false;
+    }
+
+  if (buffered)
+    serial_mmap_flush_buffered ();
+  if (used_buffer)
+    {
+      membuf_free (&tls_out);
+      membuf_free (&tls_big);
+      file_used = (file_used || saved.file_used);
+    }
+
+  if (tls_fatal_msg != nullptr)
+    {
+      char *msg = tls_fatal_msg;
+      tls_fatal_msg = nullptr;
+      fflush (stdout);
+      munmap (base, total_alloc);
+      die (EXIT_TROUBLE, 0, "%s", msg);
+    }
+
+  if (binary_files == BINARY_BINARY_FILES && !out_quiet
+      && encoding_error_output)
+    task_error (0, _("%s: binary file matches"), input_filename ());
+
+  chunk_release_mmap (base, total_alloc, effective_size);
+  *ineof = (fd != STDIN_FILENO);
+  *count_out = nlines;
   return true;
 }
 
