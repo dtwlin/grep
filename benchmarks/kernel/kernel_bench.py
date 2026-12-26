@@ -22,6 +22,7 @@ Outputs:
 """
 
 import argparse
+import ctypes
 import datetime
 import glob
 import hashlib
@@ -29,10 +30,12 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -350,6 +353,96 @@ def format_cpu_ranges(cpus: List[int]) -> str:
     else:
         ranges.append(f"{start}-{end}")
     return ",".join(ranges)
+
+
+def parse_cpulist(spec: str) -> List[int]:
+    """Parse a Linux cpulist string such as '0-17,36-53' into sorted CPUs."""
+    cpus = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f"Invalid CPU range: {part}")
+            cpus.update(range(lo, hi + 1))
+        else:
+            cpus.add(int(part))
+    return sorted(cpus)
+
+
+def read_numa_node_cpus(node: int) -> List[int]:
+    """Read online CPUs belonging to a Linux NUMA node."""
+    path = f"/sys/devices/system/node/node{node}/cpulist"
+    with open(path, "r", encoding="utf-8") as f:
+        return parse_cpulist(f.read().strip())
+
+
+def apply_numa_pinning(numa_node: str, cpus_spec: str) -> None:
+    """Apply optional CPU affinity and Linux memory policy to this process.
+
+    Setting affinity and set_mempolicy on the harness lets spawned benchmark
+    and pipe children inherit both across posix_spawn without preexec_fn fork
+    overhead or requiring numactl.
+    """
+    target_cpus: List[int] = []
+    mem_nodes: List[int] = []
+    mpol_mode: Optional[int] = None
+
+    if numa_node and numa_node != "none":
+        if numa_node == "interleave":
+            mpol_mode = 3  # MPOL_INTERLEAVE
+            for nd in sorted(glob.glob("/sys/devices/system/node/node[0-9]*")):
+                m = re.search(r"(\d+)$", os.path.basename(nd))
+                if m:
+                    mem_nodes.append(int(m.group(1)))
+        else:
+            mpol_mode = 2  # MPOL_BIND
+            for part in numa_node.split(","):
+                part = part.strip()
+                if part:
+                    mem_nodes.append(int(part))
+            for nd in mem_nodes:
+                target_cpus.extend(read_numa_node_cpus(nd))
+            target_cpus = sorted(set(target_cpus))
+
+    if cpus_spec:
+        target_cpus = parse_cpulist(cpus_spec)
+
+    if target_cpus:
+        os.sched_setaffinity(0, set(target_cpus))
+
+    if mpol_mode is not None and mem_nodes and sys.platform.startswith("linux"):
+        sys_nr = {"x86_64": 238, "aarch64": 237}.get(platform.machine())
+        if sys_nr is None:
+            print(
+                f"Warning: set_mempolicy unsupported on {platform.machine()}",
+                file=sys.stderr,
+            )
+            return
+        maxnode = max(mem_nodes) + 2
+        bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+        nwords = (maxnode + bits_per_long - 1) // bits_per_long
+        mask = (ctypes.c_ulong * nwords)()
+        for nd in mem_nodes:
+            mask[nd // bits_per_long] |= 1 << (nd % bits_per_long)
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        rc = libc.syscall(
+            ctypes.c_long(sys_nr),
+            ctypes.c_int(mpol_mode),
+            ctypes.byref(mask),
+            ctypes.c_ulong(maxnode),
+        )
+        if rc != 0:
+            err = ctypes.get_errno()
+            print(
+                f"Warning: set_mempolicy(mode={mpol_mode}, nodes={mem_nodes}) "
+                f"failed: {os.strerror(err)}",
+                file=sys.stderr,
+            )
 
 
 def detect_numa_node(affinity_cpus: List[int]) -> str:
@@ -686,26 +779,56 @@ def run_process_timed(
             if pipe_proc and pipe_proc.stdout:
                 pipe_proc.stdout.close()
 
-            start_wall = time.time()
             rusage = None
             exit_code = -1
 
-            while True:
-                pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
-                if pid != 0:
-                    exit_code = os.waitstatus_to_exitcode(status)
-                    rusage = ru
-                    break
+            pidfd = -1
+            if hasattr(os, "pidfd_open"):
+                try:
+                    pidfd = os.pidfd_open(proc.pid, 0)
+                except OSError:
+                    pidfd = -1
 
-                if time.time() - start_wall > timeout_sec:
-                    timed_out = True
-                    proc.kill()
-                    pid, status, ru = os.wait4(proc.pid, 0)
-                    exit_code = os.waitstatus_to_exitcode(status)
-                    rusage = ru
-                    break
-                time.sleep(0.001)
+            if pidfd >= 0:
+                try:
+                    poller = select.poll()
+                    poller.register(pidfd, select.POLLIN)
+                    events = poller.poll(int(timeout_sec * 1000))
+                    if not events:
+                        timed_out = True
+                        proc.kill()
+                finally:
+                    os.close(pidfd)
+                _, status, ru = os.wait4(proc.pid, 0)
+                exit_code = os.waitstatus_to_exitcode(status)
+                rusage = ru
+            else:
+                reap_lock = threading.Lock()
+                reaped = False
 
+                def _kill_on_timeout() -> None:
+                    nonlocal timed_out
+                    with reap_lock:
+                        if not reaped:
+                            timed_out = True
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+
+                timer = threading.Timer(timeout_sec, _kill_on_timeout)
+                timer.daemon = True
+                timer.start()
+                try:
+                    _, status, ru = os.wait4(proc.pid, 0)
+                finally:
+                    with reap_lock:
+                        reaped = True
+                    timer.cancel()
+                exit_code = os.waitstatus_to_exitcode(status)
+                rusage = ru
+
+            proc.returncode = exit_code
             t1 = time.perf_counter_ns()
 
         finally:
@@ -891,6 +1014,8 @@ def main():
     parser.add_argument("--cold-rounds", type=int, default=3, help="Number of cold cache measured rounds")
     parser.add_argument("--phase", choices=["all", "warm", "c", "cold", "sweep"], default="all", help="Which benchmark phase to run")
     parser.add_argument("--fixed-threads", type=int, default=None, help="Run phases 1 and 2 with this thread count for G1, R0, U0 and X1 instead of their defaults")
+    parser.add_argument("--numa-node", default="none", help="Pin CPUs and memory policy to NUMA node(s) (e.g. '0', '0,1', 'interleave', or 'none')")
+    parser.add_argument("--cpus", default="", help="Override CPU affinity with a cpulist (e.g. '0-17,36-53')")
     parser.add_argument("--out", default=None, help="Output directory for results")
     parser.add_argument("--resume", default=None, help="Resume from an existing results directory")
     args = parser.parse_args()
@@ -926,6 +1051,10 @@ def main():
         if not b or not os.path.exists(b):
             print(f"Error: Binary for {t} not found at {b}", file=sys.stderr)
             sys.exit(1)
+
+    # Apply optional NUMA pinning before detecting affinity and spawning children
+    if args.numa_node != "none" or args.cpus:
+        apply_numa_pinning(args.numa_node, args.cpus)
 
     # Detect affinity
     try:
