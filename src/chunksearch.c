@@ -598,7 +598,8 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
       || SAME_INODE (*st, out_stat)
       || (using_pcre_matcher ()
           && (out_invert || 0 <= out_before || 0 <= out_after))
-      || (fd == STDIN_FILENO && lseek (fd, 0, SEEK_CUR) != 0))
+      || (fd == STDIN_FILENO
+          && (list_files != LISTFILES_NONE || lseek (fd, 0, SEEK_CUR) != 0)))
     return false;
 
   char *base = nullptr;

@@ -95,8 +95,11 @@ enum { CHUNK_PIECE = GREP_CHUNK_PIECE };
 #ifndef GREP_CHUNK_MATCH_CAP
 # define GREP_CHUNK_MATCH_CAP 262144      /* grep-shrunk: 4096 */
 #endif
-enum { CHUNK_MATCH_CAP = GREP_CHUNK_MATCH_CAP };
-enum { CHUNK_MATCH_SERIAL_MAX = 4096 };
+enum
+{
+  CHUNK_MATCH_CAP = GREP_CHUNK_MATCH_CAP,
+  CHUNK_MATCH_SERIAL_MAX = 4096
+};
 static_assert (CHUNK_MATCH_SERIAL_MAX <= CHUNK_MATCH_CAP);
 
 /* The stream slicer reads standard input into buffers of

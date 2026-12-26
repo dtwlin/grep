@@ -1752,7 +1752,7 @@ count_lines_with_byte (char const *beg, char const *lim,
         _mm256_cmpeq_epi8 (v0, v_nl));
       uint32_t tg0 = (uint32_t) _mm256_movemask_epi8 (
         _mm256_cmpeq_epi8 (v0, v_tg));
-      uint64_t sum0 = (uint64_t) tg0 + (uint32_t) ~nl0 + carry;
+      uint64_t sum0 = (uint64_t) tg0 + (uint64_t) (~nl0) + carry;
       carry = sum0 >> 32;
       total += __builtin_popcount (nl0);
       matched += __builtin_popcount ((uint32_t) sum0 & nl0);
@@ -1761,7 +1761,7 @@ count_lines_with_byte (char const *beg, char const *lim,
         _mm256_cmpeq_epi8 (v1, v_nl));
       uint32_t tg1 = (uint32_t) _mm256_movemask_epi8 (
         _mm256_cmpeq_epi8 (v1, v_tg));
-      uint64_t sum1 = (uint64_t) tg1 + (uint32_t) ~nl1 + carry;
+      uint64_t sum1 = (uint64_t) tg1 + (uint64_t) (~nl1) + carry;
       carry = sum1 >> 32;
       total += __builtin_popcount (nl1);
       matched += __builtin_popcount ((uint32_t) sum1 & nl1);

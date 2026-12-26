@@ -536,6 +536,168 @@ test_pcre_match_line_utf8 (void)
   free (pat);
 }
 
+static void *
+ascii_clone_worker (void *arg)
+{
+  struct pcre_comp *clone = Pclone (arg);
+  char const line[] = "static struct task_struct *curr;\n";
+  char *raw = nullptr;
+  char *sbuf = make_search_buf (S (line), '\n', &raw);
+  for (int i = 0; i < 64; i++)
+    {
+      idx_t msize = 0;
+      ptrdiff_t off = Pexecute (clone, sbuf, (idx_t) sizeof line - 1,
+                                &msize, nullptr);
+      if (off != 0 || msize != (idx_t) sizeof line - 1)
+        {
+          free (raw);
+          Pfree (clone);
+          return (void *) 1;
+        }
+    }
+  free (raw);
+  Pfree (clone);
+  return nullptr;
+}
+
+static void
+test_ascii_secondary_matcher (void)
+{
+  static struct { char const *pat; bool ok; } const safe_cases[] = {
+    { "foo", true },
+    { "(?:a|b)", true },
+    { "(?<=\\bstruct\\s)\\w+(?=\\s*\\*)", true },
+    { "(?<!x)(?!y)z", true },
+    { "\\1", true },
+    { "[[:alpha:]]+", true },
+    { "a(b)", true },
+    { "\xc3\xa9", false },
+    { "\\\xc3\xa9", false },
+    { "\\", false },
+    { "\\p{L}", false },
+    { "\\P{N}", false },
+    { "\\X", false },
+    { "\\N{A}", false },
+    { "\\x80", false },
+    { "\\o{200}", false },
+    { "\\C", false },
+    { "\\R", false },
+    { "\\Qa\\E", false },
+    { "\\cA", false },
+    { "\\g1", false },
+    { "\\k<a>", false },
+    { "\\0", false },
+    { "\\200", false },
+    { "(*UTF)a", false },
+    { "(?i)a", false },
+    { "(?-i)a", false },
+    { "(?P<a>x)", false },
+    { "(?", false },
+    { "(?<", false },
+    { "(?<x)", false },
+  };
+  for (size_t i = 0; i < sizeof safe_cases / sizeof safe_cases[0]; i++)
+    {
+      bool got = pcre_pattern_ascii_safe (safe_cases[i].pat,
+                                          (idx_t) strlen (safe_cases[i].pat));
+      check_cond (safe_cases[i].pat, got == safe_cases[i].ok);
+    }
+
+  /* is_all_ascii across AVX2, SWAR, and scalar tail lengths.  */
+  for (idx_t len = 0; len <= 97; len++)
+    {
+      char *buf = malloc (len ? (size_t) len : 1);
+      if (!buf)
+        abort ();
+      memset (buf, 'a', (size_t) len);
+      check_cond ("is_all_ascii-clean", is_all_ascii (buf, len));
+      for (idx_t pos = 0; pos < len; pos++)
+        {
+          buf[pos] = (char) 0x80;
+          check_cond ("is_all_ascii-hi", !is_all_ascii (buf, len));
+          buf[pos] = 'a';
+        }
+      free (buf);
+    }
+
+  /* Lazy compilation, ASCII hit, non-ASCII fallback, and start_ptr.  */
+  {
+    char const pstr[] = "(?<=\\bstruct\\s)\\w+(?=\\s*\\*\\s*\\w+;)";
+    char *pat = make_pat (pstr, (idx_t) strlen (pstr));
+    struct pcre_comp *pc = Pcompile (pat, (idx_t) strlen (pstr), 0, false);
+    check_cond ("ascii-cache-present", pc->ascii != nullptr);
+    check_cond ("ascii-cache-lazy",
+                atomic_load (&pc->ascii->state) == 0);
+
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++)
+      check_cond ("ascii-clone-create",
+                  pthread_create (&th[i], nullptr,
+                                  ascii_clone_worker, pc) == 0);
+    for (int i = 0; i < 4; i++)
+      {
+        void *res = (void *) 1;
+        pthread_join (th[i], &res);
+        check_cond ("ascii-clone-ok", res == nullptr);
+      }
+    check_cond ("ascii-cache-ready",
+                atomic_load (&pc->ascii->state) == 1);
+
+    /* Non-ASCII prefix on the same line with start_ptr falls back cleanly.  */
+    char const mix[] = "caf\xc3\xa9 struct foo *bar;\n";
+    char *raw = nullptr;
+    char *sbuf = make_search_buf (mix, (idx_t) strlen (mix), '\n', &raw);
+    idx_t msize = 0;
+    ptrdiff_t off = Pexecute (pc, sbuf, (idx_t) strlen (mix), &msize,
+                              sbuf + 6);
+    check_cond ("ascii-mix-startptr", off == 13 && msize == 3);
+    free (raw);
+
+    /* Pure ASCII start_ptr hit + miss via cre_ascii.  */
+    char const asc[] = "x struct foo *bar;\n";
+    sbuf = make_search_buf (asc, (idx_t) strlen (asc), '\n', &raw);
+    off = Pexecute (pc, sbuf, (idx_t) strlen (asc), &msize, sbuf + 2);
+    check_cond ("ascii-pure-startptr-hit", off == 9 && msize == 3);
+    check_cond ("ascii-data-created", pc->data_ascii != nullptr);
+    off = Pexecute (pc, sbuf, (idx_t) strlen (asc), &msize, sbuf + 12);
+    check_cond ("ascii-pure-startptr-miss", off == -1);
+    free (raw);
+    Pfree (pc);
+    free (pat);
+  }
+
+  /* Case-insensitive ASCII + Unicode Kelvin sign (U+212A) & long s (U+017F). */
+  match_icase = true;
+  {
+    char *pat = make_pat (S ("k"));
+    struct pcre_comp *pc = Pcompile (pat, 1, 0, false);
+    check_cond ("ascii-icase-cache", pc->ascii != nullptr);
+    char const *lines[] = { "aKb\n", "a\xe2\x84\xaa" "b\n", "axb\n" };
+    bool exp[] = { true, true, false };
+    for (int i = 0; i < 3; i++)
+      {
+        char *raw = nullptr;
+        char *sbuf = make_search_buf (lines[i], (idx_t) strlen (lines[i]),
+                                      '\n', &raw);
+        idx_t msize = 0;
+        ptrdiff_t off = Pexecute (pc, sbuf, (idx_t) strlen (lines[i]),
+                                  &msize, nullptr);
+        check_cond ("ascii-icase-k", (off >= 0) == exp[i]);
+        free (raw);
+      }
+    Pfree (pc);
+    free (pat);
+  }
+  {
+    char *pat = make_pat (S ("\\p{L}+"));
+    struct pcre_comp *pc = Pcompile (pat, 6, 0, false);
+    check_cond ("ascii-unsafe-null", pc->ascii == nullptr);
+    Pfree (pc);
+    free (pat);
+  }
+  match_icase = false;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -551,6 +713,7 @@ main (int argc, char **argv)
       wordinit ();
       test_pclone_pexecute_and_jit_limits (true);
       test_pcre_match_line_utf8 ();
+      test_ascii_secondary_matcher ();
     }
   else
     {

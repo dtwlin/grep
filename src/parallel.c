@@ -1637,7 +1637,7 @@ producer_enqueue_errseen (void)
 
 /* Return the number of nodes in the binary-heap subtree rooted at ROOT
    among indices [0, TARGET).  */
-static int
+static int _GL_ATTRIBUTE_CONST
 pool_subtree_size (int root, int target)
 {
   if (root >= target)

@@ -191,7 +191,7 @@ jit_exec (struct pcre_comp *pc, char const *subject, idx_t search_bytes,
 
 /* Return true if RAW_PAT[0..SIZE) is guaranteed to have identical match
    semantics on pure-ASCII subjects without PCRE2_UTF or PCRE2_UCP.  */
-static bool
+static bool _GL_ATTRIBUTE_PURE
 pcre_pattern_ascii_safe (char const *pat, idx_t size)
 {
   for (idx_t i = 0; i < size; i++)

@@ -810,6 +810,71 @@ test_searchutils_mb_non_utf8 (void)
   free (raw);
 }
 
+static void
+test_start_ptr_kwset_tail (void)
+{
+  reg_syntax_t ere = RE_SYNTAX_EGREP;
+  {
+    char const pstr[] = "EXPORT_SYMBOL(_GPL)?\\([a-z_0-9]+\\)";
+    idx_t plen = (idx_t) strlen (pstr);
+    char *pat = make_pat (pstr, plen);
+    struct dfa_comp *dc = GEAcompile (pat, plen, ere, true);
+    check_cond ("tail-kwset-no-eol", !dc->kwset_has_eol);
+
+    /* Second compile hits dfa_kwset_cache and copies kwset_has_eol.  */
+    char *pat2 = make_pat (pstr, plen);
+    struct dfa_comp *dc2 = GEAcompile (pat2, plen, ere, true);
+    check_cond ("tail-kwset-cached", !dc2->kwset_has_eol);
+
+    char const l1[] = "EXPORT_SYMBOL(foo);\n";
+    char *raw = nullptr;
+    char *sbuf = make_search_buf (l1, (idx_t) strlen (l1), '\n', &raw);
+    idx_t msize = 0;
+    check_cond ("tail-reject",
+                EGexecute (dc, sbuf, (idx_t) strlen (l1), &msize,
+                           sbuf + 18) == -1);
+    check_cond ("tail-empty",
+                EGexecute (dc, sbuf, (idx_t) strlen (l1), &msize,
+                           sbuf + strlen (l1) - 1) == -1);
+    free (raw);
+
+    char const l2[] = "EXPORT_SYMBOL(a); EXPORT_SYMBOL(b);\n";
+    sbuf = make_search_buf (l2, (idx_t) strlen (l2), '\n', &raw);
+    ptrdiff_t off = EGexecute (dc2, sbuf, (idx_t) strlen (l2), &msize,
+                               sbuf + 16);
+    check_cond ("tail-second-hit", off == 18 && msize == 16);
+    free (raw);
+
+    free_dfa_comp (dc2);
+    free_dfa_comp (dc);
+    free (pat2);
+    free (pat);
+  }
+
+  /* Anchored exact must-literal sets kwset_has_eol and preserves cache.  */
+  {
+    char *pat = make_pat (S ("^anchor$"));
+    struct dfa_comp *dc = GEAcompile (pat, 8, ere, false);
+    check_cond ("tail-anchor-eol", dc->kwset_has_eol);
+    char *pat2 = make_pat (S ("^anchor$"));
+    struct dfa_comp *dc2 = GEAcompile (pat2, 8, ere, false);
+    check_cond ("tail-anchor-eol-cached", dc2->kwset_has_eol);
+    free_dfa_comp (dc2);
+    free_dfa_comp (dc);
+    free (pat2);
+    free (pat);
+  }
+
+  /* Multi-branch literal without EOL leaves kwset_has_eol false.  */
+  {
+    char *pat = make_pat (S ("alpha|beta"));
+    struct dfa_comp *dc = GEAcompile (pat, 10, ere, false);
+    check_cond ("tail-multi-no-eol", !dc->kwset_has_eol);
+    free_dfa_comp (dc);
+    free (pat);
+  }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -863,6 +928,7 @@ main (int argc, char **argv)
       test_narrow_status_and_kwsmusts ();
       test_regex_shrink_and_bref_multiline ();
       test_searchutils_c ();
+      test_start_ptr_kwset_tail ();
     }
 
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

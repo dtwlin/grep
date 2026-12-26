@@ -217,4 +217,63 @@ then
   fi
 fi
 
+# 6. Parallel cached-match -n formatting (4096..262144 matches, no Pass 2).
+GREP_THREADS=1 grep -n 'filler' in_2m > exp_n_dense || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -n 'filler' in_2m > "out_n_dense_$t" || fail=1
+  compare exp_n_dense "out_n_dense_$t" || fail=1
+done
+if test -x "$hooks"; then
+  rm -f dense_route.log
+  GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/dense_route.log" \
+    "$hooks" -n 'filler' in_2m > out_n_dense_hooks || fail=1
+  compare exp_n_dense out_n_dense_hooks || fail=1
+  awk -F '\t' '$1 == "chunk-lineno" { f = 1 } END { exit !f }' dense_route.log \
+    || { echo "FAIL: dense -n did not emit chunk-lineno" >&2; fail=1; }
+fi
+
+# 7. Single-byte -c / -v -c fast path parity (clean and with late NUL).
+for flags in "-c -F 5" "-v -c -F 5" "-a -v -c -F 5" "-I -v -c -F 5"; do
+  GREP_THREADS=1 grep $flags in_2m > exp_sb || fail=1
+  for t in 2 4 8; do
+    GREP_THREADS=$t grep $flags in_2m > out_sb || fail=1
+    compare exp_sb out_sb || fail=1
+  done
+done
+
+# 8. Serial T=1 mmap parity (early/late NUL, non-zero stdin offset, and
+#    multi-file -C1 group separator preservation).
+$PERL -e '
+  open my $f, "<", "in_2m" or die $!;
+  local $/; my $d = <$f>; close $f;
+  open my $e, ">", "ser_early_nul" or die $!;
+  binmode $e; print $e substr($d, 0, 4096) . "x\0y\n" . $d; close $e;
+  open my $l, ">", "ser_late_nul" or die $!;
+  binmode $l; print $l $d . "x\0y\nMATCH_TARGET_SPECIAL\n"; close $l;
+' || framework_failure_
+for f in in_2m ser_early_nul ser_late_nul; do
+  for flags in "-F MATCH_TARGET_SPECIAL" "-n -F MATCH_TARGET_SPECIAL" \
+               "-c -F MATCH_TARGET_SPECIAL" "-l -F MATCH_TARGET_SPECIAL" \
+               "-L -F MATCH_TARGET_SPECIAL" "-I -F MATCH_TARGET_SPECIAL" \
+               "-a -c -F MATCH_TARGET_SPECIAL" "-C1 -F MATCH_TARGET_SPECIAL" \
+               "-v -c -F 5"; do
+    GREP_THREADS=1 grep $flags "$f" > ser_1.out 2> ser_1.err; r1=$?
+    GREP_THREADS=4 grep $flags "$f" > ser_4.out 2> ser_4.err; r4=$?
+    test "$r1" -eq "$r4" && compare ser_1.out ser_4.out \
+      && compare ser_1.err ser_4.err \
+      || { echo "FAIL: serial mmap parity $flags $f" >&2; fail=1; }
+  done
+done
+# Non-zero seek offset on stdin must stay at that offset.
+(dd bs=200 count=1 >/dev/null 2>&1; GREP_THREADS=1 grep -c filler) \
+  < in_2m > off_1 || fail=1
+(dd bs=200 count=1 >/dev/null 2>&1; GREP_THREADS=4 grep -c filler) \
+  < in_2m > off_4 || fail=1
+compare off_1 off_4 || fail=1
+# Group separator between a preceding file and a serial-mmap file.
+printf 'MATCH_TARGET_SPECIAL\n' > ser_head || framework_failure_
+GREP_THREADS=1 grep -C1 -F MATCH_TARGET_SPECIAL ser_head in_2m > sep_1 || fail=1
+GREP_THREADS=4 grep -C1 -F MATCH_TARGET_SPECIAL ser_head in_2m > sep_4 || fail=1
+compare sep_1 sep_4 || fail=1
+
 Exit $fail

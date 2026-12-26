@@ -352,6 +352,23 @@ test_single_bm_and_simd_pair (void)
     }
 
   /* False positives in mask0 -> true match in mask0, mask1, and tail.  */
+  /* Rarest-2-byte selection cases: len 2 (r1 < r0), middle rarest, swap.  */
+  {
+    static char const *const rpats[] = {
+      "ze", "ez", "eeeeeZeeeeeQeeeee", "eQeZe", "kmalloc_array_node"
+    };
+    char rtxt[256];
+    for (size_t ri = 0; ri < sizeof rpats / sizeof rpats[0]; ri++)
+      {
+        idx_t rlen = (idx_t) strlen (rpats[ri]);
+        memset (rtxt, 'e', sizeof rtxt);
+        check_single_parity ("rare-miss", rpats[ri], rlen,
+                             rtxt, sizeof rtxt, nullptr);
+        memcpy (rtxt + 73, rpats[ri], (size_t) rlen);
+        check_single_parity ("rare-hit", rpats[ri], rlen,
+                             rtxt, sizeof rtxt, nullptr);
+      }
+  }
   char const fp_pat[] = "aXXXXb";
   idx_t const fp_len = 6;
   char fp_txt[160];
