@@ -1302,8 +1302,9 @@ walk_maybe_recruit (void)
     {
       struct timespec now;
       clock_gettime (CLOCK_MONOTONIC, &now);
-      long long limit = (exit_on_match
-                         ? WALK_QUIET_RECRUIT_NS : WALK_RECRUIT_NS);
+      long long limit = (IGNORE_DUPLICATE_BRANCH_WARNING
+                         (exit_on_match
+                          ? WALK_QUIET_RECRUIT_NS : WALK_RECRUIT_NS));
       if (limit <= ((now.tv_sec - walk_start.tv_sec) * 1000000000LL
                     + now.tv_nsec - walk_start.tv_nsec))
         walk_recruit (walk.gen);

@@ -827,8 +827,9 @@ chunk_run_mmap_scan_pass1 (struct chunk_file_state *state)
                                        sizeof *state->chunk_has_matches);
   state->chunk_matches = xcalloc (num_chunks, sizeof *state->chunk_matches);
   state->chunk_matches_len = num_chunks;
-  state->match_cap = (rlimit_as_limited ()
-                      ? CHUNK_MATCH_SERIAL_MAX : CHUNK_MATCH_CAP);
+  state->match_cap = (IGNORE_DUPLICATE_BRANCH_WARNING
+                      (rlimit_as_limited ()
+                       ? CHUNK_MATCH_SERIAL_MAX : CHUNK_MATCH_CAP));
   atomic_init (&state->match_total, 0);
   atomic_init (&state->match_overflow, false);
   state->use_cached_matches = false;

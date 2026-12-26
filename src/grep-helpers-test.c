@@ -1207,8 +1207,8 @@ test_utilities_c (void)
     uint32_t seed = 0x12345678u;
     for (idx_t len = 1; len <= 300; len += (len < 140 ? 1 : 7))
       {
-        char *buf = malloc ((size_t) len);
-        if (!buf)
+        char *tbuf = malloc ((size_t) len);
+        if (!tbuf)
           abort ();
         for (int mode = 0; mode < 4; mode++)
           {
@@ -1227,7 +1227,7 @@ test_utilities_c (void)
                   c = ';';
                 else
                   c = (i == 0 || i == 31 || i == 32 || i == 63) ? ';' : 'x';
-                buf[i] = c;
+                tbuf[i] = c;
                 if (c == '\n')
                   {
                     exp_tot++;
@@ -1237,16 +1237,16 @@ test_utilities_c (void)
                 else if (c == ';')
                   seen = true;
               }
-            buf[len - 1] = '\n';
+            tbuf[len - 1] = '\n';
             exp_tot++;
             exp_hit += seen;
             idx_t got_tot = 0;
-            idx_t got_hit = count_lines_with_byte (buf, buf + len, ';',
+            idx_t got_hit = count_lines_with_byte (tbuf, tbuf + len, ';',
                                                    &got_tot);
             CHECK (got_tot == exp_tot && got_hit == exp_hit,
                    "count_lines_with_byte len=%td mode=%d", len, mode);
           }
-        free (buf);
+        free (tbuf);
       }
   }
 
