@@ -400,6 +400,15 @@ fi
 # Trace lines from worker threads.
 pl_route walk-bin-scan - -r -q -F needle tree tree
 
+# GREP_THREADS=2 on pure-walk runs spawns 1 worker + active main (2 total),
+# and must still take walk-files, walk-dirs, and walk-bin-scan.
+PL_ROUTE_THREADS=2
+pl_route walk-files - -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 ops9 \
+  ops10 ops11 ops12 ops13 ops14 ops15 ops16
+pl_route walk-dirs - -r small tree
+pl_route walk-bin-scan - -r -q -F needle tree
+unset PL_ROUTE_THREADS
+
 # The log must not take over a closed standard input: grep must still
 # diagnose "-" exactly as GREP_THREADS=1 src/grep does.
 GREP_THREADS=1 grep -c 7 s1 s2 - > closed.exp 2>&1 0<&-

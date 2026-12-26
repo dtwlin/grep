@@ -1344,6 +1344,8 @@ skipped_file (char const *name, bool command_line, bool is_dir)
 /* Keep these in sync with the 'matchers' table.  */
 enum { E_MATCHER_INDEX = 1, F_MATCHER_INDEX = 2, G_MATCHER_INDEX = 0 };
 static int pool_target;
+static int configured_threads;
+static int walk_max_workers;
 
 static _Thread_local char *buffer;		/* Base of buffer. */
 static _Thread_local idx_t bufalloc;		/* Allocated buffer size, counting slop. */
@@ -2360,7 +2362,8 @@ grep_try_fast_binary_mmap (int fd, struct stat *st, idx_t residue,
 #elif defined POSIX_MADV_SEQUENTIAL
   posix_madvise ((void *) map, st->st_size, POSIX_MADV_SEQUENTIAL);
 #endif
-  if (walk_cur_task && st->st_size >= WALK_BIN_SCAN_MIN && pool_target > 1)
+  if (walk_cur_task && st->st_size >= WALK_BIN_SCAN_MIN
+      && configured_threads > 1)
     {
       GREP_TEST_ROUTE (WALK_BIN_SCAN, input_filename ());
       if (walk_bin_scan (map, st->st_size, scan_start))
@@ -3588,6 +3591,25 @@ classify_stdin_route (struct stat *st)
           ? STDIN_ROUTE_SLICE : STDIN_ROUTE_QUEUE);
 }
 
+/* Return true if FILES will be handled solely by the walker (where the
+   main thread participates, so only N - 1 pool workers are needed).  */
+static bool
+is_pure_walk_invocation (char *const *files, size_t nfiles, bool has_stdin)
+{
+  if (has_stdin)
+    return false;
+  if (directories != RECURSE_DIRECTORIES)
+    return nfiles >= 16;
+  for (char *const *f = files; *f; ++f)
+    {
+      struct stat st;
+      if (stat (*f, &st) != 0 || !S_ISDIR (st.st_mode)
+          || skipped_file (*f, true, true))
+        return false;
+    }
+  return true;
+}
+
 static void
 producer_run (char *const *files)
 {
@@ -3599,7 +3621,10 @@ producer_run (char *const *files)
         has_stdin = true;
       nfiles++;
     }
-  if (!has_stdin && nfiles >= 16 && pool_target > 1 && directories != RECURSE_DIRECTORIES)
+  if (is_pure_walk_invocation (files, nfiles, has_stdin))
+    pool_target = configured_threads - 1;
+  if (!has_stdin && nfiles >= 16 && configured_threads > 1
+      && directories != RECURSE_DIRECTORIES)
     {
       GREP_TEST_ROUTE (WALK_FILES, files[0]);
       walk_run_cmd_files (files, nfiles);
@@ -3614,7 +3639,7 @@ producer_run (char *const *files)
           if (pool_started)
             rob_wait_all_committed ();
           struct stat st;
-          switch (pool_target > 1 ? classify_stdin_route (&st)
+          switch (configured_threads > 1 ? classify_stdin_route (&st)
                   : STDIN_ROUTE_QUEUE)
             {
             case STDIN_ROUTE_CHUNK:
@@ -3654,7 +3679,7 @@ producer_run (char *const *files)
                   walk_run_dirs (f, f_end - f);
                   f = f_end - 1;
                 }
-              else if (pool_target > 1 && can_chunk_reg_file (&st))
+              else if (configured_threads > 1 && can_chunk_reg_file (&st))
                 {
                   GREP_TEST_ROUTE (FILE_CHUNK, *f);
                   chunked_grep_file (*f, &st);
@@ -4466,6 +4491,7 @@ main (int argc, char **argv)
   initial_done_on_match = done_on_match;
 
   int nthreads = compute_worker_threads (files);
+  configured_threads = nthreads;
 
   if (nthreads <= 1)
     {
@@ -4488,6 +4514,7 @@ main (int argc, char **argv)
   if (stdin_is_closed)
     fcntl (-1, F_DUPFD_CLOEXEC, 0);
   pool_target = nthreads;
+  walk_max_workers = nthreads - 1;
   producer_run (files);
   finish_worker_pool ();
 

@@ -1256,6 +1256,14 @@ walk_push_dir (struct walk_dir *d, int fd)
   return next;
 }
 
+/* Maximum pool workers to recruit so active threads stay <= N.  */
+static int
+walk_recruit_limit (void)
+{
+  int n = atomic_load (&pool_nthreads);
+  return MIN (n, walk_max_workers);
+}
+
 /* Ask the worker threads to join traversal number GEN.  */
 static void
 walk_recruit (unsigned int gen)
@@ -1264,14 +1272,14 @@ walk_recruit (unsigned int gen)
   ensure_pool ();
   GREP_TEST_DELAY ("walk_recruit");
   pthread_mutex_lock (&pool_mutex);
-  for (int i = 0; i < atomic_load (&pool_nthreads); i++)
+  for (int i = 0; i < walk_recruit_limit (); i++)
     {
       /* Wake a worker for each task now, not after the loop: if the
          queue fills up, only workers that take tasks make room.  */
-      while (q_count >= WORK_QUEUE_CAP && i < atomic_load (&pool_nthreads)
+      while (q_count >= WORK_QUEUE_CAP && i < walk_recruit_limit ()
              && !pool_terminate)
         pthread_cond_wait (&q_not_full_cv, &pool_mutex);
-      if (i >= atomic_load (&pool_nthreads) || pool_terminate)
+      if (i >= walk_recruit_limit () || pool_terminate)
         break;
       work_queue[q_tail] = (struct work_task) { .type = TASK_TYPE_WALK,
                                                 .seq = gen };
@@ -1609,7 +1617,7 @@ walk_pick (void)
   struct walk_task *r = walk.reads.n ? walk.reads.v[0] : nullptr;
   struct walk_task *f = walk.files.n ? walk.files.v[0] : nullptr;
   if (r && (!f || walk_task_before (r, f)
-            || (walk.files.n < 4 * pool_target
+            || (walk.files.n < 4 * configured_threads
                 && atomic_load (&walk.buffered_bytes) < WALK_BUF_CAP / 2))
       && (walk.logical || atomic_load (&walk.open_fds) < walk.fd_cap))
     return walk_heap_pop (&walk.reads);
