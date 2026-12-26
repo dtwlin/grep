@@ -4522,6 +4522,28 @@ main (int argc, char **argv)
   pool_target = nthreads;
   walk_max_workers = nthreads - 1;
   producer_run (files);
+#ifndef __has_feature
+# define __has_feature(x) 0
+#endif
+#if (defined GREP_ALLOW_FAST_EXIT && !defined GREP_TEST_HOOKS                 \
+     && !defined __SANITIZE_ADDRESS__ && !defined __SANITIZE_THREAD__         \
+     && !defined __SANITIZE_UNDEFINED__                                       \
+     && !__has_feature (address_sanitizer)                                    \
+     && !__has_feature (thread_sanitizer)                                     \
+     && !__has_feature (memory_sanitizer)                                     \
+     && !__has_feature (undefined_behavior_sanitizer))
+  if (pool_started)
+    {
+      producer_flush_batch ();
+      pthread_mutex_lock (&pool_mutex);
+      rob_wait_all_committed_locked ();
+      pthread_mutex_unlock (&pool_mutex);
+      atomic_store_explicit (&pool_stop_spawning, true, memory_order_release);
+      fflush (stderr);
+      clean_up_stdout ();
+      _exit (errseen ? EXIT_TROUBLE : overall_status);
+    }
+#endif
   finish_worker_pool ();
 
   return errseen ? EXIT_TROUBLE : overall_status;

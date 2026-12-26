@@ -143,28 +143,30 @@ struct walk_bin_job
 
 static struct
 {
-  pthread_mutex_t mu;           /* protects the members up to INSIDE */
+  _Alignas (64) bool logical;   /* -R: use full names */
+  int fd_cap;                   /* soft limit on open directories */
+  unsigned int gen;             /* number of the current traversal */
+
+  _Alignas (64) pthread_mutex_t mu; /* protects queue and counters below */
   pthread_cond_t cv;            /* tasks became available, or done */
   pthread_cond_t left_cv;       /* INSIDE dropped to zero */
   struct walk_heap reads, files;
   int idle;                     /* threads waiting on CV */
   int running;                  /* threads running a task or committing */
   int inside;                   /* threads in walk_participate */
-  unsigned int gen;             /* number of the current traversal */
   bool done;                    /* the traversal is fully committed */
-  atomic_size_t buffered_bytes; /* bytes held in uncommitted walk_out records */
   struct walk_bin_job *bin_job;
 
-  bool logical;                 /* -R: use full names */
-  int fd_cap;                   /* soft limit on open directories */
+  _Alignas (64) atomic_size_t buffered_bytes; /* uncommitted walk_out bytes */
 
-  pthread_mutex_t fd_mu;        /* protects the members below */
+  _Alignas (64) pthread_mutex_t fd_mu; /* protects the members below */
   atomic_int open_fds;          /* directories with open descriptors */
   struct walk_dir *fd_list;     /* those directories */
 
-  pthread_mutex_t commit_mu;    /* held by the committer */
+  _Alignas (64) pthread_mutex_t commit_mu; /* held by the committer */
   atomic_ulong commit_req;      /* commit attempts so far */
-  _Atomic (struct walk_dir *) cur; /* directory of the commit cursor */
+
+  _Alignas (64) _Atomic (struct walk_dir *) cur; /* commit cursor dir */
 } walk =
   {
     .mu = PTHREAD_MUTEX_INITIALIZER,
@@ -178,7 +180,7 @@ static struct
 /* Whether the worker threads were asked to join the current traversal,
    when it started, and whether the current thread is the main thread,
    which recruits them.  */
-static bool walk_recruited;
+static atomic_bool walk_recruited;
 static struct timespec walk_start;
 static _Thread_local bool walk_is_main;
 
@@ -1268,7 +1270,7 @@ walk_recruit_limit (void)
 static void
 walk_recruit (unsigned int gen)
 {
-  walk_recruited = true;
+  atomic_store_explicit (&walk_recruited, true, memory_order_relaxed);
   ensure_pool ();
   GREP_TEST_DELAY ("walk_recruit");
   pthread_mutex_lock (&pool_mutex);
@@ -1295,12 +1297,15 @@ walk_recruit (unsigned int gen)
 static void
 walk_maybe_recruit (void)
 {
-  if (walk_is_main && !walk_recruited)
+  if (walk_is_main
+      && !atomic_load_explicit (&walk_recruited, memory_order_relaxed))
     {
       struct timespec now;
       clock_gettime (CLOCK_MONOTONIC, &now);
-      if (WALK_RECRUIT_NS <= ((now.tv_sec - walk_start.tv_sec) * 1000000000
-                              + now.tv_nsec - walk_start.tv_nsec))
+      long long limit = (exit_on_match
+                         ? WALK_QUIET_RECRUIT_NS : WALK_RECRUIT_NS);
+      if (limit <= ((now.tv_sec - walk_start.tv_sec) * 1000000000LL
+                    + now.tv_nsec - walk_start.tv_nsec))
         walk_recruit (walk.gen);
     }
 }
@@ -1313,8 +1318,14 @@ static _Thread_local size_t walk_cur_index;
 static void
 walk_split (struct walk_task *t, size_t lo)
 {
-  if (walk_is_main && !walk_recruited)
-    walk_recruit (walk.gen);
+  if (walk_is_main
+      && !atomic_load_explicit (&walk_recruited, memory_order_relaxed))
+    {
+      if (exit_on_match)
+        walk_maybe_recruit ();
+      else
+        walk_recruit (walk.gen);
+    }
   struct walk_dir *d = t->dir;
   struct walk_task *n = xmalloc (sizeof *n);
   uint64_t span = (d->key_hi - d->key_lo) / (d->nents + 1);
@@ -1415,10 +1426,9 @@ walk_search_files (struct walk_task *t)
 }
 
 /* Run task T.  */
-static bool
+static void
 walk_run_task (struct walk_task *t)
 {
-  bool any_commit = false;
   while (t)
     {
       struct walk_dir *d = t->dir;
@@ -1433,19 +1443,14 @@ walk_run_task (struct walk_task *t)
         {
           walk_search_files (t);
         }
-      bool should_commit = (d == atomic_load_explicit (&walk.cur, memory_order_relaxed));
-      if (should_commit)
-        {
-          walk_commit ();
-          any_commit = true;
-        }
+      if (d == atomic_load_explicit (&walk.cur, memory_order_relaxed))
+        walk_commit ();
       if (d->parent)
         walk_fd_release (d);
       walk_unref (d);
       free (t);
       t = next;
     }
-  return any_commit;
 }
 
 /* Search the output file, entry E of D, now that everything before it
@@ -1617,7 +1622,8 @@ walk_pick (void)
   struct walk_task *r = walk.reads.n ? walk.reads.v[0] : nullptr;
   struct walk_task *f = walk.files.n ? walk.files.v[0] : nullptr;
   if (r && (!f || walk_task_before (r, f)
-            || (walk.files.n < 4 * configured_threads
+            || (atomic_load_explicit (&walk_recruited, memory_order_relaxed)
+                && walk.files.n < 4 * configured_threads
                 && atomic_load (&walk.buffered_bytes) < WALK_BUF_CAP / 2))
       && (walk.logical || atomic_load (&walk.open_fds) < walk.fd_cap))
     return walk_heap_pop (&walk.reads);
@@ -1672,7 +1678,8 @@ walk_help_bin_job (struct walk_bin_job *job, bool *published)
 static bool
 walk_bin_scan (char const *map, size_t size, size_t scan_offset)
 {
-  if (walk_is_main && !walk_recruited)
+  if (walk_is_main
+      && !atomic_load_explicit (&walk_recruited, memory_order_relaxed))
     walk_recruit (walk.gen);
   struct walk_bin_job job;
   job.data = map;
@@ -1735,12 +1742,10 @@ walk_participate (unsigned int gen)
       walk.running++;
       pthread_mutex_unlock (&walk.mu);
       GREP_TEST_DELAY ("walk_task");
-      bool should_commit = walk_run_task (t);
-      if (should_commit)
-        walk_commit ();
+      walk_run_task (t);
       walk_maybe_recruit ();
       pthread_mutex_lock (&walk.mu);
-      if (!should_commit && walk.running == 1)
+      if (walk.running == 1)
         {
           pthread_mutex_unlock (&walk.mu);
           walk_commit ();
@@ -1786,12 +1791,13 @@ walk_begin_generation_locked (struct walk_dir *holder)
 /* Run the walk generation GEN on the calling thread (recruiting pool
    workers if needed) and wait for all participating workers to leave.  */
 static void
-walk_execute_generation (unsigned int gen)
+walk_execute_generation (unsigned int gen, bool eager_recruit)
 {
-  /* If the worker threads are running anyway, let them join now.
-     Otherwise start alone; see WALK_RECRUIT_NS.  */
-  walk_recruited = false;
-  if (pool_started || WALK_RECRUIT_NS <= 0)
+  /* If the worker threads are running anyway, or the caller expects
+     enough work to amortize startup, let them join now.  Otherwise
+     start alone; see WALK_RECRUIT_NS.  */
+  atomic_store_explicit (&walk_recruited, false, memory_order_relaxed);
+  if (pool_started || WALK_RECRUIT_NS <= 0 || eager_recruit)
     walk_recruit (gen);
   else
     clock_gettime (CLOCK_MONOTONIC, &walk_start);
@@ -1858,7 +1864,7 @@ walk_run_dirs (char *const *dirs, size_t ndirs)
     }
   pthread_mutex_unlock (&walk.mu);
 
-  walk_execute_generation (gen);
+  walk_execute_generation (gen, false);
 }
 
 static void
@@ -1901,5 +1907,5 @@ walk_run_cmd_files (char *const *files, size_t nfiles)
     }
   pthread_mutex_unlock (&walk.mu);
 
-  walk_execute_generation (gen);
+  walk_execute_generation (gen, nfiles >= 64 && !exit_on_match);
 }

@@ -162,6 +162,9 @@ enum { WALK_BUF_CAP = GREP_WALK_BUF_CAP };
 #ifndef WALK_RECRUIT_NS
 # define WALK_RECRUIT_NS (1000 * 1000)    /* grep-shrunk: 200 us */
 #endif
+#ifndef WALK_QUIET_RECRUIT_NS
+# define WALK_QUIET_RECRUIT_NS (5 * 1000 * 1000) /* grep-shrunk: 200 us */
+#endif
 
 /* A batch of files that has been searched for this many nanoseconds
    gives the second half of the files it has left to other threads, so

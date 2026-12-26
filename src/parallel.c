@@ -264,9 +264,10 @@ static pthread_t *pool_threads;
    do not pay for starting and stopping threads.  */
 static bool pool_started;
 
-/* The number of entries of POOL_THREADS that have been filled in, and
-   whether the thread that creates the workers should stop.  */
-static atomic_int pool_created;
+/* Target slot count, per-slot creation flags (for ascending-order
+   joins matching the binary-tree spawner), and stop signal.  */
+static int pool_spawn_target;
+static atomic_bool *pool_slot_created;
 static atomic_bool pool_stop_spawning;
 static bool overall_status = true;
 
@@ -1608,53 +1609,85 @@ producer_enqueue_errseen (void)
   pthread_mutex_unlock (&pool_mutex);
 }
 
-/* Create the worker threads other than the first, then work like
-   them.  Creating threads takes a while, so the first worker does it
-   instead of the thread that needed the workers.  */
+/* Return the number of nodes in the binary-heap subtree rooted at ROOT
+   among indices [0, TARGET).  */
+static int
+pool_subtree_size (int root, int target)
+{
+  if (root >= target)
+    return 0;
+  return (1 + pool_subtree_size (2 * root + 1, target)
+          + pool_subtree_size (2 * root + 2, target));
+}
+
+/* Spawn up to two binary-heap children for worker slot IDX, then enter
+   the worker loop.  This cuts spawn depth from O(N) to O(log N) while
+   keeping the main thread off the pthread_create critical path.  */
 static void *
 pool_spawner (void *arg)
 {
-  pthread_attr_t attr;
-  pthread_attr_init (&attr);
-  pthread_attr_setstacksize (&attr, 1024 * 1024);
-  int target = atomic_load (&pool_nthreads);
-  for (int i = 1; i < target; i++)
+  int idx = (int) (uintptr_t) arg;
+  int target = pool_spawn_target;
+  int left = 2 * idx + 1;
+  if (left < target)
     {
-      GREP_TEST_DELAY ("spawn");
-      if (atomic_load (&pool_stop_spawning))
-        break;
-      if (pthread_create (&pool_threads[i], &attr, worker_thread_func,
-                          nullptr) != 0)
+      pthread_attr_t attr;
+      pthread_attr_init (&attr);
+      pthread_attr_setstacksize (&attr, 1024 * 1024);
+      int dropped = 0;
+      for (int c = 0; c < 2; c++)
+        {
+          int child = left + c;
+          if (child >= target)
+            break;
+          GREP_TEST_DELAY ("spawn");
+          if (atomic_load_explicit (&pool_stop_spawning,
+                                    memory_order_acquire))
+            {
+              dropped += pool_subtree_size (child, target);
+              continue;
+            }
+          atomic_store_explicit (&pool_slot_created[child], true,
+                                 memory_order_release);
+          if (pthread_create (&pool_threads[child], &attr, pool_spawner,
+                              (void *) (uintptr_t) child) != 0)
+            {
+              atomic_store_explicit (&pool_slot_created[child], false,
+                                     memory_order_release);
+              dropped += pool_subtree_size (child, target);
+            }
+        }
+      pthread_attr_destroy (&attr);
+      if (dropped > 0)
         {
           pthread_mutex_lock (&pool_mutex);
-          atomic_store (&pool_nthreads, i);
+          atomic_fetch_sub (&pool_nthreads, dropped);
           pthread_cond_broadcast (&q_not_full_cv);
           pthread_mutex_unlock (&pool_mutex);
-          break;
         }
-      atomic_store (&pool_created, i + 1);
     }
-  pthread_attr_destroy (&attr);
-  return worker_thread_func (arg);
+  return worker_thread_func (nullptr);
 }
 
 static void
 start_worker_pool (int nthreads)
 {
   pool_started = true;
+  pool_spawn_target = nthreads;
   atomic_store (&pool_nthreads, nthreads);
+  atomic_store (&pool_stop_spawning, false);
   pool_threads = xnmalloc (nthreads, sizeof *pool_threads);
+  pool_slot_created = xcalloc (nthreads, sizeof *pool_slot_created);
   pool_terminate = false;
 
   pthread_attr_t attr;
   pthread_attr_init (&attr);
   pthread_attr_setstacksize (&attr, 1024 * 1024);
-  /* Count the first worker before it starts: it raises the count as it
-     creates the others, possibly before pthread_create returns here.  */
-  atomic_store (&pool_created, 1);
+  atomic_store_explicit (&pool_slot_created[0], true, memory_order_release);
   if (pthread_create (&pool_threads[0], &attr, pool_spawner, nullptr) != 0)
     {
-      atomic_store (&pool_created, 0);
+      atomic_store_explicit (&pool_slot_created[0], false,
+                             memory_order_release);
       atomic_store (&pool_nthreads, 0);
     }
   pthread_attr_destroy (&attr);
@@ -1686,19 +1719,20 @@ finish_worker_pool (void)
       pthread_mutex_unlock (&pool_mutex);
 
       GREP_TEST_DELAY ("pool_join");
-      /* Join the first worker first: once it has exited, it has created
-         all the threads it will create.  */
-      atomic_store (&pool_stop_spawning, true);
-      if (0 < atomic_load (&pool_nthreads))
-        pthread_join (pool_threads[0], nullptr);
-      int created = atomic_load (&pool_created);
-      for (int i = 1; i < created; ++i)
-        pthread_join (pool_threads[i], nullptr);
+      /* Join in ascending slot order: every parent (i - 1) / 2 finishes
+         and joins before its children's creation flags are inspected.  */
+      atomic_store_explicit (&pool_stop_spawning, true, memory_order_release);
+      for (int i = 0; i < pool_spawn_target; ++i)
+        if (atomic_load_explicit (&pool_slot_created[i], memory_order_acquire))
+          pthread_join (pool_threads[i], nullptr);
 
       cleanup_slice_freelist ();
 
+      free (pool_slot_created);
+      pool_slot_created = nullptr;
       free (pool_threads);
       pool_threads = nullptr;
+      pool_spawn_target = 0;
       atomic_store (&pool_nthreads, 0);
     }
 

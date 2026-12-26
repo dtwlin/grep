@@ -253,6 +253,17 @@ fi
 gl_FUNC_PCRE
 AM_CONDITIONAL([USE_PCRE], [test $use_pcre = yes])
 
+dnl Skip thread-pool teardown at exit only in uninstrumented release builds.
+case " $CFLAGS $LDFLAGS " in
+  *--coverage*|*-fprofile-arcs*|*-ftest-coverage*|\
+  *-fprofile-generate*|*-fsanitize=*|*-pg*)
+    ;;
+  *)
+    AC_DEFINE([GREP_ALLOW_FAST_EXIT], [1],
+              [Define to 1 to skip thread-pool join and free at exit.])
+    ;;
+esac
+
 case $host_os in
   mingw*) suffix=w32 ;;
   *) suffix=posix ;;
