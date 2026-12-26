@@ -1727,6 +1727,62 @@ static bool binary;		/* Use binary rather than text I/O.  */
 static bool stdin_is_closed;	/* Standard input was closed at startup.  */
 
 static bool global_used;
+static bool single_byte_count_ok;
+static unsigned char single_byte_count_target;
+
+/* Count '\n'-terminated lines in [BEG, LIM) containing TARGET (which
+   must differ from '\n'), storing the total line count in *TOTAL_OUT.
+   Caller guarantees BEG == LIM or LIM[-1] == '\n'.  */
+static idx_t
+count_lines_with_byte (char const *beg, char const *lim,
+                       unsigned char target, idx_t *total_out)
+{
+  idx_t total = 0;
+  idx_t matched = 0;
+  uint64_t carry = 0;
+#if defined __AVX2__
+  __m256i v_nl = _mm256_set1_epi8 ('\n');
+  __m256i v_tg = _mm256_set1_epi8 ((char) target);
+  while (lim - beg >= 64)
+    {
+      __m256i v0 = _mm256_loadu_si256 ((__m256i const *) (void const *) beg);
+      __m256i v1 = _mm256_loadu_si256 ((__m256i const *) (void const *)
+                                       (beg + 32));
+      uint32_t nl0 = (uint32_t) _mm256_movemask_epi8 (
+        _mm256_cmpeq_epi8 (v0, v_nl));
+      uint32_t tg0 = (uint32_t) _mm256_movemask_epi8 (
+        _mm256_cmpeq_epi8 (v0, v_tg));
+      uint64_t sum0 = (uint64_t) tg0 + (uint32_t) ~nl0 + carry;
+      carry = sum0 >> 32;
+      total += __builtin_popcount (nl0);
+      matched += __builtin_popcount ((uint32_t) sum0 & nl0);
+
+      uint32_t nl1 = (uint32_t) _mm256_movemask_epi8 (
+        _mm256_cmpeq_epi8 (v1, v_nl));
+      uint32_t tg1 = (uint32_t) _mm256_movemask_epi8 (
+        _mm256_cmpeq_epi8 (v1, v_tg));
+      uint64_t sum1 = (uint64_t) tg1 + (uint32_t) ~nl1 + carry;
+      carry = sum1 >> 32;
+      total += __builtin_popcount (nl1);
+      matched += __builtin_popcount ((uint32_t) sum1 & nl1);
+      beg += 64;
+    }
+#endif
+  while (beg < lim)
+    {
+      unsigned char c = (unsigned char) *beg++;
+      if (c == '\n')
+        {
+          total++;
+          matched += (idx_t) carry;
+          carry = 0;
+        }
+      else if (c == target)
+        carry = 1;
+    }
+  *total_out = total;
+  return matched;
+}
 
 static idx_t _GL_ATTRIBUTE_PURE
 count_newlines (char const *beg, char const *lim)
@@ -2231,6 +2287,23 @@ zap_nuls (char *p, char *lim, char eol)
 static intmax_t
 grepbuf (char *beg, char const *lim)
 {
+  if (__builtin_expect (single_byte_count_ok, 0) && beg < lim)
+    {
+      idx_t total = 0;
+      idx_t matched = count_lines_with_byte (beg, lim,
+                                             single_byte_count_target, &total);
+      intmax_t n = out_invert ? (total - matched) : matched;
+      if (n > 0)
+        {
+          file_used = true;
+          if (!buffering_enabled)
+            global_used = true;
+          task_had_prtext = true;
+          outleft -= n;
+        }
+      return n;
+    }
+
   intmax_t outleft0 = outleft;
   char *endp;
 
@@ -4446,6 +4519,18 @@ main (int argc, char **argv)
   setup_color_options ();
   compile_matcher_and_patterns (matcher, keys, keycc);
 
+  single_byte_count_ok = (count_matches && !match_words && !match_lines
+                          && !match_icase && !out_line && !out_byte
+                          && eolbyte == '\n' && max_count == INTMAX_MAX
+                          && raw_matcher_index == F_MATCHER_INDEX
+                          && raw_keycc == 1
+                          && (unsigned char) raw_keys[0] < 0x80
+                          && raw_keys[0] != '\n' && raw_keys[0] != '\0'
+                          && (!localeinfo.multibyte
+                              || localeinfo.using_utf8));
+  if (single_byte_count_ok)
+    single_byte_count_target = (unsigned char) raw_keys[0];
+
   int num_operands = argc - optind;
   out_file = (filename_option == 0 && num_operands <= 1
               ? - (directories == RECURSE_DIRECTORIES)
@@ -4453,6 +4538,15 @@ main (int argc, char **argv)
 
   if (binary)
     xset_binary_mode (STDOUT_FILENO, O_BINARY);
+
+  /* Use a 128 KiB static BSS buffer when writing directly to a regular
+     file.  configure_output_and_context_modes populates out_stat only
+     when !exit_on_match && !possibly_tty && !dev_null_output.  */
+  if (S_ISREG (out_stat.st_mode) && !exact_stdout && !line_buffered)
+    {
+      static char stdout_buf[128 * 1024];
+      setvbuf (stdout, stdout_buf, _IOFBF, sizeof stdout_buf);
+    }
 
   /* Prefer sysconf for page size, as getpagesize typically returns int.  */
 #ifdef _SC_PAGESIZE

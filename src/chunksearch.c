@@ -86,13 +86,17 @@ cleanup_chunk_file_state (void *arg)
   free (state->chunk_nls);
   free (state->prefix_nls);
   free (state->chunk_has_matches);
-  free (state->matches);
+  if (state->chunk_matches)
+    {
+      for (size_t k = 0; k < state->chunk_matches_len; k++)
+        free (state->chunk_matches[k].v);
+      free (state->chunk_matches);
+    }
   if (state->fname_allocated)
     free ((char *) state->fname);
 
   pthread_mutex_destroy (&state->done_mutex);
   pthread_cond_destroy (&state->done_cv);
-  pthread_mutex_destroy (&state->match_mutex);
 
   free (state);
 }
@@ -192,18 +196,10 @@ chunk_slot_done_locked (struct chunk_file_state *state)
   state->decided = true;
 }
 
-static int
-cmp_matches (void const *a, void const *b)
-{
-  struct match_record const *ma = a;
-  struct match_record const *mb = b;
-  if (ma->line_beg < mb->line_beg) return -1;
-  if (ma->line_beg > mb->line_beg) return 1;
-  return 0;
-}
-
 static void
-format_context_matches_to_rob (char const *fname, struct chunk_file_state *state)
+format_context_matches_to_rob (char const *fname,
+                               struct chunk_file_state *state,
+                               size_t total_matches)
 {
   pthread_mutex_lock (&pool_mutex);
   uint64_t seq = producer_alloc_slot_locked ();
@@ -214,7 +210,7 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
   slot->cleanup_arg = state;
   slot->filename = xstrdup (fname);
 
-  if (state->match_count == 0)
+  if (total_matches == 0)
     {
       slot->status = true;
       slot->state = ROB_SLOT_DONE;
@@ -222,17 +218,6 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
       pthread_mutex_unlock (&pool_mutex);
       return;
     }
-
-  /* Sort and deduplicate matches by line_beg.  */
-  qsort (state->matches, state->match_count, sizeof (struct match_record),
-         cmp_matches);
-
-  size_t unique_count = 0;
-  for (size_t i = 0; i < state->match_count; ++i)
-    if (unique_count == 0
-        || state->matches[i].line_beg != state->matches[unique_count - 1].line_beg)
-      state->matches[unique_count++] = state->matches[i];
-  state->match_count = unique_count;
 
   struct search_tls_state saved;
   save_search_tls (&saved);
@@ -250,39 +235,50 @@ format_context_matches_to_rob (char const *fname, struct chunk_file_state *state
   offset_width = state->offset_width;
   encoding_error_output = false;
 
-  for (size_t i = 0; i < state->match_count; ++i)
+  bool stopped = false;
+  for (size_t ck = 0; ck < state->num_chunks && !stopped; ++ck)
     {
-      if (outleft == 0 || __builtin_expect (tls_fatal_msg != nullptr, 0))
-        break;
-      struct match_record *m = &state->matches[i];
-      if (!out_quiet && pending > 0)
+      struct chunk_match_list const *ml = &state->chunk_matches[ck];
+      for (size_t i = 0; i < ml->n; ++i)
         {
-          prpending ((char *) m->line_beg);
-          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
-            break;
-        }
-
-      if (out_line && !out_invert)
-        {
-          intmax_t match_nl = state->prefix_nls[m->chunk_idx] + m->rel_nl;
-          char const *bp = lastout ? lastout : bufbeg;
-          char const *p = m->line_beg;
-          intmax_t k = 0;
-          if (!out_quiet)
+          if (outleft == 0 || __builtin_expect (tls_fatal_msg != nullptr, 0))
             {
-              for (; k < out_before && p > bp; ++k)
-                do
-                  --p;
-                while (p[-1] != eolbyte);
+              stopped = true;
+              break;
             }
-          if (lastnl < p)
+          struct chunk_match const *m = &ml->v[i];
+          if (!out_quiet && pending > 0)
             {
-              totalnl = match_nl - k;
-              lastnl = p;
+              prpending ((char *) m->line_beg);
+              if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+                {
+                  stopped = true;
+                  break;
+                }
             }
-        }
 
-      prtext ((char *) m->line_beg, (char *) m->line_end);
+          if (out_line && !out_invert)
+            {
+              intmax_t match_nl = state->prefix_nls[ck] + m->rel_nl;
+              char const *bp = lastout ? lastout : bufbeg;
+              char const *p = m->line_beg;
+              intmax_t k = 0;
+              if (!out_quiet)
+                {
+                  for (; k < out_before && p > bp; ++k)
+                    do
+                      --p;
+                    while (p[-1] != eolbyte);
+                }
+              if (lastnl < p)
+                {
+                  totalnl = match_nl - k;
+                  lastnl = p;
+                }
+            }
+
+          prtext ((char *) m->line_beg, (char *) m->line_end);
+        }
     }
   if (pending > 0 && !__builtin_expect (tls_fatal_msg != nullptr, 0))
     prpending (buflim);
@@ -600,6 +596,8 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
 {
   if (rlimit_as_limited () || exit_on_match || !can_chunk_reg_file (st)
       || SAME_INODE (*st, out_stat)
+      || (using_pcre_matcher ()
+          && (out_invert || 0 <= out_before || 0 <= out_after))
       || (fd == STDIN_FILENO && lseek (fd, 0, SEEK_CUR) != 0))
     return false;
 
@@ -673,15 +671,15 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
       if (search)
         {
           nlines += grepbuf (p, q);
-          if (buffered && tls_fatal_msg != nullptr)
-            break;
-          if (out_line && !has_ctx && lastnl < q)
-            nlscan (q);
-          if (buffered && has_ctx && encoding_error_output)
+          if (buffered
+              && (tls_fatal_msg != nullptr
+                  || (has_ctx && encoding_error_output)))
             {
               fallback = true;
               break;
             }
+          if (out_line && !has_ctx && lastnl < q)
+            nlscan (q);
           if (nlines && done_on_match)
             {
               search = false;
@@ -700,7 +698,7 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
               break;
             }
           check_nul = false;
-          if (!has_ctx)
+          if (!has_ctx && !using_pcre_matcher ())
             {
               serial_mmap_flush_buffered ();
               file_used = (file_used || saved.file_used);
@@ -709,10 +707,12 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
         }
     }
 
-  if (!fallback && (!buffered || tls_fatal_msg == nullptr) && pending)
+  if (!fallback && pending)
     {
       prpending (buflim);
-      if (buffered && has_ctx && encoding_error_output)
+      if (buffered
+          && (tls_fatal_msg != nullptr
+              || (has_ctx && encoding_error_output)))
         fallback = true;
     }
 
@@ -741,15 +741,6 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
       membuf_free (&tls_out);
       membuf_free (&tls_big);
       file_used = (file_used || saved.file_used);
-    }
-
-  if (tls_fatal_msg != nullptr)
-    {
-      char *msg = tls_fatal_msg;
-      tls_fatal_msg = nullptr;
-      fflush (stdout);
-      munmap (base, total_alloc);
-      die (EXIT_TROUBLE, 0, "%s", msg);
     }
 
   if (binary_files == BINARY_BINARY_FILES && !out_quiet
@@ -817,7 +808,6 @@ chunk_create_state (int fd, bool close_fd, char const *fname,
   atomic_init (&state->first_match_chunk, SIZE_MAX);
   pthread_mutex_init (&state->done_mutex, NULL);
   pthread_cond_init (&state->done_cv, NULL);
-  pthread_mutex_init (&state->match_mutex, NULL);
   return state;
 }
 
@@ -834,10 +824,13 @@ chunk_run_mmap_scan_pass1 (struct chunk_file_state *state)
   state->prefix_nls = xnmalloc (num_chunks + 1, sizeof *state->prefix_nls);
   state->chunk_has_matches = xnmalloc (num_chunks,
                                        sizeof *state->chunk_has_matches);
-  state->match_cap = (0 <= out_before || 0 <= out_after) ? 65536 : 4096;
-  state->matches = xnmalloc (state->match_cap, sizeof *state->matches);
-  state->match_count = 0;
+  state->chunk_matches = xcalloc (num_chunks, sizeof *state->chunk_matches);
+  state->chunk_matches_len = num_chunks;
+  state->match_cap = (rlimit_as_limited ()
+                      ? CHUNK_MATCH_SERIAL_MAX : CHUNK_MATCH_CAP);
+  atomic_init (&state->match_total, 0);
   atomic_init (&state->match_overflow, false);
+  state->use_cached_matches = false;
 
   pthread_mutex_lock (&pool_mutex);
   if (work_queue_wait_space_locked (num_chunks))
@@ -949,6 +942,7 @@ chunk_enqueue_line_number_pass2 (struct chunk_file_state *state,
         .chunk_lineno_offset = state->prefix_nls[k],
         .chunk_free_data = false,
         .is_last_chunk = is_last,
+        .chunk_idx = k,
         .shared_state = state
       };
       work_queue_push_locked (&t);
@@ -1019,16 +1013,21 @@ chunked_grep_fd (int fd, bool close_fd, char const *fname,
       return;
     }
 
+  size_t total_matches = 0;
+  for (size_t k = 0; k < state->num_chunks; k++)
+    total_matches += state->chunk_matches[k].n;
+  bool overflow = atomic_load (&state->match_overflow);
+
   if ((0 <= out_before || 0 <= out_after)
-      || (!out_invert && !count_matches && list_files == LISTFILES_NONE
-          && !atomic_load (&state->match_overflow)
-          && state->match_count < state->match_cap))
+      || (!out_invert && !overflow
+          && total_matches < CHUNK_MATCH_SERIAL_MAX))
     {
       GREP_TEST_ROUTE (CHUNK_CONTEXT, fname);
-      format_context_matches_to_rob (fname, state);
+      format_context_matches_to_rob (fname, state, total_matches);
       return;
     }
 
+  state->use_cached_matches = (!out_invert && !overflow);
   GREP_TEST_ROUTE (CHUNK_LINENO, fname);
   chunk_enqueue_line_number_pass2 (state, fname);
 }

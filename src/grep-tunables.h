@@ -89,6 +89,16 @@ enum { RETAINED_MMAP_MIN = GREP_RETAINED_MMAP_MIN };
 #endif
 enum { CHUNK_PIECE = GREP_CHUNK_PIECE };
 
+/* Global cap on recorded Pass-1 matches for uninverted mmap -n searches
+   without context (at 24 B/record, 262,144 records is ~6 MiB).  Counts
+   above CHUNK_MATCH_SERIAL_MAX are formatted in parallel per chunk.  */
+#ifndef GREP_CHUNK_MATCH_CAP
+# define GREP_CHUNK_MATCH_CAP 262144      /* grep-shrunk: 4096 */
+#endif
+enum { CHUNK_MATCH_CAP = GREP_CHUNK_MATCH_CAP };
+enum { CHUNK_MATCH_SERIAL_MAX = 4096 };
+static_assert (CHUNK_MATCH_SERIAL_MAX <= CHUNK_MATCH_CAP);
+
 /* The stream slicer reads standard input into buffers of
    SLICE_BUF_SIZE bytes, and keeps at most SLICE_POOL_CAP free buffers
    for reuse.  */

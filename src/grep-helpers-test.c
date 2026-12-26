@@ -1197,14 +1197,57 @@ test_utilities_c (void)
     global_used = false;
   }
 
-  /* cmp_matches.  */
+  /* count_lines_with_byte: AVX2 (64-byte) and scalar paths across lengths
+     and carry boundaries.  */
   {
-    char const arr[4] = "abc";
-    struct match_record a = { .line_beg = arr };
-    struct match_record b = { .line_beg = arr + 2 };
-    CHECK (cmp_matches (&a, &b) < 0, "cmp_matches lt");
-    CHECK (cmp_matches (&b, &a) > 0, "cmp_matches gt");
-    CHECK (cmp_matches (&a, &a) == 0, "cmp_matches eq");
+    char const empty[1] = "";
+    idx_t tot = -1;
+    CHECK (count_lines_with_byte (empty, empty, ';', &tot) == 0 && tot == 0,
+           "count_lines_with_byte empty");
+    uint32_t seed = 0x12345678u;
+    for (idx_t len = 1; len <= 300; len += (len < 140 ? 1 : 7))
+      {
+        char *buf = malloc ((size_t) len);
+        if (!buf)
+          abort ();
+        for (int mode = 0; mode < 4; mode++)
+          {
+            idx_t exp_tot = 0, exp_hit = 0;
+            bool seen = false;
+            for (idx_t i = 0; i + 1 < len; i++)
+              {
+                seed = seed * 1664525u + 1013904223u;
+                unsigned int r = seed >> 24;
+                char c;
+                if (mode == 0)
+                  c = (r < 40) ? '\n' : (r < 70 ? ';' : 'a');
+                else if (mode == 1)
+                  c = '\n';
+                else if (mode == 2)
+                  c = ';';
+                else
+                  c = (i == 0 || i == 31 || i == 32 || i == 63) ? ';' : 'x';
+                buf[i] = c;
+                if (c == '\n')
+                  {
+                    exp_tot++;
+                    exp_hit += seen;
+                    seen = false;
+                  }
+                else if (c == ';')
+                  seen = true;
+              }
+            buf[len - 1] = '\n';
+            exp_tot++;
+            exp_hit += seen;
+            idx_t got_tot = 0;
+            idx_t got_hit = count_lines_with_byte (buf, buf + len, ';',
+                                                   &got_tot);
+            CHECK (got_tot == exp_tot && got_hit == exp_hit,
+                   "count_lines_with_byte len=%td mode=%d", len, mode);
+          }
+        free (buf);
+      }
   }
 
   /* Encoding helpers in C locale (unibyte_mask == 0).  */

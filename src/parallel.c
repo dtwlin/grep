@@ -160,13 +160,18 @@ struct work_task
   void *shared_state;
 };
 
-struct match_record
+struct chunk_match
 {
-  size_t chunk_idx;
   char const *line_beg;
   char const *line_end;
   intmax_t rel_nl;
-  intmax_t lineno;
+};
+
+struct chunk_match_list
+{
+  struct chunk_match *v;
+  size_t n;
+  size_t cap;
 };
 
 struct chunk_file_state
@@ -209,11 +214,12 @@ struct chunk_file_state
   intmax_t *prefix_nls;
   bool *chunk_has_matches;
 
-  pthread_mutex_t match_mutex;
-  struct match_record *matches;
-  size_t match_count;
+  struct chunk_match_list *chunk_matches;
+  size_t chunk_matches_len;
+  _Atomic size_t match_total;
   size_t match_cap;
   _Atomic bool match_overflow;
+  bool use_cached_matches;
   int offset_width;
 };
 
@@ -902,118 +908,118 @@ worker_run_mmap_scan (struct work_task const *task)
   char const *clim = task->chunk_data + task->chunk_len;
   filename = task->filename;
 
-  if (cbeg == clim)
-    {
-      state->chunk_nls[idx] = 0;
-      state->chunk_has_matches[idx] = false;
-    }
-  else
-    {
-      state->chunk_nls[idx] = chunk_count_newlines (cbeg, clim, state);
+  intmax_t chunk_nl = 0;
+  bool has_match = false;
+  bool check_nul = (eolbyte && binary_files != TEXT_BINARY_FILES);
+  bool capped = (out_before < 0 && out_after < 0);
+  struct chunk_match_list *ml = &state->chunk_matches[idx];
 
-      if ((eolbyte && binary_files != TEXT_BINARY_FILES
+  for (char const *tp = cbeg; tp < clim; )
+    {
+      char const *tq = clim;
+      if (CHUNK_PIECE < clim - tp)
+        {
+          char const *nl = memchr (tp + CHUNK_PIECE, eolbyte,
+                                   clim - (tp + CHUNK_PIECE));
+          if (nl)
+            tq = nl + 1;
+        }
+
+      intmax_t tile_nl_base = chunk_nl;
+      chunk_nl += chunk_count_newlines (tp, tq, state);
+
+      if ((check_nul
            && atomic_load_explicit (&state->has_nul, memory_order_relaxed))
           || atomic_load_explicit (&state->has_fatal, memory_order_relaxed))
         {
-          state->chunk_has_matches[idx] = false;
+          has_match = false;
+          break;
         }
-      else
+
+      if (out_invert)
         {
-          idx_t match_size;
-          ptrdiff_t off = execute (compiled_pattern, cbeg, clim - cbeg,
-                                   &match_size, nullptr);
-          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+          has_match = true;
+          tp = tq;
+          continue;
+        }
+
+      bool overflow = (capped
+                       && atomic_load_explicit (&state->match_overflow,
+                                                memory_order_relaxed));
+      if (!has_match || !overflow)
+        {
+          char const *nl_cursor = tp;
+          intmax_t running_nl = tile_nl_base;
+          char const *p = tp;
+          while (p < tq)
             {
-              atomic_store_explicit (&state->has_fatal, true,
-                                     memory_order_relaxed);
-              free (tls_fatal_msg);
-              tls_fatal_msg = nullptr;
-              state->chunk_has_matches[idx] = false;
-            }
-          else
-            {
-              bool matched = (off >= 0);
-              if (!out_invert && off >= 0 && cbeg + off == clim)
-                matched = false;
-              state->chunk_has_matches[idx] = out_invert ? true : matched;
+              if (has_match && capped
+                  && atomic_load_explicit (&state->match_overflow,
+                                           memory_order_relaxed))
+                break;
 
-              if (state->chunk_has_matches[idx] && !out_invert
-                  && !count_matches && list_files == LISTFILES_NONE)
-                {
-                  char const *nl_cursor = cbeg;
-                  idx_t running_nl = 0;
-                  char const *p = cbeg;
-
-                  while (p < clim)
-                    {
-                      if (out_before < 0 && out_after < 0
-                          && atomic_load (&state->match_overflow))
-                        break;
-
-                      ptrdiff_t mo;
-                      if (p == cbeg && off >= 0)
-                        mo = off;
-                      else
-                        mo = execute (compiled_pattern, p, clim - p,
+              idx_t match_size;
+              ptrdiff_t mo = execute (compiled_pattern, p, tq - p,
                                       &match_size, nullptr);
+              if (__builtin_expect (tls_fatal_msg != nullptr, 0))
+                {
+                  atomic_store_explicit (&state->has_fatal, true,
+                                         memory_order_relaxed);
+                  free (tls_fatal_msg);
+                  tls_fatal_msg = nullptr;
+                  has_match = false;
+                  goto scan_done;
+                }
+              if (mo < 0)
+                break;
+              char const *b = p + mo;
+              if (b == tq)
+                break;
+              has_match = true;
 
-                      if (mo < 0)
-                        {
-                          if (__builtin_expect (tls_fatal_msg != nullptr, 0))
-                            {
-                              atomic_store_explicit (&state->has_fatal, true,
-                                                     memory_order_relaxed);
-                              free (tls_fatal_msg);
-                              tls_fatal_msg = nullptr;
-                            }
-                          break;
-                        }
-                      char const *b = p + mo;
-                      char const *endp = b + match_size;
-                      if (b == clim)
-                        break;
-                      char const *mbeg = b;
-                      char const *lbeg = mbeg;
-                      while (lbeg > cbeg && lbeg[-1] != eolbyte)
-                        lbeg--;
-                      char const *lend = memchr (mbeg, eolbyte, clim - mbeg);
-                      lend = lend ? lend + 1 : clim;
-
-                      if (out_line)
-                        {
-                          running_nl += count_newlines (nl_cursor, lbeg);
-                          nl_cursor = lbeg;
-                        }
-
-                      pthread_mutex_lock (&state->match_mutex);
-                      if (state->match_count >= state->match_cap)
-                        {
-                          if (0 <= out_before || 0 <= out_after)
-                            {
-                              state->match_cap *= 2;
-                              state->matches
-                                = xrealloc (state->matches,
-                                            (state->match_cap
-                                             * sizeof *state->matches));
-                            }
-                          else
-                            atomic_store (&state->match_overflow, true);
-                        }
-                      if (state->match_count < state->match_cap)
-                        state->matches[state->match_count++]
-                          = (struct match_record) {
-                              .chunk_idx = idx,
-                              .line_beg = lbeg,
-                              .line_end = lend,
-                              .rel_nl = running_nl
-                            };
-                      pthread_mutex_unlock (&state->match_mutex);
-                      p = endp;
+              if (capped)
+                {
+                  size_t prev = atomic_fetch_add_explicit (
+                    &state->match_total, 1, memory_order_relaxed);
+                  if (prev >= state->match_cap)
+                    {
+                      atomic_store_explicit (&state->match_overflow, true,
+                                             memory_order_relaxed);
+                      break;
                     }
                 }
+
+              char const *lbeg = b;
+              while (lbeg > tp && lbeg[-1] != eolbyte)
+                lbeg--;
+              char const *lend = memchr (b, eolbyte, tq - b);
+              lend = lend ? lend + 1 : tq;
+
+              if (out_line)
+                {
+                  running_nl += count_newlines (nl_cursor, lbeg);
+                  nl_cursor = lbeg;
+                }
+
+              if (ml->n == ml->cap)
+                {
+                  ml->cap = ml->cap ? ml->cap * 2 : 64;
+                  ml->v = xrealloc (ml->v, ml->cap * sizeof *ml->v);
+                }
+              ml->v[ml->n++] = (struct chunk_match) {
+                .line_beg = lbeg,
+                .line_end = lend,
+                .rel_nl = running_nl
+              };
+              p = lend;
             }
         }
+      tp = tq;
     }
+
+ scan_done:
+  state->chunk_nls[idx] = chunk_nl;
+  state->chunk_has_matches[idx] = has_match;
 
   filename = nullptr;
   /* Count the chunk under DONE_MUTEX and do not touch STATE
@@ -1193,10 +1199,30 @@ worker_run_file_chunk (struct work_task const *task, bool *status_out,
     }
   else
     {
-      intmax_t lines_matched
-        = (task->mode == CHUNK_MODE_STATELESS
-           ? chunk_grepbuf (bufbeg, buflim, task->shared_state, true)
-           : grepbuf (bufbeg, buflim));
+      struct chunk_file_state *state = task->shared_state;
+      intmax_t lines_matched;
+      if (task->mode == CHUNK_MODE_STATELESS)
+        lines_matched = chunk_grepbuf (bufbeg, buflim, state, true);
+      else if (state->use_cached_matches)
+        {
+          struct chunk_match_list const *ml
+            = &state->chunk_matches[task->chunk_idx];
+          intmax_t base_nl = task->chunk_lineno_offset;
+          lines_matched = 0;
+          for (size_t i = 0; i < ml->n; i++)
+            {
+              if (outleft == 0
+                  || __builtin_expect (tls_fatal_msg != nullptr, 0))
+                break;
+              struct chunk_match const *m = &ml->v[i];
+              totalnl = base_nl + m->rel_nl;
+              lastnl = (char *) m->line_beg;
+              prtext ((char *) m->line_beg, (char *) m->line_end);
+              lines_matched++;
+            }
+        }
+      else
+        lines_matched = grepbuf (bufbeg, buflim);
       *status_out = (lines_matched == 0);
       *enc_error_out = (!tls_fatal_msg && binary_files == BINARY_BINARY_FILES
                         && !out_quiet && encoding_error_output);
