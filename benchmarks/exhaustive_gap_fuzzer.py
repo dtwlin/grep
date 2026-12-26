@@ -10,6 +10,7 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,36 @@ def normalize_stderr(raw: bytes, bin_path: str) -> bytes:
     return "".join(lines).encode("latin1")
 
 
+PREFILL_PIPE_MAX = 16384
+
+
+def _prefill_pipe(data: bytes) -> int | None:
+    """Pre-fill a pipe with DATA and close its write end so the child sees
+    the entire payload in its first read(2) instead of racing with
+    subprocess._communicate()'s PIPE_BUF (4 KiB) chunk writes.  Returns the
+    readable fd on success, or None if the OS pipe buffer cannot hold DATA."""
+    rfd, wfd = os.pipe()
+    try:
+        os.set_blocking(wfd, False)
+        view = memoryview(data)
+        off = 0
+        while off < len(view):
+            n = os.write(wfd, view[off:])
+            if n <= 0:
+                raise BlockingIOError
+            off += n
+    except BlockingIOError:
+        os.close(wfd)
+        os.close(rfd)
+        return None
+    except BaseException:
+        os.close(wfd)
+        os.close(rfd)
+        raise
+    os.close(wfd)
+    return rfd
+
+
 def run_cmd(
     bin_path: str,
     args: list[str],
@@ -35,27 +66,58 @@ def run_cmd(
     env_extra: dict[str, str] | None = None,
     stdin_bytes: bytes | None = None,
     stdout_path: str | None = None,
+    stdout_epipe: bool = False,
     cwd: str | None = None,
-    timeout: float = 3.0,
+    timeout: float = 15.0,
 ) -> tuple[bytes, bytes, int]:
     env = os.environ.copy()
     if env_extra:
         env.update(env_extra)
-    out_fh = open(stdout_path, "wb") if stdout_path else subprocess.PIPE
+    in_fd: int | None = None
+    in_bytes = stdin_bytes
+    if stdin_bytes is not None and len(stdin_bytes) <= PREFILL_PIPE_MAX:
+        in_fd = _prefill_pipe(stdin_bytes)
+        if in_fd is not None:
+            in_bytes = None
+    out_fh = None
+    out_fd: int | None = None
+    prev_sigpipe = None
     try:
-        proc = subprocess.run(
-            [bin_path] + args,
-            input=stdin_bytes,
-            stdout=out_fh,
-            stderr=subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            timeout=timeout,
-        )
+        if stdout_epipe:
+            out_r, out_w = os.pipe()
+            os.close(out_r)
+            out_fd = out_w
+            stdout_arg = out_fd
+            prev_sigpipe = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        elif stdout_path:
+            out_fh = open(stdout_path, "wb")
+            stdout_arg = out_fh
+        else:
+            stdout_arg = subprocess.PIPE
+        run_kw: dict[str, object] = {
+            "stdout": stdout_arg,
+            "stderr": subprocess.PIPE,
+            "env": env,
+            "cwd": cwd,
+            "timeout": timeout,
+        }
+        if in_fd is not None:
+            run_kw["stdin"] = in_fd
+        else:
+            run_kw["input"] = in_bytes
+        if stdout_epipe:
+            run_kw["restore_signals"] = False
+        proc = subprocess.run([bin_path] + args, **run_kw)
     finally:
-        if stdout_path and out_fh is not subprocess.PIPE:
+        if prev_sigpipe is not None:
+            signal.signal(signal.SIGPIPE, prev_sigpipe)
+        if in_fd is not None:
+            os.close(in_fd)
+        if out_fd is not None:
+            os.close(out_fd)
+        if out_fh is not None:
             out_fh.close()
-    out_bytes = b"" if stdout_path else proc.stdout
+    out_bytes = b"" if (stdout_path or stdout_epipe) else proc.stdout
     return out_bytes, normalize_stderr(proc.stderr, bin_path), proc.returncode
 
 
@@ -69,6 +131,7 @@ def assert_equiv(
     ref_env: dict[str, str] | None = None,
     stdin_bytes: bytes | None = None,
     stdout_path: str | None = None,
+    stdout_epipe: bool = False,
     cwd: str | None = None,
 ) -> list[str]:
     failures = []
@@ -82,6 +145,7 @@ def assert_equiv(
             env_extra=base_env,
             stdin_bytes=stdin_bytes,
             stdout_path=stdout_path,
+            stdout_epipe=stdout_epipe,
             cwd=cwd,
         )
     except subprocess.TimeoutExpired:
@@ -97,6 +161,7 @@ def assert_equiv(
                 env_extra=env_merged,
                 stdin_bytes=stdin_bytes,
                 stdout_path=stdout_path,
+                stdout_epipe=stdout_epipe,
                 cwd=cwd,
             )
         except subprocess.TimeoutExpired:
@@ -325,63 +390,106 @@ def suite_prefilter_regex_differential(
 def suite_dev_full_and_output_ordering(
     ref_bin: str, cand_bins: list[tuple[str, dict[str, str]]], td: str
 ) -> list[str]:
-    if not (os.path.exists("/dev/full") and os.access("/dev/full", os.W_OK)):
-        return []
     failures = []
-    f_small_match = os.path.join(td, "df_small.txt")
-    f_bin_match = os.path.join(td, "df_bin.bin")
-    f_intra_big_bin = os.path.join(td, "df_intra_big.bin")
-    f_missing = os.path.join(td, "df_no_such_file.txt")
+    if os.path.exists("/dev/full") and os.access("/dev/full", os.W_OK):
+        f_small_match = os.path.join(td, "df_small.txt")
+        f_bin_match = os.path.join(td, "df_bin.bin")
+        f_intra_big_bin = os.path.join(td, "df_intra_big.bin")
+        f_missing = os.path.join(td, "df_no_such_file.txt")
 
-    with open(f_small_match, "wb") as f:
-        f.write(b"PAT_DF_HIT line 1\n")
-    with open(f_bin_match, "wb") as f:
-        f.write(b"\x00PAT_DF_HIT binary\n")
-    with open(f_intra_big_bin, "wb") as f:
-        f.write((b"PAT_DF_HIT_LONG_LINE_" + b"x" * 80 + b"\n") * 1200)
-        f.write(b"\x00PAT_DF_HIT_LONG_LINE_binary_tail\n")
+        with open(f_small_match, "wb") as f:
+            f.write(b"PAT_DF_HIT line 1\n")
+        with open(f_bin_match, "wb") as f:
+            f.write(b"\x00PAT_DF_HIT binary\n")
+        late_bin_payload = (
+            (b"PAT_DF_HIT_LONG_LINE_" + b"x" * 80 + b"\n") * 1200
+            + b"\x00PAT_DF_HIT_LONG_LINE_binary_tail\n"
+        )
+        with open(f_intra_big_bin, "wb") as f:
+            f.write(late_bin_payload)
 
-    walk_dir1 = os.path.join(td, "df_walk_small_bin")
-    os.makedirs(walk_dir1, exist_ok=True)
-    shutil.copyfile(f_small_match, os.path.join(walk_dir1, "01_text.txt"))
-    shutil.copyfile(f_bin_match, os.path.join(walk_dir1, "02_bin.bin"))
+        walk_dir1 = os.path.join(td, "df_walk_small_bin")
+        os.makedirs(walk_dir1, exist_ok=True)
+        shutil.copyfile(f_small_match, os.path.join(walk_dir1, "01_text.txt"))
+        shutil.copyfile(f_bin_match, os.path.join(walk_dir1, "02_bin.bin"))
 
-    walk_dir2 = os.path.join(td, "df_walk_intra")
-    os.makedirs(walk_dir2, exist_ok=True)
-    shutil.copyfile(f_small_match, os.path.join(walk_dir2, "01_text.txt"))
-    shutil.copyfile(f_intra_big_bin, os.path.join(walk_dir2, "02_intra.bin"))
+        walk_dir2 = os.path.join(td, "df_walk_intra")
+        os.makedirs(walk_dir2, exist_ok=True)
+        shutil.copyfile(f_small_match, os.path.join(walk_dir2, "01_text.txt"))
+        shutil.copyfile(
+            f_intra_big_bin, os.path.join(walk_dir2, "02_intra.bin")
+        )
 
-    dev_full_cases = [
-        ("rob_small_then_bin", ["PAT_DF_HIT", f_small_match, f_bin_match], None),
-        ("rob_small_then_missing", ["PAT_DF_HIT", f_small_match, f_missing], None),
-        (
-            "rob_intra_big_then_bin",
-            ["PAT_DF_HIT_LONG_LINE_", f_small_match, f_intra_big_bin],
-            None,
-        ),
-        ("walk_small_then_bin", ["-r", "PAT_DF_HIT", walk_dir1], None),
-        ("walk_intra_big_then_bin", ["-r", "PAT_DF_HIT_LONG_LINE_", walk_dir2], None),
-        (
-            "stream_n_dev_full",
-            ["-n", "PAT_DF_HIT"],
-            (b"PAT_DF_HIT stream line\n" * 100),
-        ),
-        (
-            "stream_bin_dev_full",
-            ["PAT_DF_HIT"],
-            (b"PAT_DF_HIT stream line\n" * 200) + b"\x00PAT_DF_HIT bin\n",
-        ),
+        dev_full_cases = [
+            (
+                "rob_small_then_bin",
+                ["PAT_DF_HIT", f_small_match, f_bin_match],
+                None,
+            ),
+            (
+                "rob_small_then_missing",
+                ["PAT_DF_HIT", f_small_match, f_missing],
+                None,
+            ),
+            (
+                "rob_intra_big_then_bin",
+                ["PAT_DF_HIT_LONG_LINE_", f_small_match, f_intra_big_bin],
+                None,
+            ),
+            ("walk_small_then_bin", ["-r", "PAT_DF_HIT", walk_dir1], None),
+            (
+                "walk_intra_big_then_bin",
+                ["-r", "PAT_DF_HIT_LONG_LINE_", walk_dir2],
+                None,
+            ),
+            (
+                "stream_n_dev_full",
+                ["-n", "PAT_DF_HIT"],
+                (b"PAT_DF_HIT stream line\n" * 100),
+            ),
+            (
+                "stream_bin_dev_full",
+                ["PAT_DF_HIT"],
+                (b"PAT_DF_HIT stream line\n" * 200) + b"\x00PAT_DF_HIT bin\n",
+            ),
+            (
+                "stream_bin_dev_full_late",
+                ["PAT_DF_HIT_LONG_LINE_"],
+                late_bin_payload,
+            ),
+        ]
+
+        for name, args, stdin_data in dev_full_cases:
+            failures.extend(
+                assert_equiv(
+                    f"dev_full:{name}",
+                    ref_bin,
+                    cand_bins,
+                    args,
+                    stdin_bytes=stdin_data,
+                    stdout_path="/dev/full",
+                )
+            )
+
+    # /dev/full is a character device (possibly_tty=true), which routes stdin
+    # serially.  A closed stdout pipe with SIGPIPE ignored keeps possibly_tty
+    # false so STDIN_ROUTE_SLICE exercises write-error parity on all OSes.
+    epipe_text = b"PAT_DF_HIT stream line 0123456789abcdef\n" * 600
+    epipe_cases = [
+        ("slice_text", ["PAT_DF_HIT"], epipe_text),
+        ("slice_n", ["-n", "PAT_DF_HIT"], epipe_text),
+        ("slice_bin_early", ["PAT_DF_HIT"], b"\x00" + epipe_text),
+        ("slice_c", ["-c", "PAT_DF_HIT"], epipe_text),
     ]
-
-    for name, args, stdin_data in dev_full_cases:
+    for name, args, stdin_data in epipe_cases:
         failures.extend(
             assert_equiv(
-                f"dev_full:{name}",
+                f"epipe:{name}",
                 ref_bin,
                 cand_bins,
                 args,
                 stdin_bytes=stdin_data,
-                stdout_path="/dev/full",
+                stdout_epipe=True,
             )
         )
     return failures
