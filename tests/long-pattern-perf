@@ -45,8 +45,37 @@ base_ms=$(cat base-ms)
 # false-positive failures while skipping the test on few other systems.
 test 800 -lt "$base_ms" && skip_ "this base-case test took too long"
 
-returns_ 0 user_time_ 1 grep -f re-10x in > b10x-ms \
-    || framework_failure_ 'failed to compute 10x timing'
+# Repeat the base pattern enough times inside one user_time_ call so coarse
+# 10 ms times(2) tick granularity cannot skew the 10x/1x ratio on fast builds.
+reps=1
+while test "$base_ms" -lt 50 && test "$reps" -lt 256; do
+  reps=$(expr "$reps" \* 4)
+  returns_ 0 user_time_ 0 sh -c '
+    i=0
+    while test "$i" -lt "$1"; do
+      grep -f re in
+      test $? -eq 1 || exit 1
+      i=$((i + 1))
+    done
+  ' sh "$reps" > base-ms \
+      || framework_failure_ 'failed to compute calibrated baseline timing'
+  base_ms=$(cat base-ms)
+done
+
+if test "$reps" -eq 1; then
+  returns_ 0 user_time_ 1 grep -f re-10x in > b10x-ms \
+      || framework_failure_ 'failed to compute 10x timing'
+else
+  returns_ 0 user_time_ 0 sh -c '
+    i=0
+    while test "$i" -lt "$1"; do
+      grep -f re-10x in
+      test $? -eq 1 || exit 1
+      i=$((i + 1))
+    done
+  ' sh "$reps" > b10x-ms \
+      || framework_failure_ 'failed to compute 10x timing'
+fi
 b10x_ms=$(cat b10x-ms)
 
 # Increasing the length of the regular expression by a factor

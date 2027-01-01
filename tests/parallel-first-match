@@ -1,0 +1,215 @@
+#! /bin/sh
+# Check grep -m on files that are large enough for threads to look ahead
+# for the next match; see src/lookahead.c.  The reader must print what it
+# would have printed without them.  Most inputs below break if one rule of
+# the lookahead does; grep-helpers-unit covers the other rules.
+#
+# In grep-shrunk the lookahead starts after the first read of 96 KiB and
+# searches blocks of 8 KiB from there on, 3 KiB at a time.  Every line is
+# 64 bytes unless an input changes that, so blocks start at line starts.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+pl_have_shrunk=yes
+PL_NO_BASE=yes
+PL_TIMEOUT=${PL_TIMEOUT:-30}
+
+$PERL -e '
+  # put (FILE, OFFSET, BYTES, ...) overwrites parts of 4096 lines.
+  sub put {
+    my $f = shift;
+    my $s = ("." x 63 . "\n") x 4096;
+    while (@_) { my ($o, $b) = splice (@_, 0, 2);
+                 substr ($s, $o, length $b) = $b; }
+    open my $h, ">", $f or die "$f: $!";
+    print $h $s; close $h or die "$f: $!";
+  }
+  my $read = 96 * 1024;
+  sub block { return $read + 8192 * $_[0]; }
+  my $fatal = "h" x 24 . "x";
+
+  put ("none");
+  put ("small");
+  truncate ("small", 100 * 1024) or die $!;
+  put ("early", 640, "NEEDLE");
+  put ("first", block (1) + 133, "NEEDLE", block (5) + 64, "NEEDLE");
+  put ("start", block (3), "NEEDLE");
+  put ("residue", $read - 64, "a" x 127, block (3), "NEEDLE\n");
+  put ("cross", block (3) - 1, ".", block (3) + 10, "NEEDLE");
+  put ("long", block (2) + 127, "." x 20000 . "NEEDLE");
+  put ("partial", $read - 1, ".", $read - 30, "NEEDLE");
+  put ("split", $read - 1, ".", $read - 3, "NEEDLE");
+  put ("nul_before", block (2) + 10, "\0", block (2) + 74, "NEEDLE");
+  put ("nul_after", 2 * $read - 600, "NEEDLE", 2 * $read + 100, "\0");
+  put ("uncached", 152000, "NEEDLE");
+  put ("last", 4096 * 64 - 20, "NEEDLE");
+  truncate ("last", 4096 * 64 - 1) or die $!;
+  put ("fatal_after", block (1) + 133, "NEEDLE",
+       map { (block ($_), $fatal) } 2 .. 15);
+  put ("fatal_before", block (1), $fatal, block (5) + 64, "NEEDLE");
+  put ("fatal_first", block (0) + 64, $fatal, block (5) + 64, "NEEDLE");
+  put ("fatal_nul", block (0) + 64, $fatal, block (5), "\0");
+  # Records for -z of 16 lines each, with the match in the last line.
+  put ("records", (map { (1024 * $_ - 1, "\0") } 1 .. 256),
+       $read + 970, "NEEDLE");
+' || framework_failure_
+
+inputs='none early first start residue cross long partial split nul_before
+        nul_after uncached last'
+
+# If this build can look ahead, make sure that it does, but only when it
+# helps and is safe.
+if env GREP_ROUTE_LOG=list pl_bin/shrunk/grep | grep '^lookahead$' \
+     > /dev/null; then
+  PL_ENV=GREP_LOOK_CACHED=999999999
+  for args in -m1 -m2 -m99 -nm1 -bm1 -nbHTm1 -om1 -am1 -Im1 \
+              '--color=always -m1' '--line-buffered -m1' -Fm1 -Em1 -im1 \
+              -wm1 '-r -m1'
+  do
+    pl_route lookahead - $args NEEDLE first
+  done
+  pl_route lookahead - -m1 NEEDLE none
+  for args in '' -m0 -m-1 -vm9999 '-vm9999 -e ^$' '-m1 -e ^$' -cm1 -lm1 \
+              -Lm1 -qm1 '-m1 -A1' '-m1 -B1' '-m1 -C0'
+  do
+    pl_route '!lookahead' - $args -e NEEDLE first
+  done
+  pl_route '!lookahead' - -m1 NEEDLE early
+  pl_route '!lookahead' - -m1 NEEDLE small
+  pl_route '!lookahead' - -zm1 NEEDLE records
+  pl_route '!lookahead' - -m1 NEEDLE first none
+  pl_route '!lookahead' first -m1 NEEDLE
+  PL_ROUTE_THREADS=1
+  pl_route '!lookahead' - -m1 NEEDLE first
+  unset PL_ROUTE_THREADS
+  # Searching the lines past the match could overflow a worker's stack,
+  # and so could compiling a longer pattern than the second one below.
+  pl_route '!lookahead' - -m1 -E '(E)\1DLE' first
+  for levels in 2000 2100; do
+    nested=$($PERL -e 'print "(" x $ARGV[0], "NEEDL[E-G]", ")" x $ARGV[0]' \
+             $levels)
+    test $levels = 2000 && not= || not=!
+    pl_route "${not}lookahead" - -m1 -E "$nested" first
+  done
+  # Serial grep might not search the lines before a null byte.
+  pl_route lookahead - -Im1 -F NEEDLE first
+  pl_route '!lookahead' - -Im1 -E 'NEEDL[E-G]' first
+  # Its first block is not cached.
+  PL_ENV=GREP_LOOK_CACHED=98304
+  pl_route '!lookahead' - -m1 NEEDLE first
+fi
+
+# Whichever thread is slow, the first match wins.  The main thread searches
+# alone until a worker has claimed a block, so hold it up at look_main.
+main='delay=look_main:5000'
+PL_CANDS="shrunk:8:plain shrunk:2:$main shrunk:8:$main"
+PL_CANDS="$PL_CANDS shrunk:2:$main;look_second_block:20000"
+PL_CANDS="$PL_CANDS shrunk:8:$main;look_second_block:20000"
+PL_CANDS="$PL_CANDS shrunk:8:$main;look_enter:3000"
+for cached in 999999999 150000; do
+  PL_ENV=GREP_LOOK_CACHED=$cached
+  for f in $inputs; do
+    pl_check "chunk" - -nbm1 NEEDLE $f
+    pl_check "chunk" - -wm2 NEEDLE $f
+  done
+  # The matchers look at the newline before the line.
+  pl_check "chunk" - -xm1 NEEDLE residue
+  pl_check "chunk" - -m1 '^NEEDLE' residue
+done
+
+# A fatal error of the matcher counts only if the reader gets that far.
+PL_ENV=GREP_LOOK_CACHED=999999999
+pcre='(*LIMIT_MATCH=100)(h+)+$|NEEDLE'
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" \
+  grep -P "$pcre" fatal_before > /dev/null 2>&1
+if test $? = 2; then
+  pl_check "chunk" - -nm1 -P "$pcre" fatal_after
+  pl_check "chunk" - -nm1 -P "$pcre" fatal_before
+  pl_check "chunk" - -nm1 -P "$pcre" fatal_first
+  pl_check "chunk" - -Im1 -P "$pcre" fatal_nul
+fi
+
+# Reads that are cut short, are interrupted or fail, and threads that do
+# not start.
+if pl_build_shim; then
+  PL_CANDS="shrunk:8:$main"
+  for chaos in CHAOS_PREAD_SHORT=0.5 CHAOS_PREAD_SHORT=1:100 \
+               CHAOS_PREAD_EINTR=0.5 CHAOS_PREAD_EIO_AT=1 \
+               CHAOS_PREAD_EIO_AT=5 CHAOS_FAIL_PTHREAD_AT=1 \
+               CHAOS_FAIL_PTHREAD_AT=3
+  do
+    PL_ENV="GREP_LOOK_CACHED=999999999 $chaos LD_PRELOAD=$PWD/chaos-shim.so"
+    for f in $inputs; do
+      pl_check "chunk" - -nbm1 NEEDLE $f
+    done
+  done
+fi
+PL_ENV=
+
+# A file that changes between the searches of two blocks.  The newline
+# that ends block 1 appears after block 2 has looked for it there, so
+# that neither has the line in between.  The reader must not skip it.
+# Two delays keep a worker and the main thread from block 1 for a while.
+cp none changing || framework_failure_
+$PERL -e '
+  sub put { sysseek (F, $_[0], 0) && syswrite (F, $_[1]) or die $!; }
+  open F, "+<", "changing" or die $!;
+  my $end = 96 * 1024 + 2 * 8192;
+  put ($end - 1, ".NEEDLE");
+  my $pid = fork;
+  defined $pid or die $!;
+  if (!$pid) {
+    $ENV{GREP_THREADS} = 8;
+    $ENV{GREP_LOOK_CACHED} = 999999999;
+    $ENV{GREP_DELAY_AT} = "look_main:300000,look_second_block:400000";
+    open STDOUT, ">", "changing.out" or die $!;
+    exec "pl_bin/shrunk/grep", "-om1", "NEEDLE", "changing";
+    die $!;
+  }
+  select undef, undef, undef, 0.15;
+  put ($end - 1, "\n");
+  waitpid $pid, 0;
+  exit $? >> 8;
+' || pl_fail=1
+echo NEEDLE > exp
+compare exp changing.out || pl_fail=1
+
+# Threads need memory that a limit may not allow.  They might get by with
+# it once in a while, so check that there are none.
+if (ulimit -d 40000 && pl_bin/shrunk/grep -V) > /dev/null 2>&1; then
+  env GREP_THREADS=1 pl_bin/rel/grep -nm1 NEEDLE last > exp || pl_fail=1
+  (ulimit -d 40000 &&
+   env GREP_THREADS=32 GREP_LOOK_CACHED=999999999 \
+     GREP_ROUTE_LOG="$PWD/limit.log" pl_bin/shrunk/grep -nm1 NEEDLE last \
+     > limit.out 2>&1) || pl_fail=1
+  compare exp limit.out || pl_fail=1
+  grep '^lookahead' limit.log && pl_fail=1
+fi
+
+# A write error, and output to the file being searched.
+for bin in rel shrunk; do
+  if test -w /dev/full && test -c /dev/full; then
+    env GREP_THREADS=8 GREP_LOOK_CACHED=999999999 \
+      PATH="$(pl_bin_dir $bin):$PATH" \
+      grep -m1 NEEDLE first > /dev/full 2> full.$bin
+    echo $? >> full.$bin
+    compare full.rel full.$bin || pl_fail=1
+  fi
+  cp first same.$bin || framework_failure_
+  env GREP_THREADS=8 GREP_LOOK_CACHED=999999999 \
+    PATH="$(pl_bin_dir $bin):$PATH" \
+    grep -nm1 NEEDLE same.$bin >> same.$bin || pl_fail=1
+done
+compare same.rel same.shrunk || pl_fail=1
+
+pl_summary
+Exit $pl_fail

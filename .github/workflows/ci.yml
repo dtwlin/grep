@@ -1,0 +1,857 @@
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CHECK_PROGS: >-
+    grep-hooks grep-shrunk dfa-prefilter-test dfa-sentinel-test
+    dfasearch-unit-test grep-helpers-test kwsearch-unit-test
+    kwset-unit-test pcresearch-unit-test
+  CHECK_PROGS_NOPCRE: >-
+    grep-hooks grep-shrunk dfa-prefilter-test dfa-sentinel-test
+    dfasearch-unit-test grep-helpers-test kwsearch-unit-test
+    kwset-unit-test
+  UNIT_PARALLEL_TESTS: >-
+    dfa-prefilter-unit dfa-sentinel-unit dfasearch-unit
+    grep-helpers-unit kwsearch-unit kwset-unit pcresearch-unit
+    parallel-binary-boundaries parallel-boundary-cases
+    parallel-chunk-matrix-gaps parallel-chunked-mmap
+    parallel-cli-flags parallel-correctness-regressions
+    parallel-coverage-complete
+    parallel-coverage-edge-cases parallel-delay-sites
+    parallel-early-exit parallel-env-limits
+    parallel-exhaustive-gaps parallel-fault-injection
+    parallel-first-match parallel-flag-pairwise parallel-gcov-branches
+    parallel-io-faults parallel-kwset-ac parallel-locales
+    parallel-matrix parallel-multithread-cases parallel-os-edges
+    parallel-pcre-must parallel-prefilter-log parallel-refactor
+    parallel-route-trace parallel-sched-fuzz
+    parallel-shrunk-limits parallel-stage1-optim
+    parallel-stream-faults parallel-stream-stdin
+    parallel-stress-test parallel-system parallel-tree-walk parallel-walk-faults
+
+jobs:
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: avx2
+            name: Linux x86-64 (AVX2)
+            cc_args: "CC=clang AR=llvm-ar RANLIB=llvm-ranlib"
+            cflags: >-
+              -O3 -march=native -flto=thin -fno-plt
+              -fomit-frame-pointer -falign-functions=32
+            ldflags: >-
+              -O3 -march=native -flto=thin -fuse-ld=lld -Wl,-O2
+              -Wl,--gc-sections -Wl,--as-needed -Wl,-z,relro,-z,now
+            simd_tag: "AVX2"
+          - variant: swar
+            name: Linux x86-64 (SWAR Portable)
+            cc_args: "CC=clang"
+            cflags: "-O3 -mno-avx2"
+            ldflags: ""
+            simd_tag: "SWAR"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint build-essential clang gettext gperf \
+            libpcre2-dev lld llvm locales-all pkg-config texinfo wget xz-utils
+
+      - name: Smoke-test fresh-clone make install
+        if: matrix.variant == 'avx2'
+        run: |
+          tmp="$RUNNER_TEMP/make-install-smoke"
+          rm -rf "$tmp"
+          mkdir -p "$tmp/home"
+          (
+            set -eu
+            export HOME="$tmp/home"
+            git config --global protocol.file.allow always
+            git config --global \
+              url."$PWD/gnulib".insteadOf \
+              https://git.savannah.gnu.org/git/gnulib
+            git clone --no-checkout "$PWD" "$tmp/grep"
+            git -C "$tmp/grep" fetch "$PWD" HEAD
+            git -C "$tmp/grep" checkout --detach FETCH_HEAD
+            cd "$tmp/grep"
+            test ! -e Makefile
+            test ! -e configure
+            if make; then
+              echo "bare make should fail before setup" >&2
+              exit 1
+            fi
+            test ! -e Makefile
+            test ! -e "$HOME/.local"
+            make -n install
+            test ! -e Makefile
+            test ! -e configure
+            test ! -e "$HOME/.local"
+            make install
+            "$HOME/.local/bin/grep" --version \
+              | grep -F 'Supercharged grep'
+            readelf -p .comment "$HOME/.local/bin/grep" | grep -F 'clang'
+            readelf -p .comment "$HOME/.local/bin/grep" | grep -F 'LLD'
+            readelf -d "$HOME/.local/bin/grep" | grep -F 'BIND_NOW'
+            test -L GNUmakefile
+            test ! -L lib/dfa.c
+            test ! -L lib/kwset.c
+            git diff --exit-code
+            cs_before=$(sha256sum config.status)
+            make install
+            cs_after=$(sha256sum config.status)
+            test "$cs_before" = "$cs_after"
+            make uninstall
+            for bin in grep egrep fgrep; do
+              test ! -e "$HOME/.local/bin/$bin"
+            done
+          )
+          rm -rf "$tmp"
+
+      - name: Cache baseline grep
+        id: cache-baseline
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/grep-baseline
+          key: >-
+            ${{ runner.os }}-${{ runner.arch }}-baseline-e187ca5-${{
+            steps.gnulib-rev.outputs.sha }}
+
+      - name: Build baseline grep
+        if: steps.cache-baseline.outputs.cache-hit != 'true'
+        run: |
+          benchmarks/build_baseline.sh --gnulib gnulib \
+            --out benchmarks/grep-baseline --jobs "$(nproc)"
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure
+        run: |
+          ./configure --disable-gcc-warnings \
+            ${{ matrix.cc_args }} \
+            CFLAGS="${{ matrix.cflags }}" \
+            LDFLAGS="${{ matrix.ldflags }}"
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          make -C src $CHECK_PROGS -j"$(nproc)"
+
+      - name: Verify binary & version string
+        run: |
+          ./src/grep --version
+          ver_re='^Supercharged grep v([0-9]+\.[0-9]+(\.[0-9]+)*'
+          ver_re="${ver_re}(-[0-9]+-g[0-9a-f]+)?|"
+          ver_re="${ver_re}[0-9]{4}\.[0-9]{2}\.[0-9]{2}\+g[0-9a-f]+)(-dirty)? "
+          ./src/grep --version | ./src/grep -E "$ver_re"
+          ./src/grep --version | ./src/grep -F "${{ matrix.simd_tag }})"
+          readelf -p .comment ./src/grep | grep -F 'clang'
+          if test "${{ matrix.variant }}" = avx2; then
+            readelf -p .comment ./src/grep | grep -F 'LLD'
+          fi
+
+      - name: Run test suite
+        run: |
+          make check -C tests -j"$(nproc)" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }
+
+      - name: Run conformance, tree traversal & kwset fuzzing
+        run: |
+          python3 benchmarks/run_benchmarks.py --conformance-only
+          python3 benchmarks/tree_conformance.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --work-dir=/tmp/tc-ci \
+            --quick \
+            --threads=2,4,16
+          python3 benchmarks/kwset_diff.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --cases=300 \
+            --threads=2,8
+
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: asan-ubsan
+            name: Linux x86-64 (ASan + UBSan)
+            cflags: >-
+              -U_FORTIFY_SOURCE -g -O1 -mavx2
+              -fsanitize=address,undefined -fno-omit-frame-pointer
+            ldflags: "-fsanitize=address,undefined"
+          - variant: tsan
+            name: Linux x86-64 (TSan)
+            cflags: >-
+              -U_FORTIFY_SOURCE -g -O1 -mavx2
+              -fsanitize=thread -fno-omit-frame-pointer
+            ldflags: "-fsanitize=thread"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint build-essential gettext gperf \
+            libpcre2-dev locales-all pkg-config texinfo wget xz-utils
+
+      - name: Cache baseline grep
+        id: cache-baseline
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/grep-baseline
+          key: >-
+            ${{ runner.os }}-${{ runner.arch }}-baseline-e187ca5-${{
+            steps.gnulib-rev.outputs.sha }}
+
+      - name: Build baseline grep
+        if: steps.cache-baseline.outputs.cache-hit != 'true'
+        run: |
+          benchmarks/build_baseline.sh --gnulib gnulib \
+            --out benchmarks/grep-baseline --jobs "$(nproc)"
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure (${{ matrix.variant }})
+        run: |
+          ./configure --disable-gcc-warnings \
+            CC=gcc \
+            CFLAGS="${{ matrix.cflags }}" \
+            LDFLAGS="${{ matrix.ldflags }}"
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          make -C src $CHECK_PROGS -j"$(nproc)"
+
+      - name: Run unit & parallel test suite under sanitizer
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          TSAN_OPTIONS: >-
+            halt_on_error=1:second_deadlock_stack=1:report_thread_leaks=1
+          # Sanitized grep is several times slower; a hang times out.
+          PL_TIMEOUT: "300"
+          DELAY_USEC: "400"
+        run: |
+          make check -C tests -j"$(nproc)" \
+            TESTS="$UNIT_PARALLEL_TESTS" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }
+
+      - name: Run tree traversal & differential fuzzing under sanitizer
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          python3 benchmarks/tree_conformance.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --work-dir=/tmp/tc-san \
+            --quick \
+            --wide-count=2000 \
+            --threads=2,8 \
+            --only=many \
+            --only=adv-r \
+            --only=adv-R \
+            --only=comb \
+            --only=fifo \
+            --only=walk- \
+            --only=large-clean.txt \
+            --only=large-enc.txt \
+            --only=large-nul_mid.txt
+          python3 benchmarks/kwset_diff.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --cases=200 \
+            --threads=2,8
+
+  macos:
+    name: macOS x86-64 (macos-15-intel)
+    # macOS ARM64 hosted runners (macos-latest / macos-15) currently hit
+    # 15-minute GitHub capacity cancellations; use the Intel pool for CI.
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install Homebrew dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          for pkg in autoconf automake gettext gperf texinfo wget xz \
+                     pcre2; do
+            brew list --versions "$pkg" >/dev/null 2>&1 \
+              || brew install "$pkg"
+          done
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkgconf || brew install pkg-config
+          fi
+          echo "$(brew --prefix texinfo)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+          echo "ACLOCAL_PATH=$(brew --prefix)/share/aclocal" \
+            >> "$GITHUB_ENV"
+
+      - name: Smoke-test fresh-clone make install
+        run: |
+          tmp="$RUNNER_TEMP/make-install-smoke"
+          rm -rf "$tmp"
+          mkdir -p "$tmp/home"
+          (
+            set -eu
+            export HOME="$tmp/home"
+            texi_bin="$(brew --prefix texinfo)/bin"
+            gtxt_bin="$(brew --prefix gettext)/bin"
+            clean_path=$(printf '%s\n' "$PATH" | tr ':' '\n' \
+              | grep -Fvx -e "$texi_bin" -e "$gtxt_bin" \
+              | paste -sd ':' -)
+            export PATH="$clean_path"
+            unset ACLOCAL_PATH
+            git config --global protocol.file.allow always
+            git config --global \
+              url."$PWD/gnulib".insteadOf \
+              https://git.savannah.gnu.org/git/gnulib
+            git clone --no-checkout "$PWD" "$tmp/grep"
+            git -C "$tmp/grep" fetch "$PWD" HEAD
+            git -C "$tmp/grep" checkout --detach FETCH_HEAD
+            cd "$tmp/grep"
+            test ! -e Makefile
+            test ! -e configure
+            if make; then
+              echo "bare make should fail before setup" >&2
+              exit 1
+            fi
+            test ! -e Makefile
+            test ! -e "$HOME/.local"
+            make -n install
+            test ! -e Makefile
+            test ! -e configure
+            test ! -e "$HOME/.local"
+            make install
+            "$HOME/.local/bin/grep" --version \
+              | grep -F 'Supercharged grep'
+            test -L GNUmakefile
+            test ! -L lib/dfa.c
+            test ! -L lib/kwset.c
+            git diff --exit-code
+            cs_before=$(shasum -a 256 config.status)
+            make install
+            cs_after=$(shasum -a 256 config.status)
+            test "$cs_before" = "$cs_after"
+            make uninstall
+            for bin in grep egrep fgrep; do
+              test ! -e "$HOME/.local/bin/$bin"
+            done
+          )
+          rm -rf "$tmp"
+
+      - name: Cache baseline grep
+        id: cache-baseline
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/grep-baseline
+          key: >-
+            ${{ runner.os }}-${{ runner.arch }}-baseline-e187ca5-${{
+            steps.gnulib-rev.outputs.sha }}
+
+      - name: Build baseline grep
+        if: steps.cache-baseline.outputs.cache-hit != 'true'
+        run: |
+          ncpus=$(sysctl -n hw.ncpu)
+          benchmarks/build_baseline.sh --gnulib gnulib \
+            --out benchmarks/grep-baseline --jobs "$ncpus"
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure
+        run: ./configure --disable-gcc-warnings CFLAGS="-O3 -mno-avx2"
+
+      - name: Build
+        run: |
+          ncpus=$(sysctl -n hw.ncpu)
+          make -j"$ncpus"
+          make -C src $CHECK_PROGS -j"$ncpus"
+
+      - name: Verify binary & version string
+        run: |
+          ./src/grep --version
+          ver_re='^Supercharged grep v([0-9]+\.[0-9]+(\.[0-9]+)*'
+          ver_re="${ver_re}(-[0-9]+-g[0-9a-f]+)?|"
+          ver_re="${ver_re}[0-9]{4}\.[0-9]{2}\.[0-9]{2}\+g[0-9a-f]+)(-dirty)? "
+          ./src/grep --version | ./src/grep -E "$ver_re"
+          ./src/grep --version | ./src/grep -F "SWAR)"
+
+      - name: Run unit & parallel test suite
+        env:
+          DELAY_USEC: "400"
+          CHAOS_SEEDS: "1"
+          PL_TIMEOUT: "20"
+        run: |
+          ncpus=$(sysctl -n hw.ncpu)
+          perl -e 'alarm 600; exec @ARGV or die $!' \
+            make check -C tests -j"$ncpus" \
+            TESTS="$UNIT_PARALLEL_TESTS" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }
+
+      - name: Run tree traversal & multi-pattern conformance
+        run: |
+          {
+            python3 benchmarks/tree_conformance.py \
+              --baseline=benchmarks/grep-baseline \
+              --candidate=src/grep \
+              --work-dir=/tmp/tc-mac \
+              --quick \
+              --threads=2,4 &&
+            python3 benchmarks/kwset_diff.py \
+              --baseline=benchmarks/grep-baseline \
+              --candidate=src/grep \
+              --cases=200 \
+              --threads=2,8
+          } 2>&1 | tee /tmp/mac-conf.log
+          rc=${PIPESTATUS[0]}
+          if test "$rc" -ne 0; then
+            python3 - <<'PYEOF'
+          lines = [l.strip() for l in
+                   open("/tmp/mac-conf.log", errors="replace") if l.strip()]
+          p = lines[-32:]
+          for i in range(0, len(p), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit "$rc"
+          fi
+
+  coverage:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: avx2
+            name: Coverage (AVX2)
+            cflags: >-
+              -O0 -g -march=native --coverage -fprofile-update=atomic
+          - variant: swar
+            name: Coverage (SWAR)
+            cflags: >-
+              -O0 -g -mno-avx2 --coverage -fprofile-update=atomic
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint build-essential gettext gperf \
+            libpcre2-dev locales-all pkg-config wget xz-utils
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure (${{ matrix.variant }} gcov)
+        run: |
+          ./configure --disable-gcc-warnings \
+            CC=gcc \
+            CFLAGS="${{ matrix.cflags }}" \
+            LDFLAGS="--coverage"
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          make -C src $CHECK_PROGS -j"$(nproc)"
+
+      - name: Run full test suite
+        env:
+          PL_TIMEOUT: "180"
+        run: |
+          make check -C tests -j"$(nproc)" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }
+
+      - name: Check coverage thresholds
+        run: |
+          python3 benchmarks/coverage_report.py \
+            --build-dir=. \
+            --variant="${{ matrix.variant }}" \
+            --check-thresholds \
+            --summary-file="$GITHUB_STEP_SUMMARY"
+
+  build-matrix:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: no-pcre
+            name: Linux (no-PCRE)
+            configure_args: "--disable-perl-regexp --disable-gcc-warnings"
+            cc: "clang"
+            cflags: "-O2 -march=native"
+          - id: included-regex
+            name: Linux (included-regex)
+            configure_args: "--with-included-regex --disable-gcc-warnings"
+            cc: "clang"
+            cflags: "-O2 -march=native"
+          - id: clang-warnings
+            name: Linux (Clang -Werror)
+            # Omit --enable-gcc-warnings to verify git-checkout auto-enable.
+            configure_args: "--with-included-regex"
+            cc: "clang"
+            cflags: "-O2 -march=native"
+          - id: gcc-warnings
+            name: Linux (GCC -Werror + gnulib-tests)
+            configure_args: "--enable-gcc-warnings"
+            cc: "gcc"
+            cflags: "-O2 -march=native"
+          - id: gcc
+            name: Linux (GCC)
+            configure_args: "--disable-gcc-warnings"
+            cc: "gcc"
+            cflags: "-O3 -march=native -flto=auto"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get gnulib submodule revision
+        id: gnulib-rev
+        run: |
+          sha=$(git ls-tree HEAD gnulib | awk '{print $3}')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache gnulib submodule
+        uses: actions/cache@v4
+        with:
+          path: |
+            gnulib
+            .git/modules/gnulib
+          key: >-
+            ${{ runner.os }}-gnulib-${{ steps.gnulib-rev.outputs.sha }}
+
+      - name: Initialize gnulib submodule
+        run: |
+          gh_url=https://github.com/coreutils/gnulib.git
+          sv_url=https://git.savannah.gnu.org/git/gnulib
+          git config submodule.gnulib.url "$gh_url"
+          git submodule update --init --depth 1 gnulib || {
+            git config submodule.gnulib.url "$sv_url"
+            git submodule update --init --depth 1 gnulib
+          }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          extra=""
+          if test "${{ matrix.cc }}" = clang; then
+            extra="$extra clang"
+          fi
+          if test "${{ matrix.id }}" = no-pcre; then
+            extra="$extra texinfo"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint build-essential gettext gperf \
+            libpcre2-dev locales-all pkg-config wget xz-utils \
+            $extra
+
+      - name: Cache baseline grep (no-PCRE)
+        if: matrix.id == 'no-pcre'
+        id: cache-baseline-nopcre
+        uses: actions/cache@v4
+        with:
+          path: benchmarks/grep-baseline
+          key: >-
+            ${{ runner.os }}-${{ runner.arch
+            }}-baseline-nopcre-e187ca5-${{
+            steps.gnulib-rev.outputs.sha }}
+
+      - name: Build baseline grep (no-PCRE)
+        if: >-
+          matrix.id == 'no-pcre' &&
+          steps.cache-baseline-nopcre.outputs.cache-hit != 'true'
+        run: |
+          set -- --gnulib gnulib --out benchmarks/grep-baseline
+          set -- "$@" --configure-args "--disable-perl-regexp"
+          benchmarks/build_baseline.sh "$@" --jobs "$(nproc)"
+
+      - name: Bootstrap
+        run: GNULIB_SRCDIR=gnulib ./bootstrap --no-git --skip-po
+
+      - name: Configure
+        run: |
+          ./configure CC="${{ matrix.cc }}" \
+            ${{ matrix.configure_args }} \
+            CFLAGS="${{ matrix.cflags }}"
+
+      - name: Build
+        run: |
+          if test "${{ matrix.id }}" = clang-warnings; then
+            grep -qE '^WERROR_CFLAGS = .*-Werror' src/Makefile
+          fi
+          make -j"$(nproc)"
+          if test "${{ matrix.id }}" = no-pcre; then
+            make -C src $CHECK_PROGS_NOPCRE -j"$(nproc)"
+          else
+            make -C src $CHECK_PROGS -j"$(nproc)"
+          fi
+          if test "${{ matrix.id }}" = clang-warnings; then
+            make -C tests get-mb-cur-max -j"$(nproc)"
+          fi
+
+      - name: Run full test suite (no-PCRE / included-regex)
+        if: matrix.id == 'no-pcre' || matrix.id == 'included-regex'
+        run: |
+          make check -C tests -j"$(nproc)" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }
+
+      - name: Run no-PCRE conformance & kwset fuzzing
+        if: matrix.id == 'no-pcre'
+        run: |
+          python3 benchmarks/kwset_diff.py \
+            --baseline=benchmarks/grep-baseline \
+            --candidate=src/grep \
+            --cases=150 \
+            --threads=2,8
+          python3 benchmarks/run_benchmarks.py --conformance-only
+
+      - name: Run gnulib-tests, style & refactor checks (GCC -Werror)
+        if: matrix.id == 'gcc-warnings'
+        run: |
+          make check -C gnulib-tests -j"$(nproc)" WERROR_CFLAGS=
+          perl -0777 -ne \
+            '/^TESTS =(.*?)^$/ms; ($t = $1) =~ s/[\\\s\n]+/\n/g;
+             print $t' tests/Makefile.am | LC_ALL=C sort -c
+          python3 benchmarks/refactor/selftest.py
+          python3 benchmarks/refactor/route_matrix.py \
+            --a=src/grep-shrunk \
+            --b=src/grep-shrunk \
+            --jobs="$(nproc)"
+
+      - name: Run unit & parallel tests (GCC)
+        if: matrix.id == 'gcc'
+        run: |
+          make check -C tests -j"$(nproc)" \
+            TESTS="$UNIT_PARALLEL_TESTS" || {
+            cat tests/test-suite.log
+            python3 - <<'PYEOF'
+          t = open("tests/test-suite.log", errors="replace").read()
+          idx = t.find("\nFAIL:")
+          s = t[idx + 1:] if idx >= 0 else t
+          al = [l.strip() for l in s.splitlines() if l.strip()]
+          nt = [l for l in al
+                if not l.startswith("+ ") and not l.startswith("++")]
+          p = nt[:40] + ["--- TAIL ---"] + al[-25:]
+          for i in range(0, min(len(p), 72), 8):
+              print("::error::" + " | ".join(p[i:i + 8]))
+          PYEOF
+            exit 1
+          }

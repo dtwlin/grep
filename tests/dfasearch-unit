@@ -1,0 +1,30 @@
+#! /bin/sh
+# Run unit tests for src/dfasearch.c and src/searchutils.c.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+prog="$abs_top_builddir/src/dfasearch-unit-test"
+if test ! -x "$prog"; then
+  ${MAKE:-make} -C "$abs_top_builddir/src" dfasearch-unit-test >&2 \
+    || framework_failure_
+fi
+
+fail=0
+
+LC_ALL=C "$prog" || fail=1
+
+for flag in --utf8 --mb-non-utf8; do
+  "$prog" "$flag"
+  rc=$?
+  if test $rc -ne 0 && test $rc -ne 77; then
+    fail=1
+  fi
+done
+
+Exit $fail

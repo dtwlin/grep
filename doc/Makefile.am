@@ -16,13 +16,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# The customization variable CHECK_NORMAL_MENU_STRUCTURE is necessary with
-# makeinfo versions ≥ 6.8.
-MAKEINFO = @MAKEINFO@ -c CHECK_NORMAL_MENU_STRUCTURE=1
-
-info_TEXINFOS = grep.texi
-grep_TEXINFOS = fdl.texi
-
 man_MANS = grep.1
 
 EXTRA_DIST = grep.in.1

@@ -1,5 +1,6 @@
 ## Process this file with automake to create Makefile.in
 # Copyright 1997-1998, 2005-2026 Free Software Foundation, Inc.
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -88,6 +89,11 @@ TESTS =						\
   case-fold-titlecase				\
   char-class-multibyte				\
   char-class-multibyte2				\
+  cli-context-color				\
+  cli-dir-device-filter				\
+  cli-matchers-patterns				\
+  cli-output-control				\
+  cli-parsing-meta				\
   color-colors					\
   context-0					\
   count-newline					\
@@ -95,7 +101,10 @@ TESTS =						\
   dfa-heap-overrun				\
   dfa-infloop					\
   dfa-invalid-utf8				\
+  dfa-prefilter-unit				\
+  dfa-sentinel-unit				\
   dfaexec-multibyte				\
+  dfasearch-unit				\
   empty						\
   empty-line					\
   empty-line-mb					\
@@ -117,6 +126,7 @@ TESTS =						\
   grep-dev-null					\
   grep-dev-null-out				\
   grep-dir					\
+  grep-helpers-unit				\
   hangul-syllable				\
   hash-collision-perf				\
   help-version					\
@@ -127,7 +137,9 @@ TESTS =						\
   initial-tab					\
   invalid-multibyte-infloop			\
   khadafy					\
+  kwsearch-unit					\
   kwset-abuse					\
+  kwset-unit					\
   long-line-vs-2GiB-read			\
   long-pattern-perf				\
   many-regex-performance			\
@@ -143,6 +155,41 @@ TESTS =						\
   multiple-begin-or-end-line			\
   null-byte					\
   options					\
+  parallel-binary-boundaries			\
+  parallel-boundary-cases			\
+  parallel-chunk-matrix-gaps			\
+  parallel-chunked-mmap				\
+  parallel-cli-flags				\
+  parallel-correctness-regressions		\
+  parallel-coverage-complete			\
+  parallel-coverage-edge-cases			\
+  parallel-delay-sites				\
+  parallel-early-exit				\
+  parallel-env-limits				\
+  parallel-exhaustive-gaps			\
+  parallel-fault-injection			\
+  parallel-first-match				\
+  parallel-flag-pairwise			\
+  parallel-gcov-branches			\
+  parallel-io-faults				\
+  parallel-kwset-ac				\
+  parallel-locales				\
+  parallel-matrix				\
+  parallel-multithread-cases			\
+  parallel-os-edges				\
+  parallel-pcre-must				\
+  parallel-prefilter-log			\
+  parallel-refactor				\
+  parallel-route-trace				\
+  parallel-sched-fuzz				\
+  parallel-shrunk-limits			\
+  parallel-stage1-optim				\
+  parallel-stream-faults			\
+  parallel-stream-stdin				\
+  parallel-stress-test				\
+  parallel-system				\
+  parallel-tree-walk				\
+  parallel-walk-faults				\
   pcre						\
   pcre-abort					\
   pcre-ascii-digits				\
@@ -159,6 +206,7 @@ TESTS =						\
   pcre-w					\
   pcre-wx-backref				\
   pcre-z					\
+  pcresearch-unit				\
   posix-bracket					\
   prefix-of-multibyte				\
   proc						\
@@ -198,6 +246,7 @@ TESTS =						\
 EXTRA_DIST =					\
   $(TESTS)					\
   bre.awk					\
+  chaos-shim.c					\
   bre.tests					\
   Coreutils.pm					\
   CuSkip.pm					\
@@ -210,9 +259,11 @@ EXTRA_DIST =					\
   khadafy.lines					\
   khadafy.regexp				\
   no-perl					\
+  parallel-lib.sh				\
   spencer1.awk					\
   spencer1.tests				\
-  spencer1-locale.awk
+  spencer1-locale.awk				\
+  system-oracle.py
 
 # Default to a nonzero value.  Environment overrides.
 # https://udrepper.livejournal.com/11429.html

@@ -1,0 +1,1595 @@
+#! /bin/sh
+# Test grep matcher, pattern, case, inversion, boundary, null-data,
+# wrapper, backslash-dash, and thread-parity CLI options.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+# ---------------------------------------------------------------------
+# Helpers (pure POSIX sh; expected file always first in compare).
+# ---------------------------------------------------------------------
+
+check_match ()
+{
+  cm_label=$1
+  cm_rc=$2
+  cm_exp=$3
+  cm_in=$4
+  shift 4
+  if test "$cm_rc" = 0; then
+    grep "$@" < "$cm_in" > out 2> err || {
+      printf 'FAIL (%s): expected exit 0\n' "$cm_label" >&2
+      fail=1
+      return
+    }
+  else
+    returns_ "$cm_rc" grep "$@" < "$cm_in" > out 2> err || {
+      printf 'FAIL (%s): expected exit %s\n' "$cm_label" "$cm_rc" >&2
+      fail=1
+      return
+    }
+  fi
+  compare "$cm_exp" out || {
+    printf 'FAIL (%s): stdout mismatch\n' "$cm_label" >&2
+    fail=1
+  }
+  compare /dev/null err || {
+    printf 'FAIL (%s): unexpected stderr\n' "$cm_label" >&2
+    fail=1
+  }
+}
+
+check_match_args ()
+{
+  cma_label=$1
+  cma_rc=$2
+  cma_exp=$3
+  shift 3
+  if test "$cma_rc" = 0; then
+    grep "$@" < /dev/null > out 2> err || {
+      printf 'FAIL (%s): expected exit 0\n' "$cma_label" >&2
+      fail=1
+      return
+    }
+  else
+    returns_ "$cma_rc" grep "$@" < /dev/null > out 2> err || {
+      printf 'FAIL (%s): expected exit %s\n' "$cma_label" "$cma_rc" >&2
+      fail=1
+      return
+    }
+  fi
+  compare "$cma_exp" out || {
+    printf 'FAIL (%s): stdout mismatch\n' "$cma_label" >&2
+    fail=1
+  }
+  compare /dev/null err || {
+    printf 'FAIL (%s): unexpected stderr\n' "$cma_label" >&2
+    fail=1
+  }
+}
+
+check_err ()
+{
+  ce_label=$1
+  ce_rc=$2
+  ce_sub=$3
+  ce_in=$4
+  shift 4
+  returns_ "$ce_rc" grep "$@" < "$ce_in" > out 2> err || {
+    printf 'FAIL (%s): expected exit %s\n' "$ce_label" "$ce_rc" >&2
+    fail=1
+    return
+  }
+  compare /dev/null out || {
+    printf 'FAIL (%s): expected empty stdout\n' "$ce_label" >&2
+    fail=1
+  }
+  if test ! -s err; then
+    printf 'FAIL (%s): expected stderr diagnostic\n' "$ce_label" >&2
+    fail=1
+  elif test -n "$ce_sub"; then
+    grep -Fq -- "$ce_sub" err || {
+      printf 'FAIL (%s): stderr missing %s\n' "$ce_label" "$ce_sub" >&2
+      fail=1
+    }
+  fi
+}
+
+check_err_args ()
+{
+  cea_label=$1
+  cea_rc=$2
+  cea_sub=$3
+  shift 3
+  check_err "$cea_label" "$cea_rc" "$cea_sub" /dev/null "$@"
+}
+
+check_warn_match ()
+{
+  cwm_label=$1
+  cwm_rc=$2
+  cwm_exp=$3
+  cwm_sub=$4
+  cwm_in=$5
+  shift 5
+  if test "$cwm_rc" = 0; then
+    grep "$@" < "$cwm_in" > out 2> err || {
+      printf 'FAIL (%s): expected exit 0\n' "$cwm_label" >&2
+      fail=1
+      return
+    }
+  else
+    returns_ "$cwm_rc" grep "$@" < "$cwm_in" > out 2> err || {
+      printf 'FAIL (%s): expected exit %s\n' "$cwm_label" "$cwm_rc" >&2
+      fail=1
+      return
+    }
+  fi
+  compare "$cwm_exp" out || {
+    printf 'FAIL (%s): stdout mismatch\n' "$cwm_label" >&2
+    fail=1
+  }
+  if test ! -s err; then
+    printf 'FAIL (%s): expected stderr warning\n' "$cwm_label" >&2
+    fail=1
+  elif test -n "$cwm_sub"; then
+    grep -Fq -- "$cwm_sub" err || {
+      printf 'FAIL (%s): stderr missing %s\n' "$cwm_label" "$cwm_sub" >&2
+      fail=1
+    }
+  fi
+}
+
+check_no_arg_reject ()
+{
+  cn_opt=$1
+  check_err "reject --$cn_opt=foo" 2 "--$cn_opt" in_simple \
+    "--$cn_opt=foo" alpha
+  check_err "reject --$cn_opt=" 2 "--$cn_opt" in_simple \
+    "--$cn_opt=" alpha
+}
+
+check_conflict ()
+{
+  cc_label=$1
+  shift
+  check_err "conflict $cc_label" 2 "conflicting matchers" in_simple "$@"
+}
+
+# Shared base fixtures.
+printf 'alpha\nbeta\ngamma\n' > in_simple
+: > in_empty
+
+# ---------------------------------------------------------------------
+# 1. -G / --basic-regexp
+# ---------------------------------------------------------------------
+
+printf 'aa\nab\na\naaa\na+\n(a)\na{1,2}\n' > in_bre
+
+# (a) Normal usage: short -G and long --basic-regexp.
+printf 'aa\naaa\n' > exp
+check_match "-G backref" 0 exp in_bre -G '\(a\)\1'
+check_match "--basic-regexp backref" 0 exp in_bre --basic-regexp '\(a\)\1'
+printf 'aa\n' > exp
+check_match "-G anchored backref" 0 exp in_bre -G '^\(a\)\1$'
+
+printf 'aa\nab\na\naaa\na+\n(a)\na{1,2}\n' > exp
+check_match "-G plus escape" 0 exp in_bre -G 'a\+'
+printf 'a+\n' > exp
+check_match "-G literal plus" 0 exp in_bre -G 'a+'
+check_match "--basic-regexp literal plus" 0 exp in_bre --basic-regexp 'a+'
+
+printf 'aa\na\n' > exp
+check_match "-G interval" 0 exp in_bre -G '^a\{1,2\}$'
+check_match "--basic-regexp interval" 0 exp in_bre --basic-regexp '^a\{1,2\}$'
+
+printf '(a)\n' > exp
+check_match "-G literal parens" 0 exp in_bre -G '(a)'
+check_match "default matcher is BRE" 0 exp in_bre '(a)'
+
+# (b) Invalid/malformed: =arg on no_argument, invalid syntax, conflicts.
+check_no_arg_reject basic-regexp
+check_err "-G unclosed bracket" 2 "" in_bre -G '['
+check_err "-G unclosed group" 2 "" in_bre -G '\('
+check_err "-G unmatched close group" 2 "" in_bre -G '\)'
+check_err "-G invalid interval" 2 "" in_bre -G 'a\{2,1\}'
+check_err "--basic-regexp invalid" 2 "" in_bre --basic-regexp '['
+
+check_conflict "-G -E" -G -E alpha
+check_conflict "-G --extended-regexp" -G --extended-regexp alpha
+check_conflict "-G -F" -G -F alpha
+check_conflict "-G --fixed-strings" -G --fixed-strings alpha
+check_conflict "-G --fixed-regexp" -G --fixed-regexp alpha
+check_conflict "-G -X egrep" -G -X egrep alpha
+check_conflict "-G -X fgrep" -G -X fgrep alpha
+check_conflict "-G -X awk" -G -X awk alpha
+check_conflict "-G -X gawk" -G -X gawk alpha
+check_conflict "-G -X posixawk" -G -X posixawk alpha
+check_conflict "--basic-regexp -E" --basic-regexp -E alpha
+check_conflict "--basic-regexp -F" --basic-regexp -F alpha
+if test "$PCRE_WORKS" = 1; then
+  check_conflict "-G -P" -G -P alpha
+  check_conflict "-G --perl-regexp" -G --perl-regexp alpha
+  check_conflict "-G -X perl" -G -X perl alpha
+  check_conflict "--basic-regexp -P" --basic-regexp -P alpha
+else
+  check_err "-G -P no pcre" 2 "" in_simple -G -P alpha
+  check_err "-G -X perl no pcre" 2 "" in_simple -G -X perl alpha
+fi
+
+# (c) Boundaries: repeated identical matchers, empty pattern, BRE anchors,
+# context-dependent mid-pattern ^ and $, no trailing newline.
+printf 'alpha\n' > exp
+check_match "-G -G" 0 exp in_simple -G -G alpha
+check_match "-G --basic-regexp" 0 exp in_simple -G --basic-regexp alpha
+check_match "--basic-regexp -G" 0 exp in_simple --basic-regexp -G alpha
+check_match "-G -X grep" 0 exp in_simple -G -X grep alpha
+check_match "--basic-regexp -X grep" 0 exp in_simple \
+  --basic-regexp -X grep alpha
+
+printf 'alpha\n\nbeta\n' > in_bre_anc
+printf 'alpha\n\nbeta\n' > exp
+check_match "-G empty pattern" 0 exp in_bre_anc -G ''
+check_match "-G empty input" 1 /dev/null in_empty -G ''
+
+printf '\n' > exp
+check_match "-G empty line anchor" 0 exp in_bre_anc -G '^$'
+printf 'alpha\n' > exp
+check_match "-G beg anchor" 0 exp in_bre_anc -G '^alpha'
+printf 'beta\n' > exp
+check_match "-G end anchor" 0 exp in_bre_anc -G 'beta$'
+
+printf 'a^b\nb\na$b\na\n' > in_bre_mid
+printf 'a^b\n' > exp
+check_match "-G literal mid caret" 0 exp in_bre_mid -G 'a^b'
+printf 'a$b\n' > exp
+check_match "-G literal mid dollar" 0 exp in_bre_mid -G 'a$b'
+
+printf 'alpha' > in_no_nl
+printf 'alpha\n' > exp
+check_match "-G no trailing newline" 0 exp in_no_nl -G '^alpha$'
+
+# (d) Interactions: -G / --basic-regexp with -i, -w, -x, -v, -z.
+printf 'Alpha\nalpha_1\nalpha\nbeta\n' > in_bre_int
+printf 'Alpha\nalpha\n' > exp
+check_match "-G -i -w" 0 exp in_bre_int -G -i -w 'alpha'
+check_match "--basic-regexp -i -x" 0 exp in_bre_int \
+  --basic-regexp -i -x 'alpha'
+printf 'Alpha\nalpha_1\nbeta\n' > exp
+check_match "-G -v -x" 0 exp in_bre_int -G -v -x 'alpha'
+printf 'line1\nalpha\0line2\nbeta\0' > in_bre_z
+printf 'line1\nalpha\0' > exp
+check_match "-G -z" 0 exp in_bre_z -G -z 'alpha$'
+
+# ---------------------------------------------------------------------
+# 2. -E / --extended-regexp
+# ---------------------------------------------------------------------
+
+printf 'a\nb\nab\nba\nc\naa\naaa\naaaa\na{2,3}\nac\nabc\nabbc\n' > in_ere
+
+# (a) Normal usage: short -E and long --extended-regexp.
+printf 'a\nb\nab\nba\naa\naaa\naaaa\n' > exp
+check_match "-E group plus" 0 exp in_ere -E '^(a|b)+$'
+check_match "--extended-regexp group plus" 0 exp in_ere \
+  --extended-regexp '^(a|b)+$'
+
+printf 'aa\naaa\n' > exp
+check_match "-E interval" 0 exp in_ere -E '^a{2,3}$'
+check_match "--extended-regexp interval" 0 exp in_ere \
+  --extended-regexp '^a{2,3}$'
+
+printf 'ac\nabc\n' > exp
+check_match "-E optional" 0 exp in_ere -E '^ab?c$'
+
+printf 'aa\n' > exp
+check_match "-E backref" 0 exp in_ere -E '^(a)\1$'
+
+# (b) Invalid/malformed: =arg, invalid ERE syntax, conflicts.
+check_no_arg_reject extended-regexp
+check_err "-E unclosed paren" 2 "" in_ere -E '('
+check_err "-E unclosed bracket" 2 "" in_ere -E '['
+check_err "-E invalid interval" 2 "" in_ere -E 'a{3,1}'
+check_err "--extended-regexp invalid" 2 "" in_ere --extended-regexp '('
+
+check_conflict "-E -G" -E -G alpha
+check_conflict "-E --basic-regexp" -E --basic-regexp alpha
+check_conflict "-E -F" -E -F alpha
+check_conflict "-E --fixed-strings" -E --fixed-strings alpha
+check_conflict "-E --fixed-regexp" -E --fixed-regexp alpha
+check_conflict "-E -X grep" -E -X grep alpha
+check_conflict "-E -X fgrep" -E -X fgrep alpha
+check_conflict "-E -X awk" -E -X awk alpha
+check_conflict "-E -X gawk" -E -X gawk alpha
+check_conflict "-E -X posixawk" -E -X posixawk alpha
+check_conflict "--extended-regexp -G" --extended-regexp -G alpha
+check_conflict "--extended-regexp -F" --extended-regexp -F alpha
+if test "$PCRE_WORKS" = 1; then
+  check_conflict "-E -P" -E -P alpha
+  check_conflict "-E --perl-regexp" -E --perl-regexp alpha
+  check_conflict "-E -X perl" -E -X perl alpha
+  check_conflict "--extended-regexp -P" --extended-regexp -P alpha
+else
+  check_err "-E -P no pcre" 2 "" in_simple -E -P alpha
+fi
+
+# (c) Boundaries: repeated identical matchers, empty pattern, empty alt
+# branches a| and |b, (a|), unmatched ).
+printf 'alpha\n' > exp
+check_match "-E -E" 0 exp in_simple -E -E 'alp|xyz'
+check_match "-E --extended-regexp" 0 exp in_simple \
+  -E --extended-regexp 'alp|xyz'
+check_match "--extended-regexp -E" 0 exp in_simple \
+  --extended-regexp -E 'alp|xyz'
+check_match "-E -X egrep" 0 exp in_simple -E -X egrep 'alp|xyz'
+check_match "--extended-regexp -X egrep" 0 exp in_simple \
+  --extended-regexp -X egrep 'alp|xyz'
+
+printf 'a\nb\nc\n\n' > in_ere_alt
+printf 'a\nb\nc\n\n' > exp
+check_match "-E empty pattern" 0 exp in_ere_alt -E ''
+check_match "-E empty trailing alt" 0 exp in_ere_alt -E 'a|'
+check_match "-E empty leading alt" 0 exp in_ere_alt -E '|b'
+
+printf 'a\n\n' > exp
+check_match "-E grouped empty alt" 0 exp in_ere_alt -E '^(a|)$'
+
+printf ')\na)\na)b\n' > in_rparen
+printf ')\na)\na)b\n' > exp
+check_match "-E unmatched rparen" 0 exp in_rparen -E ')'
+printf ')\n' > exp
+check_match "-E -x unmatched rparen" 0 exp in_rparen -E -x ')'
+check_match "-E -w unmatched rparen" 0 exp in_rparen -E -w ')'
+
+# (d) Interactions: -E / --extended-regexp with -i, -w, -x, -v, -z.
+printf 'Foo\nfoo_bar\nbar\nbaz\n' > in_ere_int
+printf 'Foo\nbar\n' > exp
+check_match "-E -i -w" 0 exp in_ere_int -E -i -w 'foo|bar'
+check_match "--extended-regexp -i -x" 0 exp in_ere_int \
+  --extended-regexp -i -x 'foo|bar'
+printf 'Foo\nfoo_bar\nbaz\n' > exp
+check_match "-E -v -x" 0 exp in_ere_int -E -v -x 'foo|bar'
+printf 'alpha\nfoo\0gamma\nbar\0' > in_ere_z
+printf 'alpha\nfoo\0' > exp
+check_match "-E -z" 0 exp in_ere_z -E -z '(foo|qux)$'
+
+# ---------------------------------------------------------------------
+# 3. -F / --fixed-strings / --fixed-regexp (obsolete alias)
+# ---------------------------------------------------------------------
+
+printf 'a.b\naxb\na*b\n[a]\n^start\nend$\nback\\slash\n(a)\na+b\na|b\n' \
+  > in_fixed
+
+# (a) Normal usage: ALL THREE forms (-F, --fixed-strings, --fixed-regexp)
+# and literal metacharacters.
+printf 'a.b\n' > exp
+check_match "-F literal dot" 0 exp in_fixed -F 'a.b'
+check_match "--fixed-strings literal dot" 0 exp in_fixed --fixed-strings 'a.b'
+check_match "--fixed-regexp literal dot" 0 exp in_fixed --fixed-regexp 'a.b'
+
+printf 'a*b\n' > exp
+check_match "-F literal star" 0 exp in_fixed -F 'a*b'
+printf '[a]\n' > exp
+check_match "--fixed-strings literal bracket" 0 exp in_fixed \
+  --fixed-strings '[a]'
+printf '^start\n' > exp
+check_match "--fixed-regexp literal caret" 0 exp in_fixed \
+  --fixed-regexp '^start'
+printf 'end$\n' > exp
+check_match "-F literal dollar" 0 exp in_fixed -F 'end$'
+printf 'back\\slash\n' > exp
+check_match "-F literal backslash" 0 exp in_fixed -F 'back\slash'
+printf '(a)\n' > exp
+check_match "-F literal parens" 0 exp in_fixed -F '(a)'
+printf 'a+b\n' > exp
+check_match "-F literal plus" 0 exp in_fixed -F 'a+b'
+printf 'a|b\n' > exp
+check_match "-F literal pipe" 0 exp in_fixed -F 'a|b'
+
+# (b) Invalid/malformed: =arg on both long aliases, conflicts.
+check_no_arg_reject fixed-strings
+check_no_arg_reject fixed-regexp
+
+check_conflict "-F -G" -F -G alpha
+check_conflict "-F -E" -F -E alpha
+check_conflict "-F -X grep" -F -X grep alpha
+check_conflict "-F -X egrep" -F -X egrep alpha
+check_conflict "-F -X awk" -F -X awk alpha
+check_conflict "-F -X gawk" -F -X gawk alpha
+check_conflict "-F -X posixawk" -F -X posixawk alpha
+check_conflict "--fixed-strings -E" --fixed-strings -E alpha
+check_conflict "--fixed-strings -G" --fixed-strings -G alpha
+check_conflict "--fixed-regexp -E" --fixed-regexp -E alpha
+check_conflict "--fixed-regexp -G" --fixed-regexp -G alpha
+if test "$PCRE_WORKS" = 1; then
+  check_conflict "-F -P" -F -P alpha
+  check_conflict "--fixed-strings -P" --fixed-strings -P alpha
+  check_conflict "--fixed-regexp -P" --fixed-regexp -P alpha
+  check_conflict "-F -X perl" -F -X perl alpha
+else
+  check_err "-F -P no pcre" 2 "" in_simple -F -P alpha
+fi
+
+# (c) Boundaries: repeated identical matchers across all 4 spellings,
+# empty pattern, multi-line -e, single-char literal, long literal,
+# literal \-foo, unmatched [ and ( as literal strings.
+printf 'a.b\n' > exp
+check_match "-F -F" 0 exp in_fixed -F -F 'a.b'
+check_match "-F --fixed-strings --fixed-regexp -X fgrep" 0 exp in_fixed \
+  -F --fixed-strings --fixed-regexp -X fgrep 'a.b'
+
+check_match "-F empty pattern" 0 in_simple in_simple -F ''
+check_match "-F empty input" 1 /dev/null in_empty -F ''
+
+printf 'a.b\na*b\n' > exp
+ml_pat=$(printf 'a.b\na*b')
+check_match "-F multi-line -e" 0 exp in_fixed -F -e "$ml_pat"
+
+printf 'x\ny\nx\n' > in_schar
+printf 'x\nx\n' > exp
+check_match "-F single char" 0 exp in_schar -F 'x'
+printf '2\n' > exp
+check_match "-F -c single char" 0 exp in_schar -F -c 'x'
+
+long_lit='0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+long_lit="${long_lit}0123456789.!*"
+printf '%s\n%sX\nshort\n' "$long_lit" "${long_lit%?}" > in_long
+printf '%s\n' "$long_lit" > exp
+check_match "-F long literal" 0 exp in_long -F "$long_lit"
+
+printf -- '-foo\n\\-foo\n' > in_bs_f
+printf '\\-foo\n' > exp
+check_match "-F literal backslash-dash" 0 exp in_bs_f -F '\-foo'
+
+printf '[\n(\na\n' > in_unclosed
+printf '[\n' > exp
+check_match "-F literal [" 0 exp in_unclosed -F '['
+printf '(\n' > exp
+check_match "-F literal (" 0 exp in_unclosed -F '('
+
+# (d) Interactions: -F / --fixed-strings / --fixed-regexp with -i, -y,
+# --no-ignore-case, -w, -x, -v, -z, -o.
+printf 'A.B\na.b\na.b_x\nother\n' > in_f_int
+printf 'A.B\na.b\na.b_x\n' > exp
+check_match "-F -i" 0 exp in_f_int -F -i 'a.b'
+check_match "--fixed-strings -y" 0 exp in_f_int --fixed-strings -y 'a.b'
+printf 'a.b\na.b_x\n' > exp
+check_match "--fixed-regexp -i --no-ignore-case" 0 exp in_f_int \
+  --fixed-regexp -i --no-ignore-case 'a.b'
+printf 'A.B\na.b\n' > exp
+check_match "-F -i -w" 0 exp in_f_int -F -i -w 'a.b'
+check_match "-F -i -x" 0 exp in_f_int -F -i -x 'a.b'
+printf 'A.B\na.b_x\nother\n' > exp
+check_match "-F -v -x" 0 exp in_f_int -F -v -x 'a.b'
+printf 'a.b\na.b\n' > exp
+check_match "-F -o" 0 exp in_f_int -F -o 'a.b'
+printf 'p.q\nr\0s.t\n\0' > in_f_z
+printf 'p.q\nr\0' > exp
+check_match "-F -z" 0 exp in_f_z -F -z 'p.q'
+
+# ---------------------------------------------------------------------
+# 4. -P / --perl-regexp
+# ---------------------------------------------------------------------
+
+# Always test =arg rejection regardless of PCRE_WORKS.
+check_no_arg_reject perl-regexp
+
+if test "$PCRE_WORKS" = 1; then
+  # (a) Normal usage: -P and --perl-regexp (lookahead, lookbehind,
+  # non-greedy, \d+).
+  printf 'foobar\nfoobaz\nprefoo\npostfoo\naxbxb\nnum123end\nabc\n' > in_pcre
+
+  printf 'foobar\n' > exp
+  check_match "-P pos lookahead" 0 exp in_pcre -P 'foo(?=bar)'
+  check_match "--perl-regexp pos lookahead" 0 exp in_pcre \
+    --perl-regexp 'foo(?=bar)'
+
+  printf 'foobaz\nprefoo\npostfoo\n' > exp
+  check_match "-P neg lookahead" 0 exp in_pcre -P 'foo(?!bar)'
+
+  printf 'prefoo\n' > exp
+  check_match "-P pos lookbehind" 0 exp in_pcre -P '(?<=pre)foo'
+  check_match "--perl-regexp pos lookbehind" 0 exp in_pcre \
+    --perl-regexp '(?<=pre)foo'
+
+  printf 'foobar\nfoobaz\npostfoo\n' > exp
+  check_match "-P neg lookbehind" 0 exp in_pcre -P '(?<!pre)foo'
+
+  printf 'axbxb\n' > in_pcre_ng
+  printf 'axb\n' > exp
+  check_match "-P non-greedy -o" 0 exp in_pcre_ng -P -o 'a.*?b'
+  printf 'axbxb\n' > exp
+  check_match "-P greedy contrast -o" 0 exp in_pcre_ng -P -o 'a.*b'
+
+  printf '123\n' > exp
+  check_match "-P digits -o" 0 exp in_pcre -P -o '\d+'
+  check_match "--perl-regexp digits -o" 0 exp in_pcre --perl-regexp -o '\d+'
+
+  # (b) Invalid/malformed: bad PCRE syntax, multi-pattern error, conflicts.
+  check_err "-P invalid syntax" 2 "" in_pcre -P '(?invalid)'
+  check_err "--perl-regexp invalid syntax" 2 "" in_pcre \
+    --perl-regexp '(?invalid)'
+  check_err "-P unclosed bracket" 2 "" in_pcre -P '['
+  check_err "-P unclosed paren" 2 "" in_pcre -P '('
+
+  check_err "-P multiple -e" 2 "only supports a single pattern" in_simple \
+    -P -e alpha -e beta
+  ml_pcre=$(printf 'alpha\nbeta')
+  check_err "-P embedded newline -e" 2 "only supports a single pattern" \
+    in_simple -P -e "$ml_pcre"
+  printf 'alpha\nbeta\n' > pat_two
+  check_err "-P multi-line -f" 2 "only supports a single pattern" in_simple \
+    -P -f pat_two
+
+  check_conflict "-P -G" -P -G alpha
+  check_conflict "-P -E" -P -E alpha
+  check_conflict "-P -F" -P -F alpha
+  check_conflict "-P --fixed-strings" -P --fixed-strings alpha
+  check_conflict "-P --fixed-regexp" -P --fixed-regexp alpha
+  check_conflict "-P -X grep" -P -X grep alpha
+  check_conflict "-P -X egrep" -P -X egrep alpha
+  check_conflict "-P -X fgrep" -P -X fgrep alpha
+  check_conflict "-P -X awk" -P -X awk alpha
+  check_conflict "-P -X gawk" -P -X gawk alpha
+  check_conflict "-P -X posixawk" -P -X posixawk alpha
+  check_conflict "--perl-regexp -G" --perl-regexp -G alpha
+  check_conflict "--perl-regexp -E" --perl-regexp -E alpha
+  check_conflict "--perl-regexp -F" --perl-regexp -F alpha
+
+  # (c) Boundaries: repeated identical matchers, duplicate -e dedup,
+  # empty pattern, NUL data (-z), CRLF, zero-width lookbehind with -o.
+  printf 'alpha\n' > exp
+  check_match "-P -P" 0 exp in_simple -P -P alpha
+  check_match "-P --perl-regexp" 0 exp in_simple -P --perl-regexp alpha
+  check_match "--perl-regexp -P" 0 exp in_simple --perl-regexp -P alpha
+  check_match "-P -X perl" 0 exp in_simple -P -X perl alpha
+  check_match "--perl-regexp -X perl" 0 exp in_simple \
+    --perl-regexp -X perl alpha
+  check_match "-P duplicate -e dedup" 0 exp in_simple -P -e alpha -e alpha
+
+  check_match "-P empty pattern" 0 in_simple in_simple -P ''
+  check_match "-P empty input" 1 /dev/null in_empty -P ''
+
+  printf 'a\nb\0c\nd\0' > in_pcre_z
+  printf 'a\nb\0' > exp
+  check_match "-P -z embedded nl" 0 exp in_pcre_z -z -P 'a\nb'
+  check_match "-P -z beg anchor" 0 exp in_pcre_z -z -P '^a'
+  check_match "-P -z end anchor" 0 exp in_pcre_z -z -P 'b$'
+  check_match "-P -z nl not end" 1 /dev/null in_pcre_z -z -P 'a$'
+
+  printf 'foo\r\nfoo\n' > in_pcre_crlf
+  printf 'foo\n' > exp
+  check_match "-P CRLF dollar" 0 exp in_pcre_crlf -P 'foo$'
+  printf 'foo\r\n' > exp
+  check_match "-P CRLF explicit CR" 0 exp in_pcre_crlf -P 'foo\r$'
+
+  printf 'key=val1 other key=val2\n' > in_kv
+  printf 'val1\nval2\n' > exp
+  check_match "-P -o lookbehind extract" 0 exp in_kv -P -o '(?<=key=)\w+'
+
+  # (d) Interactions: -P with -i, -y, --no-ignore-case, -w, -x, -v, -z, -o.
+  printf 'Foo\nfoo_1\nfoo\nbar\n' > in_pcre_int
+  printf 'Foo\nfoo\n' > exp
+  check_match "-P -i -w" 0 exp in_pcre_int -P -i -w 'foo'
+  check_match "-P -y -x" 0 exp in_pcre_int -P -y -x 'foo'
+  printf 'foo\n' > exp
+  check_match "--perl-regexp -i --no-ignore-case -w" 0 exp in_pcre_int \
+    --perl-regexp -i --no-ignore-case -w 'foo'
+  printf 'Foo\nfoo_1\nbar\n' > exp
+  check_match "-P -v -x" 0 exp in_pcre_int -P -v -x 'foo'
+  printf 'Foo\nfoo\n' > exp
+  check_match "-P -i -w -o" 0 exp in_pcre_int -P -i -w -o 'foo'
+else
+  # PCRE2 not supported: verify exit 2 with diagnostic for all forms.
+  check_err "-P unsupported" 2 "Perl matching not supported" in_simple -P alpha
+  check_err "--perl-regexp unsupported" 2 "Perl matching not supported" \
+    in_simple --perl-regexp alpha
+  check_err "-X perl unsupported" 2 "Perl matching not supported" \
+    in_simple -X perl alpha
+  check_err "-P -G unsupported" 2 "" in_simple -P -G alpha
+  check_err "-P -E unsupported" 2 "" in_simple -P -E alpha
+  check_err "-P -F unsupported" 2 "" in_simple -P -F alpha
+  check_err "-P -X grep unsupported" 2 "" in_simple -P -X grep alpha
+  check_err "-P -X egrep unsupported" 2 "" in_simple -P -X egrep alpha
+  check_err "-P -X fgrep unsupported" 2 "" in_simple -P -X fgrep alpha
+  check_err "-P -X awk unsupported" 2 "" in_simple -P -X awk alpha
+  check_err "--perl-regexp -G unsupported" 2 "" in_simple \
+    --perl-regexp -G alpha
+  check_err "--perl-regexp -E unsupported" 2 "" in_simple \
+    --perl-regexp -E alpha
+  check_err "--perl-regexp -F unsupported" 2 "" in_simple \
+    --perl-regexp -F alpha
+fi
+
+# ---------------------------------------------------------------------
+# 5. -X (undocumented matcher selector, required_argument)
+# ---------------------------------------------------------------------
+
+printf ']\n\\]\n' > in_x_brack
+printf 'aa\na{2,3}\n' > in_x_iv
+printf 'aa\na1\n' > in_x_bref
+printf 'abc\nwww\n---\n' > in_x_w
+printf 'foo\nfoobar\nbfoob\n' > in_x_b
+
+# (a) Normal usage: BOTH attached (-X<m>) and separate (-X <m>) forms
+# across all 7 matchers, proving distinct syntax semantics.
+printf 'aa\n' > exp
+check_match "-Xgrep BRE backref" 0 exp in_x_bref -Xgrep '\(a\)\1'
+check_match "-X grep BRE backref" 0 exp in_x_bref -X grep '\(a\)\1'
+
+printf '\\]\n' > exp
+check_match "-Xegrep bracket no bs-esc" 0 exp in_x_brack -Xegrep '^[\]]$'
+check_match "-X egrep bracket no bs-esc" 0 exp in_x_brack -X egrep '^[\]]$'
+
+printf 'a{2,3}\n' > exp
+check_match "-Xfgrep literal" 0 exp in_x_iv -Xfgrep 'a{2,3}'
+check_match "-X fgrep literal" 0 exp in_x_iv -X fgrep 'a{2,3}'
+
+# awk: bs-escape in [...], NO {m,n} intervals, NO back-ref, NO \w/\b.
+printf ']\n' > exp
+check_match "-Xawk bracket bs-esc" 0 exp in_x_brack -Xawk '^[\]]$'
+printf 'a{2,3}\n' > exp
+check_match "-X awk no intervals" 0 exp in_x_iv -X awk '^a{2,3}$'
+printf 'a1\n' > exp
+check_warn_match "-X awk no backref" 0 exp 'stray' in_x_bref -X awk '^(a)\1$'
+printf 'www\n' > exp
+check_warn_match "-X awk no \\w" 0 exp 'stray' in_x_w -X awk '\w+'
+printf 'bfoob\n' > exp
+check_warn_match "-X awk no \\b" 0 exp 'stray' in_x_b -X awk '\bfoo\b'
+
+# posixawk: bs-escape in [...], {m,n} intervals WORK, NO \w/\b
+# (gnulib RE_SYNTAX_POSIX_AWK omits RE_NO_BK_REFS, so \1 works).
+printf ']\n' > exp
+check_match "-Xposixawk bracket bs-esc" 0 exp in_x_brack -Xposixawk '^[\]]$'
+printf 'aa\n' > exp
+check_match "-X posixawk intervals" 0 exp in_x_iv -X posixawk '^a{2,3}$'
+check_match "-X posixawk backref" 0 exp in_x_bref -X posixawk '^(a)\1$'
+printf 'www\n' > exp
+check_warn_match "-X posixawk no \\w" 0 exp 'stray' in_x_w -X posixawk '\w+'
+printf 'bfoob\n' > exp
+check_warn_match "-X posixawk no \\b" 0 exp 'stray' in_x_b -X posixawk '\bfoo\b'
+
+# gawk: bs-escape in [...], {m,n} intervals WORK, \w and \b WORK (no warn).
+printf ']\n' > exp
+check_match "-Xgawk bracket bs-esc" 0 exp in_x_brack -Xgawk '^[\]]$'
+printf 'aa\n' > exp
+check_match "-X gawk intervals" 0 exp in_x_iv -X gawk '^a{2,3}$'
+check_match "-X gawk backref" 0 exp in_x_bref -X gawk '^(a)\1$'
+printf 'abc\nwww\n' > exp
+check_match "-X gawk \\w works" 0 exp in_x_w -X gawk '\w+'
+printf 'foo\n' > exp
+check_match "-X gawk \\b works" 0 exp in_x_b -X gawk '\bfoo\b'
+
+if test "$PCRE_WORKS" = 1; then
+  printf 'foobar\n' > exp
+  check_match "-Xperl attached" 0 exp in_pcre -Xperl 'foo(?=bar)'
+  check_match "-X perl separate" 0 exp in_pcre -X perl 'foo(?=bar)'
+fi
+
+# (b) Invalid/malformed: missing arg, unknown, empty, wrong case, conflicts.
+check_err_args "-X missing arg" 2 "" -X
+check_err "-Xbogus attached" 2 "invalid matcher" in_simple -Xbogus alpha
+check_err "-X bogus" 2 "invalid matcher" in_simple -X bogus alpha
+check_err "-X empty" 2 "invalid matcher" in_simple -X '' alpha
+check_err "-X GREP uppercase" 2 "invalid matcher" in_simple -X GREP alpha
+check_err "-X EGREP uppercase" 2 "invalid matcher" in_simple -X EGREP alpha
+check_err "-X FGREP uppercase" 2 "invalid matcher" in_simple -X FGREP alpha
+check_err "-X AWK uppercase" 2 "invalid matcher" in_simple -X AWK alpha
+check_err "-X GAWK uppercase" 2 "invalid matcher" in_simple -X GAWK alpha
+check_err "-X POSIXAWK uppercase" 2 "invalid matcher" in_simple \
+  -X POSIXAWK alpha
+check_err "-X PERL uppercase" 2 "invalid matcher" in_simple -X PERL alpha
+
+check_conflict "-X awk -X gawk" -X awk -X gawk alpha
+check_conflict "-X awk -X posixawk" -X awk -X posixawk alpha
+check_conflict "-X posixawk -X gawk" -X posixawk -X gawk alpha
+check_conflict "-X grep -E" -X grep -E alpha
+check_conflict "-X egrep -F" -X egrep -F alpha
+check_conflict "-X fgrep -G" -X fgrep -G alpha
+
+# (c) Boundaries: repeated identical -X, empty pattern.
+printf 'aa\n' > exp
+check_match "-X awk -X awk" 0 exp in_x_iv -X awk -X awk 'aa'
+check_match "-X posixawk -X posixawk" 0 exp in_x_iv \
+  -X posixawk -X posixawk '^a{2,3}$'
+check_match "-X gawk -X gawk" 0 exp in_x_iv -X gawk -X gawk '^a{2,3}$'
+check_match "-X awk empty pattern" 0 in_simple in_simple -X awk ''
+check_match "-X posixawk empty pattern" 0 in_simple in_simple -X posixawk ''
+check_match "-X gawk empty pattern" 0 in_simple in_simple -X gawk ''
+
+# (d) Interactions: -X awk/posixawk/gawk with -i, -w, -x, -v.
+printf 'AA\naa_1\naa\nbb\n' > in_x_int
+printf 'AA\naa\n' > exp
+check_match "-X awk -i -w" 0 exp in_x_int -X awk -i -w 'aa'
+check_match "-X posixawk -i -x" 0 exp in_x_int -X posixawk -i -x 'a{2,3}'
+printf 'AA\naa_1\nbb\n' > exp
+check_match "-X gawk -v -x" 0 exp in_x_int -X gawk -v -x 'a{2,3}'
+
+# ---------------------------------------------------------------------
+# 6. -e / --regexp (required_argument)
+# ---------------------------------------------------------------------
+
+# (a) Normal usage: all 4 argument forms (-efoo, -e foo, --regexp=foo,
+# --regexp foo).
+printf 'alpha\n' > exp
+check_match "-e attached" 0 exp in_simple -ealpha
+check_match "-e separate" 0 exp in_simple -e alpha
+check_match "--regexp=val" 0 exp in_simple --regexp=alpha
+check_match "--regexp val" 0 exp in_simple --regexp alpha
+
+# (b) Invalid/malformed: missing required arg, invalid regex in -e/--regexp.
+check_err_args "-e missing arg" 2 "" -e
+check_err_args "--regexp missing arg" 2 "" --regexp
+check_err "-e[ attached invalid" 2 "" in_simple -e[
+check_err "-e invalid BRE" 2 "" in_simple -e '['
+check_err "--regexp invalid BRE" 2 "" in_simple --regexp='\(unclosed'
+check_err "--regexp space invalid" 2 "" in_simple --regexp '['
+check_err "-E -e invalid ERE" 2 "" in_simple -E -e '(unclosed'
+
+# (c) Boundaries: empty -e '', embedded newline, leading dash patterns,
+# repeated & duplicate patterns (dedup), first positional arg is FILE.
+check_match "-e empty pattern" 0 in_simple in_simple -e ''
+check_match "--regexp empty pattern" 0 in_simple in_simple --regexp=''
+check_match "-e empty on empty input" 1 /dev/null in_empty -e ''
+
+printf 'alpha\ngamma\n' > exp
+nl_pat=$(printf 'alpha\ngamma')
+check_match "-e embedded newline" 0 exp in_simple -e "$nl_pat"
+check_match "--regexp embedded newline" 0 exp in_simple --regexp="$nl_pat"
+
+printf -- '-foo\n-n\n--help\nother\n' > in_dash
+printf -- '-foo\n' > exp
+check_match "-e leading dash separate" 0 exp in_dash -e -foo
+check_match "-e leading dash attached" 0 exp in_dash -e-foo
+check_match "--regexp= leading dash" 0 exp in_dash --regexp=-foo
+printf -- '-n\n' > exp
+check_match "-e -n as pattern" 0 exp in_dash -e -n
+printf -- '--help\n' > exp
+check_match "--regexp --help as pattern" 0 exp in_dash --regexp --help
+
+printf 'alpha\ngamma\n' > exp
+check_match "-e duplicate dedup" 0 exp in_simple \
+  -e alpha -e alpha --regexp=gamma -e alpha
+
+printf 'alpha\n' > exp
+check_match_args "-e positional arg is file" 0 exp -e alpha in_simple
+printf 'in_simple:alpha\nin_simple:alpha\n' > exp
+check_match_args "-e two file operands" 0 exp -e alpha in_simple in_simple
+
+# (d) Interactions: -e with -f, -F, -E, -G, -v, -w, -x, -z, -i.
+printf 'gamma\n' > pf_gamma
+printf 'alpha\ngamma\n' > exp
+check_match "-e combined with -f" 0 exp in_simple -e alpha -f pf_gamma
+printf 'alpha\n' > exp
+check_match "-e combined with empty -f" 0 exp in_simple -e alpha -f /dev/null
+printf 'beta\n' > exp
+check_match "-e with -v" 0 exp in_simple -v -e alpha -e gamma
+printf 'a.b\n' > exp
+check_match "-e with -F" 0 exp in_fixed -F -e 'a.b'
+printf 'alpha\ngamma\n' > exp
+check_match "-e with -E -x" 0 exp in_simple -E -x -e 'alp..' -e 'gam..'
+printf 'Alpha\nalpha\n' > exp
+check_match "-e with -i -w" 0 exp in_bre_int -i -w -e 'alpha'
+printf 'line1\nalpha\0' > exp
+check_match "-e with -z" 0 exp in_bre_z -z -e 'alpha$'
+
+# ---------------------------------------------------------------------
+# 7. -f / --file (required_argument)
+# ---------------------------------------------------------------------
+
+printf 'alpha\n' > pf_alpha
+printf 'beta\n' > pf_beta
+printf 'alpha\nalpha\ngamma\nalpha\n' > pf_dupes
+: > pf_empty
+printf '\n' > pf_blank
+printf 'alpha' > pf_nonl
+printf 'good\n[\n' > pf_bad
+mkdir pf_dir || framework_failure_
+
+# (a) Normal usage: all 4 argument forms (-fpat, -f pat, --file=pat,
+# --file pat).
+printf 'alpha\n' > exp
+check_match "-f attached" 0 exp in_simple -fpf_alpha
+check_match "-f separate" 0 exp in_simple -f pf_alpha
+check_match "--file=val" 0 exp in_simple --file=pf_alpha
+check_match "--file val" 0 exp in_simple --file pf_alpha
+
+# (b) Invalid/malformed: missing arg, empty path, nonexistent, unreadable,
+# directory, bad regex inside pattern file (checking filename:lineno:).
+check_err_args "-f missing arg" 2 "" -f
+check_err_args "--file missing arg" 2 "" --file
+check_err "-f empty path" 2 "" in_simple -f ''
+check_err "--file empty path" 2 "" in_simple --file=''
+check_err "-f attached nonexistent" 2 "no_such_patfile" in_simple \
+  -fno_such_patfile
+check_err "-f nonexistent" 2 "no_such_patfile" in_simple -f no_such_patfile
+check_err "--file nonexistent" 2 "no_such_patfile" in_simple \
+  --file=no_such_patfile
+check_err "--file space nonexistent" 2 "no_such_patfile" in_simple \
+  --file no_such_patfile
+if test "$(id -u)" -ne 0; then
+  printf 'alpha\n' > pf_unreadable
+  chmod 000 pf_unreadable || framework_failure_
+  check_err "-f unreadable" 2 "pf_unreadable" in_simple -f pf_unreadable
+  check_err "--file unreadable" 2 "pf_unreadable" in_simple \
+    --file=pf_unreadable
+  chmod 644 pf_unreadable
+fi
+check_err "-f directory" 2 "pf_dir" in_simple -f pf_dir
+check_err "-f invalid regex lineno" 2 "pf_bad:2:" in_simple -f pf_bad
+check_err "--file invalid regex lineno" 2 "pf_bad:2:" in_simple --file=pf_bad
+check_err "-f - invalid regex lineno" 2 "-:2:" pf_bad -f - in_simple
+
+# (c) Boundaries: empty pattern file, blank line in pattern file, no
+# trailing newline in pattern file, duplicates, repeated -f, -f - from
+# stdin with file operand, first positional arg is FILE.
+check_match "-f /dev/null" 1 /dev/null in_simple -f /dev/null
+check_match "--file empty file" 1 /dev/null in_simple --file=pf_empty
+check_match "-f blank line matches all" 0 in_simple in_simple -f pf_blank
+
+printf 'alpha\n' > exp
+check_match "-f no trailing newline" 0 exp in_simple -f pf_nonl
+
+printf 'alpha\ngamma\n' > exp
+check_match "-f duplicate patterns" 0 exp in_simple -f pf_dupes
+
+printf 'alpha\nbeta\n' > exp
+check_match "-f repeated multiple files" 0 exp in_simple \
+  -f pf_alpha --file=pf_beta
+
+printf 'alpha\ngamma\n' > pat_stdin
+printf 'alpha\ngamma\n' > exp
+check_match "-f - stdin patterns with file" 0 exp pat_stdin -f - in_simple
+check_match "--file=- stdin patterns with file" 0 exp pat_stdin \
+  --file=- in_simple
+
+printf 'alpha\n' > exp
+check_match_args "-f positional arg is file" 0 exp -f pf_alpha in_simple
+
+# (d) Interactions: -f with -e, -F, -E, -P, -v, -w, -x, -z, -i.
+printf 'alpha\nbeta\n' > exp
+check_match "-f then -e union" 0 exp in_simple -f pf_alpha -e beta
+printf 'alpha\n' > exp
+check_match "-f /dev/null then -e" 0 exp in_simple -f /dev/null -e alpha
+check_match "-v -f /dev/null prints all" 0 in_simple in_simple -v -f /dev/null
+check_match "-v -f /dev/null empty input" 1 /dev/null in_empty -v -f /dev/null
+printf 'in_simple\npf_alpha\n' > exp
+check_match_args "-f /dev/null -L prints files" 1 exp \
+  -f /dev/null -L in_simple pf_alpha
+
+printf 'a.b\n[a]\n' > pf_fixed
+printf 'a.b\n[a]\n' > exp
+check_match "-f with -F" 0 exp in_fixed -F -f pf_fixed
+
+printf 'aa\naaa\n' > exp
+printf '^a{2,3}$\n' > pf_ere
+check_match "-f with -E" 0 exp in_ere -E -f pf_ere
+
+if test "$PCRE_WORKS" = 1; then
+  printf 'alpha\n' > exp
+  check_match "-f single pattern with -P" 0 exp in_simple -P -f pf_alpha
+  printf 'alpha\nalpha\n' > pf_pcre_dup
+  check_match "-f duplicate single pattern with -P" 0 exp in_simple \
+    -P -f pf_pcre_dup
+fi
+
+printf 'line1\nalpha\0' > exp
+check_match "-f with -z" 0 exp in_bre_z -z -f pf_alpha
+printf 'Alpha\nalpha\n' > exp
+check_match "-f with -i -w" 0 exp in_bre_int -i -w -f pf_alpha
+printf 'Alpha\nalpha\n' > exp
+check_match "-f with -i -x" 0 exp in_bre_int -i -x -f pf_alpha
+
+# ---------------------------------------------------------------------
+# 8. -i / --ignore-case / -y (obsolete alias) / --no-ignore-case
+# ---------------------------------------------------------------------
+
+printf 'foo\nFoo\nFOO\nfOo\nbar\n123-!@#\n' > in_case
+
+# (a) Normal usage: all 4 forms directly (-i, --ignore-case, -y,
+# --no-ignore-case).
+printf 'foo\nFoo\nFOO\nfOo\n' > exp
+check_match "-i basic" 0 exp in_case -i 'foo'
+check_match "--ignore-case basic" 0 exp in_case --ignore-case 'foo'
+check_match "-y obsolete alias" 0 exp in_case -y 'foo'
+check_match "-i uppercase pattern" 0 exp in_case -i 'FOO'
+check_match "-y uppercase pattern" 0 exp in_case -y 'FOO'
+
+printf 'foo\n' > exp
+check_match "--no-ignore-case default" 0 exp in_case --no-ignore-case 'foo'
+
+# (b) Invalid/malformed: =arg on no_argument long options.
+check_no_arg_reject ignore-case
+check_no_arg_reject no-ignore-case
+
+# (c) Boundaries: repeated toggle chains, bundled -yf, non-letter chars,
+# empty pattern, optional UTF-8 probe.
+printf 'foo\n' > exp
+check_match "-i --no-ignore-case" 0 exp in_case -i --no-ignore-case 'foo'
+check_match "-y --no-ignore-case" 0 exp in_case -y --no-ignore-case 'foo'
+check_match "--ignore-case --no-ignore-case" 0 exp in_case \
+  --ignore-case --no-ignore-case 'foo'
+check_match "long toggle chain ending off" 0 exp in_case \
+  -i --no-ignore-case -i --no-ignore-case 'foo'
+check_match "repeated --no-ignore-case" 0 exp in_case \
+  --no-ignore-case --no-ignore-case 'foo'
+
+printf 'foo\nFoo\nFOO\nfOo\n' > exp
+check_match "--no-ignore-case -i" 0 exp in_case --no-ignore-case -i 'foo'
+check_match "--no-ignore-case -y" 0 exp in_case --no-ignore-case -y 'foo'
+check_match "--no-ignore-case --ignore-case" 0 exp in_case \
+  --no-ignore-case --ignore-case 'foo'
+check_match "-y --no-ignore-case -y" 0 exp in_case -y --no-ignore-case -y 'foo'
+check_match "-i -i repeated" 0 exp in_case -i -i 'foo'
+check_match "-y -y repeated" 0 exp in_case -y -y 'foo'
+
+printf 'foo\n' > pf_foo
+check_match "-yf bundled" 0 exp in_case -yf pf_foo
+
+printf '123-!@#\n' > exp
+check_match "-i digits symbols" 0 exp in_case -i '123-!@#'
+check_match "-y digits symbols" 0 exp in_case -y '123-!@#'
+check_match "--no-ignore-case digits symbols" 0 exp in_case \
+  --no-ignore-case '123-!@#'
+
+check_match "-i empty pattern" 0 in_case in_case -i ''
+check_match "-y empty pattern" 0 in_case in_case -y ''
+check_match "--no-ignore-case empty pattern" 0 in_case in_case \
+  --no-ignore-case ''
+
+# Optional UTF-8 case-folding probe if en_US.UTF-8 is available.
+path_prepend_ .
+if command -v get-mb-cur-max >/dev/null 2>&1; then
+  case $(get-mb-cur-max en_US.UTF-8 2>/dev/null) in
+    [3456])
+      printf '\303\251\n\303\211\nx\n' > in_utf8
+      printf '\303\251\n\303\211\n' > exp_utf8_both
+      printf '\303\251\n' > exp_utf8_lo
+      utf8_pat=$(printf '\303\251')
+      for m in G E F; do
+        LC_ALL=en_US.UTF-8 grep "-$m" -i "$utf8_pat" < in_utf8 > out 2> err \
+          || fail=1
+        compare exp_utf8_both out || fail=1
+        compare /dev/null err || fail=1
+
+        LC_ALL=en_US.UTF-8 grep "-$m" -y "$utf8_pat" < in_utf8 > out 2> err \
+          || fail=1
+        compare exp_utf8_both out || fail=1
+        compare /dev/null err || fail=1
+
+        LC_ALL=en_US.UTF-8 grep "-$m" -i --no-ignore-case "$utf8_pat" \
+          < in_utf8 > out 2> err || fail=1
+        compare exp_utf8_lo out || fail=1
+        compare /dev/null err || fail=1
+      done
+      if test "$PCRE_WORKS" = 1; then
+        LC_ALL=en_US.UTF-8 grep -P -i "$utf8_pat" < in_utf8 > out 2> err \
+          || fail=1
+        compare exp_utf8_both out || fail=1
+        compare /dev/null err || fail=1
+      fi
+      ;;
+  esac
+fi
+
+# (d) Interactions: -i / -y / --no-ignore-case across matchers and flags.
+printf 'Foo\nfoo_1\nFOO\nbar\n' > in_ci_int
+printf 'Foo\nFOO\n' > exp
+for m in G E F; do
+  check_match "-$m -i -w" 0 exp in_ci_int "-$m" -i -w 'foo'
+  check_match "-$m --ignore-case -w" 0 exp in_ci_int \
+    "-$m" --ignore-case -w 'foo'
+  check_match "-$m -y -x" 0 exp in_ci_int "-$m" -y -x 'foo'
+  check_match "-$m -i -w -o" 0 exp in_ci_int "-$m" -i -w -o 'foo'
+done
+printf 'foo_1\nbar\n' > exp
+check_match "-E -i -w -v" 0 exp in_ci_int -E -i -w -v 'foo'
+printf 'Foo\nfoo_1\nFOO\nbar\n' > exp
+check_match "-F -y --no-ignore-case -v -x" 0 exp in_ci_int \
+  -F -y --no-ignore-case -v -x 'foo'
+check_match "-G -i --no-ignore-case -w" 1 /dev/null in_ci_int \
+  -G -i --no-ignore-case -w 'foo'
+check_match "-E -i --no-ignore-case -w" 1 /dev/null in_ci_int \
+  -E -i --no-ignore-case -w 'foo'
+
+# ---------------------------------------------------------------------
+# 9. -v / --invert-match
+# ---------------------------------------------------------------------
+
+# (a) Normal usage: short -v and long --invert-match.
+printf 'beta\ngamma\n' > exp
+check_match "-v basic" 0 exp in_simple -v alpha
+check_match "--invert-match basic" 0 exp in_simple --invert-match alpha
+
+# (b) Invalid/malformed: =arg on no_argument long option.
+check_no_arg_reject invert-match
+
+# (c) Boundaries: empty input, all lines match, no lines match, empty
+# pattern, empty pattern file, no trailing newline, repeated -v -v.
+check_match "-v empty input" 1 /dev/null in_empty -v alpha
+check_match "-v all lines match" 1 /dev/null in_simple -v 'a'
+check_match "-v no lines match" 0 in_simple in_simple -v 'zzz'
+check_match "-v empty pattern" 1 /dev/null in_simple -v ''
+check_match "--invert-match empty -e" 1 /dev/null in_simple \
+  --invert-match -e ''
+check_match "-v -f /dev/null prints all" 0 in_simple in_simple -v -f /dev/null
+check_match "-v -f /dev/null empty input" 1 /dev/null in_empty -v -f /dev/null
+printf 'in_simple\npf_alpha\n' > exp
+check_match_args "-f /dev/null -L prints files" 1 exp \
+  -f /dev/null -L in_simple pf_alpha
+
+printf 'alpha\n' > exp
+check_match "-v no trailing newline" 0 exp in_no_nl -v 'zzz'
+
+printf 'beta\ngamma\n' > exp
+check_match "-v -v stays inverted" 0 exp in_simple -v -v alpha
+check_match "-v --invert-match stays inverted" 0 exp in_simple \
+  -v --invert-match alpha
+
+# (d) Interactions: -v with matchers, -w, -x, -i, -z, -c, -l, -L.
+printf 'alpha\n\nbeta\n' > in_v_blank
+printf 'alpha\nbeta\n' > exp
+check_match "-v -x empty selects non-empty" 0 exp in_v_blank -v -x ''
+
+printf 'Foo\nfoo_1\nfoo\nbar\n' > in_v_int
+printf 'foo_1\nbar\n' > exp
+check_match "-v -G -i -w" 0 exp in_v_int -v -G -i -w 'foo'
+check_match "-v -E -i -w" 0 exp in_v_int -v -E -i -w 'foo'
+check_match "-v -F -i -w" 0 exp in_v_int -v -F -i -w 'foo'
+if test "$PCRE_WORKS" = 1; then
+  check_match "-v -P -i -w" 0 exp in_v_int -v -P -i -w 'foo'
+fi
+
+printf 'line2\nbeta\0' > exp
+check_match "-v -z" 0 exp in_bre_z -v -z 'alpha'
+
+printf '2\n' > exp
+check_match "-v -c" 0 exp in_simple -v -c 'alpha'
+
+printf 'alpha\n' > f_only_alpha
+printf 'beta\n' > f_only_beta
+printf 'f_only_beta\n' > exp
+check_match_args "-v -l" 0 exp -v -l alpha f_only_alpha f_only_beta
+printf 'f_only_alpha\n' > exp
+check_match_args "-v -L" 0 exp -v -L alpha f_only_alpha f_only_beta
+printf 'f_only_alpha\nf_only_beta\n' > exp
+check_match_args "-v empty -L prints files" 1 exp \
+  -v '' -L f_only_alpha f_only_beta
+
+# ---------------------------------------------------------------------
+# 10. -w / --word-regexp
+# ---------------------------------------------------------------------
+
+cat <<'EOF' > in_word
+foo
+foo bar
+bar foo
+foo-bar
+(foo)
+foo.bar
+foo:bar
+foobar
+barfoo
+afoob
+foo_bar
+_foo
+foo1
+1foo
+fooA
+Afoo
+foobar foo
+EOF
+
+# (a) Normal usage: short -w and long --word-regexp.
+cat <<'EOF' > exp_word
+foo
+foo bar
+bar foo
+foo-bar
+(foo)
+foo.bar
+foo:bar
+foobar foo
+EOF
+check_match "-w basic" 0 exp_word in_word -w 'foo'
+check_match "--word-regexp basic" 0 exp_word in_word --word-regexp 'foo'
+
+# (b) Invalid/malformed: =arg on no_argument long option.
+check_no_arg_reject word-regexp
+
+# (c) Boundaries: word constituents (_ digits letters verified above),
+# empty pattern -w '', non-word pattern '-foo-', repeated -w -w,
+# shorter match fallback, BOF/EOF without trailing newline.
+printf '\n---\nabc\na-b\na--b\n' > in_w_empty
+printf '\n---\na--b\n' > exp
+check_match "-w empty pattern -G" 0 exp in_w_empty -G -w ''
+check_match "-w empty pattern -E" 0 exp in_w_empty -E -w ''
+check_match "-w empty pattern -F" 0 exp in_w_empty -F -w ''
+if test "$PCRE_WORKS" = 1; then
+  check_match "-w empty pattern -P" 0 exp in_w_empty -P -w ''
+fi
+
+printf -- '-foo-\na-foo-b\n -foo- \n1-foo-2\n_-foo-_\n' > in_w_nonw
+printf -- '-foo-\n -foo- \n' > exp
+check_match "-w non-word pattern -G" 0 exp in_w_nonw -G -w -- '-foo-'
+check_match "-w non-word pattern -E" 0 exp in_w_nonw -E -w -- '-foo-'
+check_match "-w non-word pattern -F" 0 exp in_w_nonw -F -w -- '-foo-'
+if test "$PCRE_WORKS" = 1; then
+  check_match "-w non-word pattern -P" 0 exp in_w_nonw -P -w -- '-foo-'
+fi
+
+check_match "-w -w repeated" 0 exp_word in_word -w -w 'foo'
+check_match "-w --word-regexp repeated" 0 exp_word in_word \
+  -w --word-regexp 'foo'
+
+printf 'foobar_x\nfoobar foo\n' > in_w_short
+printf 'foobar foo\n' > exp
+check_match "-w -E shorter fallback" 0 exp in_w_short -E -w 'foobar|foo'
+check_match "-w -F shorter fallback" 0 exp in_w_short -F -w -e foobar -e foo
+
+printf 'foo' > in_w_bof_eof
+printf 'foo\n' > exp
+check_match "-w BOF/EOF no newline" 0 exp in_w_bof_eof -w 'foo'
+
+# (d) Interactions: -w with -x (-x dominates whole line), -i/-y, -v,
+# -G/-E/-F/-P, -o, -z.
+printf 'foo\nfoo bar\nfoobar\n---\n' > in_wx
+printf 'foo\n' > exp
+check_match "-w -x order 1" 0 exp in_wx -w -x 'foo'
+check_match "-x -w order 2" 0 exp in_wx -x -w 'foo'
+check_match "-E -w -x" 0 exp in_wx -E -w -x 'foo'
+check_match "-F -w -x" 0 exp in_wx -F -w -x 'foo'
+printf -- '---\n' > exp
+check_match "-w -x non-word whole line" 0 exp in_wx -w -x -- '---'
+if test "$PCRE_WORKS" = 1; then
+  printf 'foo\n' > exp
+  check_match "-P -w -x" 0 exp in_wx -P -w -x 'foo'
+fi
+
+printf 'foo\nfoo\n' > exp
+printf 'foobar foo\nfoo_1 foo\n' > in_wo
+check_match "-w -o" 0 exp in_wo -w -o 'foo'
+check_match "-E -w -o" 0 exp in_wo -E -w -o 'foo'
+check_match "-F -w -o" 0 exp in_wo -F -w -o 'foo'
+if test "$PCRE_WORKS" = 1; then
+  check_match "-P -w -o" 0 exp in_wo -P -w -o 'foo'
+fi
+
+printf 'foo\0foo_1\0bar foo\0' > in_wz
+printf 'foo\0bar foo\0' > exp
+check_match "-w -z" 0 exp in_wz -w -z 'foo'
+printf 'foo_1\nbar\n' > exp
+check_match "-w -i -v" 0 exp in_ci_int -w -i -v 'foo'
+printf 'Foo\nFOO\n' > exp
+check_match "-w -y" 0 exp in_ci_int -w -y 'foo'
+
+# ---------------------------------------------------------------------
+# 11. -x / --line-regexp
+# ---------------------------------------------------------------------
+
+printf 'foo\nfoo \n foo\nfoobar\nbar\n\n' > in_line
+
+# (a) Normal usage: short -x and long --line-regexp.
+printf 'foo\n' > exp
+check_match "-x basic" 0 exp in_line -x 'foo'
+check_match "--line-regexp basic" 0 exp in_line --line-regexp 'foo'
+
+# (b) Invalid/malformed: =arg on no_argument long option.
+check_no_arg_reject line-regexp
+
+# (c) Boundaries: empty pattern -x '', partial mismatch, CRLF, no
+# trailing newline, repeated -x -x, ERE alternation grouping.
+printf '\n' > exp
+check_match "-x empty matches only empty lines" 0 exp in_line -x ''
+check_match "-E -x empty" 0 exp in_line -E -x ''
+check_match "-F -x empty" 0 exp in_line -F -x ''
+if test "$PCRE_WORKS" = 1; then
+  check_match "-P -x empty" 0 exp in_line -P -x ''
+fi
+
+printf 'afoo\nfoob\nafoob\n' > in_partial
+check_match "-x partial mismatch" 1 /dev/null in_partial -x 'foo'
+
+printf 'foo\r\nfoo\n' > in_x_crlf
+printf 'foo\n' > exp
+check_match "-x CRLF not matched by foo" 0 exp in_x_crlf -x 'foo'
+check_match "-F -x CRLF not matched by foo" 0 exp in_x_crlf -F -x 'foo'
+
+printf 'foo\n' > exp
+check_match "-x no trailing newline" 0 exp in_w_bof_eof -x 'foo'
+check_match "-x -x repeated" 0 exp in_line -x -x 'foo'
+check_match "-x --line-regexp repeated" 0 exp in_line -x --line-regexp 'foo'
+
+printf 'foo\nbar\nfoox\nxbar\n' > in_x_alt
+printf 'foo\nbar\n' > exp
+check_match "-E -x alternation grouped" 0 exp in_x_alt -E -x 'foo|bar'
+
+# (d) Interactions: -x with -w, -v, -o, -z, -i/-y, -G/-E/-F/-P.
+printf 'foo\n' > exp
+check_match "-x -o" 0 exp in_line -x -o 'foo'
+check_match "-F -x -o" 0 exp in_line -F -x -o 'foo'
+printf 'Foo\nfoo\n' > exp
+printf 'Foo\nfoo\nfoo \n' > in_xi
+check_match "-x -i" 0 exp in_xi -x -i 'foo'
+check_match "-x -y" 0 exp in_xi -x -y 'foo'
+check_match "-G -x -i" 0 exp in_xi -G -x -i 'foo'
+check_match "-E -x -i" 0 exp in_xi -E -x -i 'foo'
+check_match "-F -x -i" 0 exp in_xi -F -x -i 'foo'
+if test "$PCRE_WORKS" = 1; then
+  check_match "-P -x -i" 0 exp in_xi -P -x -i 'foo'
+fi
+printf 'foo \n' > exp
+check_match "-x -i -v" 0 exp in_xi -x -i -v 'foo'
+
+printf 'foo\0foo\nbar\0foo\0' > in_xz
+printf 'foo\0foo\0' > exp
+check_match "-x -z" 0 exp in_xz -x -z 'foo'
+
+# ---------------------------------------------------------------------
+# 12. -z / --null-data
+# ---------------------------------------------------------------------
+
+printf 'alpha\nbeta\0gamma\ndelta\0' > in_z
+
+# (a) Normal usage: short -z and long --null-data.
+printf 'alpha\nbeta\0' > exp
+check_match "-z basic" 0 exp in_z -z 'beta'
+check_match "--null-data basic" 0 exp in_z --null-data 'beta'
+
+# (b) Invalid/malformed: =arg on no_argument long option.
+check_no_arg_reject null-data
+
+# (c) Boundaries: empty input, embedded \n does NOT split records,
+# ^/$ anchor on NUL boundaries, record without trailing NUL, consecutive
+# NULs (empty records), repeated -z -z.
+check_match "-z empty input" 1 /dev/null in_empty -z 'alpha'
+
+printf 'alpha\nbeta\0' > exp
+check_match "-z caret matches record start" 0 exp in_z -z '^alpha'
+check_match "-z caret rejects post-nl" 1 /dev/null in_z -z '^beta'
+check_match "-z dollar matches record end" 0 exp in_z -z 'beta$'
+check_match "-z dollar rejects pre-nl" 1 /dev/null in_z -z 'alpha$'
+
+printf 'alpha\0beta' > in_z_nonul
+printf 'beta\0' > exp
+check_match "-z record without trailing NUL" 0 exp in_z_nonul -z 'beta'
+
+printf 'a\0\0b\0' > in_z_consec
+printf '\0' > exp
+check_match "-z consecutive NUL empty record" 0 exp in_z_consec -z -x ''
+
+printf 'alpha\nbeta\0' > exp
+check_match "-z -z repeated" 0 exp in_z -z -z 'beta'
+check_match "-z --null-data repeated" 0 exp in_z -z --null-data 'beta'
+
+# (d) Interactions: -z / --null-data with -G, -E, -F, -P, -v, -w, -x,
+# -i, -c, -o, -Z.
+printf 'alpha\nbeta\0' > exp
+check_match "-z -G" 0 exp in_z -z -G 'alpha.beta'
+check_match "-z -E" 0 exp in_z -z -E 'alpha.beta'
+check_match "-z -F" 0 exp in_z -z -F 'alpha'
+if test "$PCRE_WORKS" = 1; then
+  check_match "-z -P" 0 exp in_z -z -P 'alpha\nbeta'
+fi
+
+printf 'gamma\ndelta\0' > exp
+check_match "-z -v" 0 exp in_z -z -v 'alpha'
+printf 'alpha\nbeta\0' > exp
+check_match "-z -w" 0 exp in_z -z -w 'beta'
+check_match "-z -i" 0 exp in_z -z -i 'ALPHA'
+printf '1\n' > exp
+check_match "-z -c" 0 exp in_z -z -c 'beta'
+printf 'beta\0' > exp
+check_match "-z -o" 0 exp in_z -z -o 'beta'
+
+printf 'in_z\0alpha\nbeta\0' > exp
+check_match_args "-z -Z -H" 0 exp -z -Z -H 'beta' in_z
+
+# ---------------------------------------------------------------------
+# 13. egrep / fgrep wrappers
+# ---------------------------------------------------------------------
+
+egrep_bin="$abs_top_builddir/src/egrep"
+fgrep_bin="$abs_top_builddir/src/fgrep"
+if test -x "$egrep_bin" && test -x "$fgrep_bin"; then
+  check_wrapper_ok ()
+  {
+    cw_label=$1
+    cw_bin=$2
+    cw_rc=$3
+    cw_exp=$4
+    cw_warn=$5
+    cw_in=$6
+    shift 6
+    if test "$cw_rc" = 0; then
+      "$cw_bin" "$@" < "$cw_in" > out 2> err || {
+        printf 'FAIL (%s): expected exit 0\n' "$cw_label" >&2
+        fail=1
+        return
+      }
+    else
+      returns_ "$cw_rc" "$cw_bin" "$@" < "$cw_in" > out 2> err || {
+        printf 'FAIL (%s): expected exit %s\n' "$cw_label" "$cw_rc" >&2
+        fail=1
+        return
+      }
+    fi
+    compare "$cw_exp" out || {
+      printf 'FAIL (%s): stdout mismatch\n' "$cw_label" >&2
+      fail=1
+    }
+    grep -Fq -- "$cw_warn" err || {
+      printf 'FAIL (%s): missing obsolescence warning\n' "$cw_label" >&2
+      fail=1
+    }
+  }
+
+  ewarn='egrep: warning: egrep is obsolescent; using grep -E'
+  fwarn='fgrep: warning: fgrep is obsolescent; using grep -F'
+
+  check_wrapper_err ()
+  {
+    cwe_label=$1
+    cwe_bin=$2
+    cwe_sub=$3
+    cwe_in=$4
+    shift 4
+    case $cwe_bin in
+      */egrep) cwe_warn=$ewarn ;;
+      *) cwe_warn=$fwarn ;;
+    esac
+    returns_ 2 "$cwe_bin" "$@" < "$cwe_in" > out 2> err || {
+      printf 'FAIL (%s): expected exit 2\n' "$cwe_label" >&2
+      fail=1
+      return
+    }
+    compare /dev/null out || {
+      printf 'FAIL (%s): expected empty stdout\n' "$cwe_label" >&2
+      fail=1
+    }
+    if test ! -s err; then
+      printf 'FAIL (%s): expected stderr diagnostic\n' "$cwe_label" >&2
+      fail=1
+      return
+    fi
+    grep -Fq -- "$cwe_warn" err || {
+      printf 'FAIL (%s): missing obsolescence warning\n' "$cwe_label" >&2
+      fail=1
+    }
+    if test -n "$cwe_sub"; then
+      grep -Fq -- "$cwe_sub" err || {
+        printf 'FAIL (%s): stderr missing %s\n' "$cwe_label" "$cwe_sub" >&2
+        fail=1
+      }
+    else
+      grep -Fv -- "$cwe_warn" err > err_extra
+      test -s err_extra || {
+        printf 'FAIL (%s): missing error diagnostic\n' "$cwe_label" >&2
+        fail=1
+      }
+    fi
+  }
+
+  # (a) Normal usage + obsolescence warning.
+  printf 'a\nb\nab\nba\naa\naaa\naaaa\n' > exp
+  check_wrapper_ok "egrep ERE" "$egrep_bin" 0 exp "$ewarn" in_ere '^(a|b)+$'
+  printf 'a+b\n' > exp
+  check_wrapper_ok "fgrep literal" "$fgrep_bin" 0 exp "$fwarn" in_fixed 'a+b'
+
+  # (b) Conflicting matcher flags and invalid syntax -> exit 2.
+  check_wrapper_err "egrep -F" "$egrep_bin" "conflicting matchers" \
+    in_simple -F alpha
+  check_wrapper_err "egrep --fixed-strings" "$egrep_bin" \
+    "conflicting matchers" in_simple --fixed-strings alpha
+  check_wrapper_err "egrep --fixed-regexp" "$egrep_bin" \
+    "conflicting matchers" in_simple --fixed-regexp alpha
+  check_wrapper_err "egrep -G" "$egrep_bin" "conflicting matchers" \
+    in_simple -G alpha
+  check_wrapper_err "egrep --basic-regexp" "$egrep_bin" \
+    "conflicting matchers" in_simple --basic-regexp alpha
+  check_wrapper_err "egrep -X awk" "$egrep_bin" "conflicting matchers" \
+    in_simple -X awk alpha
+  check_wrapper_err "egrep invalid syntax" "$egrep_bin" "" in_simple '['
+
+  check_wrapper_err "fgrep -E" "$fgrep_bin" "conflicting matchers" \
+    in_simple -E alpha
+  check_wrapper_err "fgrep --extended-regexp" "$fgrep_bin" \
+    "conflicting matchers" in_simple --extended-regexp alpha
+  check_wrapper_err "fgrep -G" "$fgrep_bin" "conflicting matchers" \
+    in_simple -G alpha
+  check_wrapper_err "fgrep --basic-regexp" "$fgrep_bin" \
+    "conflicting matchers" in_simple --basic-regexp alpha
+  check_wrapper_err "fgrep -X awk" "$fgrep_bin" "conflicting matchers" \
+    in_simple -X awk alpha
+  if test "$PCRE_WORKS" = 1; then
+    check_wrapper_err "egrep -P" "$egrep_bin" "conflicting matchers" \
+      in_simple -P alpha
+    check_wrapper_err "fgrep -P" "$fgrep_bin" "conflicting matchers" \
+      in_simple -P alpha
+  fi
+
+  # (c) Boundaries: empty pattern, metachar literals vs regex,
+  # --help and --version on wrappers.
+  check_wrapper_ok "egrep empty pattern" "$egrep_bin" 0 in_simple "$ewarn" \
+    in_simple ''
+  check_wrapper_ok "fgrep empty pattern" "$fgrep_bin" 0 in_simple "$fwarn" \
+    in_simple ''
+  printf 'a*b\n' > exp
+  check_wrapper_ok "fgrep metachar literal" "$fgrep_bin" 0 exp "$fwarn" \
+    in_fixed 'a*b'
+
+  "$egrep_bin" --version > out 2> err || fail=1
+  grep -Fq -- "$ewarn" err || fail=1
+  test -s out || fail=1
+  "$fgrep_bin" --help > out 2> err || fail=1
+  grep -Fq -- "$fwarn" err || fail=1
+  grep -Fq 'Usage:' out || fail=1
+
+  # (d) Interactions: compatible repeated matchers & common flags.
+  printf 'alpha\n' > exp
+  check_wrapper_ok "egrep -E" "$egrep_bin" 0 exp "$ewarn" in_simple -E 'alp..'
+  check_wrapper_ok "egrep --extended-regexp" "$egrep_bin" 0 exp "$ewarn" \
+    in_simple --extended-regexp 'alp..'
+  check_wrapper_ok "egrep -X egrep" "$egrep_bin" 0 exp "$ewarn" \
+    in_simple -X egrep 'alp..'
+
+  printf 'a.b\n' > exp
+  check_wrapper_ok "fgrep -F" "$fgrep_bin" 0 exp "$fwarn" in_fixed -F 'a.b'
+  check_wrapper_ok "fgrep --fixed-strings" "$fgrep_bin" 0 exp "$fwarn" \
+    in_fixed --fixed-strings 'a.b'
+  check_wrapper_ok "fgrep --fixed-regexp" "$fgrep_bin" 0 exp "$fwarn" \
+    in_fixed --fixed-regexp 'a.b'
+  check_wrapper_ok "fgrep -X fgrep" "$fgrep_bin" 0 exp "$fwarn" \
+    in_fixed -X fgrep 'a.b'
+
+  printf 'Foo\nFOO\n' > exp
+  check_wrapper_ok "egrep -i -w" "$egrep_bin" 0 exp "$ewarn" \
+    in_ci_int -i -w 'foo|qux'
+  printf 'A.B\na.b\n' > exp
+  check_wrapper_ok "fgrep -i -x" "$fgrep_bin" 0 exp "$fwarn" \
+    in_f_int -i -x 'a.b'
+  printf 'beta\ngamma\n' > exp
+  check_wrapper_ok "egrep -v -e" "$egrep_bin" 0 exp "$ewarn" \
+    in_simple -v -e alpha
+  printf 'alpha\n' > exp
+  check_wrapper_ok "fgrep -f" "$fgrep_bin" 0 exp "$fwarn" \
+    in_simple -f pf_alpha
+  printf '1:alpha\n3:gamma\n' > exp
+  check_wrapper_ok "egrep -n" "$egrep_bin" 0 exp "$ewarn" \
+    in_simple -n 'alpha|gamma'
+  printf '2\n' > exp
+  check_wrapper_ok "fgrep -c" "$fgrep_bin" 0 exp "$fwarn" \
+    in_f_int -c 'a.b'
+  printf 'alpha\ngamma\n' > exp
+  check_wrapper_ok "egrep -o" "$egrep_bin" 0 exp "$ewarn" \
+    in_simple -o 'alpha|gamma'
+fi
+
+# ---------------------------------------------------------------------
+# 14. Positional \- backslash-dash escape (src/grep.c)
+# ---------------------------------------------------------------------
+
+printf -- '-foo\n\\-foo\n-FOO\n-\nplain\n' > in_bs
+
+# (a) Normal usage: positional \-foo under default, -G, -E (and -P)
+# strips leading \ with empty stderr and matches literal -foo.
+printf -- '-foo\n\\-foo\n' > exp
+check_match "positional \\-foo default" 0 exp in_bs '\-foo'
+check_match "positional \\-foo -G" 0 exp in_bs -G '\-foo'
+check_match "positional \\-foo -E" 0 exp in_bs -E '\-foo'
+if test "$PCRE_WORKS" = 1; then
+  check_match "positional \\-foo -P" 0 exp in_bs -P '\-foo'
+fi
+
+# (b) Contrast with unescaped -foo / -joo -> exit 2.
+check_err "unescaped -joo invalid option" 2 "" in_bs -joo
+check_err "unescaped -foo parsed as -f oo" 2 "oo" in_bs -foo
+
+# (c) Boundaries: \- alone, \\-foo, contrast with -F '\-foo',
+# -X fgrep '\-foo', and -e '\-foo'.
+printf -- '-foo\n\\-foo\n-FOO\n-\n' > exp
+check_match "positional \\- alone" 0 exp in_bs '\-'
+
+printf '\\-foo\n' > exp
+check_match "positional \\\\-foo -G" 0 exp in_bs -G '\\-foo'
+check_match "positional \\\\-foo -E" 0 exp in_bs -E '\\-foo'
+check_match "positional \\-foo -F keeps bs" 0 exp in_bs -F '\-foo'
+check_match "positional \\-foo -X fgrep keeps bs" 0 exp in_bs -X fgrep '\-foo'
+check_match "-F -e \\-foo keeps bs" 0 exp in_bs -F -e '\-foo'
+
+printf -- '-foo\n\\-foo\n' > exp
+check_warn_match "-e \\-foo warns stray bs" 0 exp 'stray' in_bs -e '\-foo'
+
+# (d) Interactions: -- with \-foo (still strips leading \ for non-F),
+# -- with -foo, -F -- '\-foo', -i, -x.
+printf -- '-foo\n\\-foo\n' > exp
+check_match "-- \\-foo still strips bs under -G" 0 exp in_bs -- '\-foo'
+check_match "-- -foo matches -foo" 0 exp in_bs -- '-foo'
+printf '\\-foo\n' > exp
+check_match "-F -- \\-foo keeps bs" 0 exp in_bs -F -- '\-foo'
+
+printf -- '-foo\n\\-foo\n-FOO\n' > exp
+check_match "-i positional \\-foo" 0 exp in_bs -i '\-foo'
+printf -- '-foo\n' > exp
+check_match "-x positional \\-foo" 0 exp in_bs -x '\-foo'
+
+# ---------------------------------------------------------------------
+# 15. GREP_THREADS=1 vs GREP_THREADS=4 parity across multi-file runs
+# ---------------------------------------------------------------------
+
+mkdir tdir || framework_failure_
+i=1
+while test "$i" -le 20; do
+  f=$(printf 'tdir/f%02d.txt' "$i")
+  case $((i % 4)) in
+    0) printf 'Alpha %d\nfoo-bar\na.b\n-foo\n' "$i" > "$f" ;;
+    1) printf 'alpha %d\nfoobar\naaa\n\\-foo\n' "$i" > "$f" ;;
+    2) printf 'gamma %d\nfoo\n[a]\nplain\n' "$i" > "$f" ;;
+    3) printf 'beta %d\nFOO\nfoo_bar\n\n' "$i" > "$f" ;;
+  esac
+  i=$((i + 1))
+done
+
+mkdir zdir || framework_failure_
+i=1
+while test "$i" -le 18; do
+  f=$(printf 'zdir/z%02d.dat' "$i")
+  if test $((i % 2)) -eq 0; then
+    printf 'alpha\nbeta %d\0gamma\0' "$i" > "$f"
+  else
+    printf 'other\nline %d\0delta\0' "$i" > "$f"
+  fi
+  i=$((i + 1))
+done
+
+printf 'alpha\ngamma\n' > t_pats
+
+check_thread_parity ()
+{
+  tp_label=$1
+  tp_exp_rc=$2
+  shift 2
+  env GREP_THREADS=1 grep "$@" < /dev/null > t1.out 2> t1.err
+  tp_rc1=$?
+  env GREP_THREADS=4 grep "$@" < /dev/null > t4.out 2> t4.err
+  tp_rc4=$?
+  if test "$tp_rc1" -ne "$tp_exp_rc" || test "$tp_rc4" -ne "$tp_exp_rc"; then
+    printf 'FAIL (threads %s): exp=%s rc1=%s rc4=%s\n' \
+      "$tp_label" "$tp_exp_rc" "$tp_rc1" "$tp_rc4" >&2
+    fail=1
+  fi
+  compare t1.out t4.out || {
+    printf 'FAIL (threads %s): stdout differs\n' "$tp_label" >&2
+    fail=1
+  }
+  compare /dev/null t1.err || {
+    printf 'FAIL (threads %s): t1 stderr\n' "$tp_label" >&2
+    fail=1
+  }
+  compare /dev/null t4.err || {
+    printf 'FAIL (threads %s): t4 stderr\n' "$tp_label" >&2
+    fail=1
+  }
+}
+
+check_thread_parity "-G backref" 0 -G '\(a\)\1' tdir/f*.txt
+check_thread_parity "-E alternation" 0 -E '(alpha|gamma) [0-9]+' tdir/f*.txt
+check_thread_parity "-F literal" 0 -F -e 'a.b' -e '[a]' tdir/f*.txt
+check_thread_parity "-F no match" 1 -F 'NO_SUCH_TOKEN' tdir/f*.txt
+check_thread_parity "-X gawk" 0 -X gawk '\bfoo\b' tdir/f*.txt
+check_thread_parity "-f -i -w" 0 -i -w -f t_pats tdir/f*.txt
+check_thread_parity "-y --no-ignore-case" 0 -y --no-ignore-case foo tdir/f*.txt
+check_thread_parity "-v -x empty" 0 -v -x '' tdir/f*.txt
+check_thread_parity "-z null-data" 0 -z 'alpha.beta' zdir/z*.dat
+check_thread_parity "positional \\-foo" 0 '\-foo' tdir/f*.txt
+if test "$PCRE_WORKS" = 1; then
+  check_thread_parity "-P lookahead" 0 -P 'foo(?=-bar)' tdir/f*.txt
+fi
+
+Exit $fail

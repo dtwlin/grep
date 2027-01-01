@@ -1,0 +1,360 @@
+#! /bin/sh
+# Deterministic fault-injection coverage for parallel streaming, chunked mmap,
+# worker-pool starvation drain, pread early-quiet, and regular-file exact_stdout
+# ENOSPC via tests/chaos-shim.c and src/grep-shrunk.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+pl_build_shim || skip_ "chaos-shim unavailable"
+
+shrunk_path="$(pl_bin_dir shrunk):$PATH"
+rel_path="$(pl_bin_dir rel):$PATH"
+shim="$PWD/chaos-shim.so"
+fail=0
+
+# Build compact fixtures tuned to grep-shrunk thresholds:
+#   CHUNK_FILE_MIN=128KiB, SLICE_BUF_SIZE=4KiB, FAST_BIN_MMAP_MIN=128KiB,
+#   WALK_BIN_SCAN_MIN=256KiB.
+$PERL -e '
+  use strict;
+  use warnings;
+  sub put {
+    my ($f, $s) = @_;
+    open my $h, ">", $f or die "$f: $!";
+    print $h $s;
+    close $h;
+  }
+  # 160 KiB text file with scattered matches.
+  my $t = "";
+  for my $i (1 .. 2600) {
+    if ($i == 1 || $i % 300 == 0 || $i == 2600) {
+      $t .= "line $i MATCH_SF tail " . ("x" x 40) . "\n";
+    } else {
+      $t .= "line $i filler " . ("y" x 46) . "\n";
+    }
+  }
+  put ("big_text.txt", $t);
+
+  # 160 KiB file with late NUL at ~120 KiB (passes initial 96 KiB NUL scan,
+  # triggers CHUNK_NUL_RESEARCH / CHUNK_NUL_SEQUENTIAL).
+  my $ln = "";
+  for my $i (1 .. 2600) {
+    if ($i == 2000) {
+      $ln .= "nul\0here MATCH_SF late " . ("x" x 38) . "\n";
+    } elsif ($i == 10 || $i == 2500) {
+      $ln .= "line $i MATCH_SF text " . ("x" x 40) . "\n";
+    } else {
+      $ln .= "line $i filler " . ("z" x 46) . "\n";
+    }
+  }
+  put ("big_latenul.txt", $ln);
+
+  # 160 KiB file with long first line (80B) and match near end.
+  put ("big_long1.txt",
+       ("A" x 75) . "MATCH_L1\n"
+       . (("filler " . ("b" x 56) . "\n") x 2600)
+       . "tail MATCH_END\n");
+
+  # 160 KiB binary file (NUL at offset 100, match near end) for file_ro mmap.
+  put ("big_bin.dat",
+       ("q" x 100) . "\0" . ("q" x 165000) . "\nMATCH_BIN_END\n");
+
+  # 270 KiB binary file inside a subdir for walk_bin_scan (>= 256 KiB).
+  mkdir "bin_tree";
+  put ("bin_tree/scan.dat",
+       ("b" x 100) . "\0" . ("b" x 275000) . "\nMATCH_WBIN\n");
+
+  # 24 KiB piped stream with matches, plus NUL variant.
+  my $p = "";
+  for my $i (1 .. 360) {
+    $p .= ($i % 30 == 0 ? "row $i MATCH_SF pipe " : "row $i filler ")
+          . ("p" x 50) . "\n";
+  }
+  put ("pipe_text.txt", $p);
+  my $pn = $p;
+  substr ($pn, 6000, 1) = "\0";
+  put ("pipe_nul.txt", $pn);
+  my $pne = $p;
+  substr ($pne, 50, 1) = "\0";
+  put ("pipe_nul_early.txt", $pne);
+
+  # 14 KiB single line without newline (forces multiple grow_slice_buf steps).
+  put ("no_nl_long.txt", ("L" x 14000));
+
+  # 20 small command-line files for walk_run_cmd_files and exact_stdout ENOSPC.
+  mkdir "cmd_files";
+  for my $i (1 .. 20) {
+    put (sprintf ("cmd_files/c%02d.txt", $i),
+         sprintf ("cmd %02d MATCH_SF %s\n", $i, "M" x 220));
+  }
+' || framework_failure_
+
+# Helper: compare GREP_THREADS=1 (ref) vs shrunk with GREP_THREADS=4 + shim env.
+# $1=label $2=input (-, FILE, or |FILE) $3=shim_env $4...=grep args
+cmp_stream ()
+{
+  cs_label=$1 cs_in=$2 cs_env=$3
+  shift 3
+  case $cs_in in
+    -)
+      $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+        grep "$@" < /dev/null > cs_exp.out 2> cs_exp.err
+      echo $? > cs_exp.rc
+      $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" $cs_env \
+        PATH="$shrunk_path" grep "$@" < /dev/null > cs_got.out 2> cs_got.err
+      echo $? > cs_got.rc
+      ;;
+    \|*)
+      cs_file=${cs_in#\|}
+      pl_with_sig_dfl cat "$cs_file" 2>/dev/null \
+        | $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+            grep "$@" > cs_exp.out 2> cs_exp.err
+      echo $? > cs_exp.rc
+      pl_with_sig_dfl cat "$cs_file" 2>/dev/null \
+        | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" $cs_env \
+            PATH="$shrunk_path" grep "$@" > cs_got.out 2> cs_got.err
+      echo $? > cs_got.rc
+      ;;
+    *)
+      $pl_timeout env GREP_THREADS=1 PATH="$rel_path" \
+        grep "$@" < "$cs_in" > cs_exp.out 2> cs_exp.err
+      echo $? > cs_exp.rc
+      $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" $cs_env \
+        PATH="$shrunk_path" grep "$@" < "$cs_in" > cs_got.out 2> cs_got.err
+      echo $? > cs_got.rc
+      ;;
+  esac
+  if ! compare cs_exp.rc cs_got.rc || ! compare cs_exp.out cs_got.out \
+     || ! compare cs_exp.err cs_got.err; then
+    echo "FAIL ($cs_label): in=$cs_in env=[$cs_env] args=[$*]" >&2
+    fail=1
+  fi
+}
+
+# 1. Stdin CHAOS_READ_EIO_AT:
+#    (a) first read EIO (total_in_buf==0) with and without -s
+#    (b) before first newline (total_in_buf>0, chunk_len==0)
+#    (c) inside grow_slice_buf (>4 KiB without newline)
+#    (d) after committed matching slices (chunk_len>0 then EIO)
+pl_with_sig_dfl cat pipe_text.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_EIO_AT=1 \
+      PATH="$shrunk_path" grep -n MATCH_SF > eio1.out 2> eio1.err
+rc=$?
+if test "$rc" -ne 2 || test -s eio1.out || ! test -s eio1.err; then
+  echo "FAIL (stdin EIO at 1): rc=$rc" >&2
+  fail=1
+fi
+
+pl_with_sig_dfl cat pipe_text.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_EIO_AT=1 \
+      PATH="$shrunk_path" grep -s -n MATCH_SF > eio1s.out 2> eio1s.err
+rc=$?
+if test "$rc" -ne 2 || test -s eio1s.out || test -s eio1s.err; then
+  echo "FAIL (stdin EIO at 1 with -s): rc=$rc" >&2
+  fail=1
+fi
+
+pl_with_sig_dfl cat no_nl_long.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_MAX=100 CHAOS_READ_EIO_AT=2 \
+      PATH="$shrunk_path" grep -n MATCH_SF > eio_nonl.out 2> eio_nonl.err
+rc=$?
+if test "$rc" -ne 2 || test -s eio_nonl.out || ! test -s eio_nonl.err; then
+  echo "FAIL (stdin EIO before first newline): rc=$rc" >&2
+  fail=1
+fi
+
+pl_with_sig_dfl cat no_nl_long.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_MAX=4096 CHAOS_READ_EIO_AT=3 \
+      PATH="$shrunk_path" grep -n MATCH_SF > eio_grow.out 2> eio_grow.err
+rc=$?
+if test "$rc" -ne 2 || test -s eio_grow.out || ! test -s eio_grow.err; then
+  echo "FAIL (stdin EIO inside grow_slice_buf): rc=$rc" >&2
+  fail=1
+fi
+
+pl_with_sig_dfl cat no_nl_long.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_MAX=4096 CHAOS_READ_EIO_AT=3 \
+      PATH="$shrunk_path" grep -s -n MATCH_SF > eio_grows.out 2> eio_grows.err
+rc=$?
+if test "$rc" -ne 2 || test -s eio_grows.out || test -s eio_grows.err; then
+  echo "FAIL (stdin EIO inside grow_slice_buf -s): rc=$rc" >&2
+  fail=1
+fi
+
+pl_with_sig_dfl cat pipe_text.txt 2>/dev/null \
+  | $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+      CHAOS_READ_EIO_FD=0 CHAOS_READ_MAX=4096 CHAOS_READ_EIO_AT=3 \
+      PATH="$shrunk_path" grep -n MATCH_SF > eio_mid.out 2> eio_mid.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q MATCH_SF eio_mid.out || ! test -s eio_mid.err; then
+  echo "FAIL (stdin EIO mid-stream): rc=$rc" >&2
+  fail=1
+fi
+
+# 2. CHAOS_FAIL_MMAP on populate, fixed, anon (STDIN_CHUNK -> chunk-fallback),
+#    file_ro (grep_try_fast_binary_mmap fallback), and noreserve
+#    (init_worker_buffer malloc fallback).
+cmp_stream "fail_mmap populate STDIN_SLICE" "|pipe_text.txt" \
+  "CHAOS_FAIL_MMAP=populate" -n MATCH_SF
+
+for mm in "fixed" "anon:2097152"; do
+  rm -f rlog.txt
+  cmp_stream "fail_mmap $mm STDIN_CHUNK" "big_text.txt" \
+    "CHAOS_FAIL_MMAP=$mm GREP_ROUTE_LOG=$PWD/rlog.txt" -n MATCH_SF
+  if ! grep -q '^chunk-fallback' rlog.txt; then
+    echo "FAIL (fail_mmap $mm did not log chunk-fallback)" >&2
+    cat rlog.txt >&2
+    fail=1
+  fi
+  rm -f rlog.txt
+  cmp_stream "fail_mmap $mm file chunk" - \
+    "CHAOS_FAIL_MMAP=$mm GREP_ROUTE_LOG=$PWD/rlog.txt" -n MATCH_SF big_text.txt
+  if ! grep -q '^chunk-fallback' rlog.txt; then
+    echo "FAIL (fail_mmap $mm file did not log chunk-fallback)" >&2
+    cat rlog.txt >&2
+    fail=1
+  fi
+done
+
+rm -f rlog.txt
+cmp_stream "fail_mmap file_ro quiet-mmap match" - \
+  "CHAOS_FAIL_MMAP=file_ro GREP_ROUTE_LOG=$PWD/rlog.txt" \
+  -q -F MATCH_BIN_END big_bin.dat
+if grep -q '^quiet-mmap' rlog.txt; then
+  echo "FAIL (fail_mmap file_ro unexpectedly used quiet-mmap)" >&2
+  fail=1
+fi
+cmp_stream "fail_mmap file_ro quiet-mmap nomatch" - \
+  "CHAOS_FAIL_MMAP=file_ro" -q -F NO_SUCH_LIT big_bin.dat
+
+cmp_stream "fail_mmap noreserve (init_worker_buffer)" - \
+  "CHAOS_FAIL_MMAP=noreserve" -n MATCH_SF cmd_files/c01.txt cmd_files/c02.txt
+
+# 3. CHAOS_FAIL_PTHREAD_AT=1 (pool_nthreads == 0 -> drain_queue_if_no_workers)
+#    across STDIN_SLICE (plain, NUL, -v, -c), STDIN_CHUNK, CHUNK_NUL_RESEARCH,
+#    CHUNK_NUL_SEQUENTIAL, CHUNK_LINENO, walk_bin_scan, and walk_run_cmd_files.
+cmp_stream "fail_pthread STDIN_SLICE -n" "|pipe_text.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" -n MATCH_SF
+cmp_stream "fail_pthread STDIN_SLICE -v -c" "|pipe_text.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" -v -c MATCH_SF
+cmp_stream "fail_pthread STDIN_SLICE nul -c" "|pipe_nul.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" -c MATCH_SF
+cmp_stream "fail_pthread STDIN_SLICE nul -l" "|pipe_nul.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" -l MATCH_SF
+cmp_stream "fail_pthread STDIN_SLICE early-nul default" "|pipe_nul_early.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" MATCH_SF
+cmp_stream "fail_pthread STDIN_CHUNK -n" "big_text.txt" \
+  "CHAOS_FAIL_PTHREAD_AT=1" -n MATCH_SF
+cmp_stream "fail_pthread CHUNK_NUL_RESEARCH" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" MATCH_SF big_latenul.txt
+cmp_stream "fail_pthread CHUNK_NUL_RESEARCH -c" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -c MATCH_SF big_latenul.txt
+cmp_stream "fail_pthread CHUNK_NUL_SEQUENTIAL -C1" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -C1 MATCH_SF big_latenul.txt
+cmp_stream "fail_pthread CHUNK_LINENO -n" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -n MATCH_SF big_text.txt
+cmp_stream "fail_pthread walk_bin_scan -r -q -F" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -r -q -F MATCH_WBIN bin_tree
+cmp_stream "fail_pthread walk_run_cmd_files -n" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -n MATCH_SF cmd_files/c*.txt
+cmp_stream "fail_pthread walk_run_cmd_files -c" - \
+  "CHAOS_FAIL_PTHREAD_AT=1" -c MATCH_SF cmd_files/c*.txt
+
+# 4. CHAOS_PREAD_EINTR / CHAOS_PREAD_SHORT / CHAOS_PREAD_EIO_AT in
+#    chunk_try_early_quiet_match (-q on >= 128 KiB file).
+cmp_stream "pread EINTR match" - "CHAOS_PREAD_EINTR=1" -q MATCH_SF big_text.txt
+cmp_stream "pread EINTR nomatch" - "CHAOS_PREAD_EINTR=1" -q NO_SUCH big_text.txt
+cmp_stream "pread short no-nl match" - "CHAOS_PREAD_SHORT=1:16" \
+  -q MATCH_L1 big_long1.txt
+cmp_stream "pread short no-nl tail match" - "CHAOS_PREAD_SHORT=1:16" \
+  -q MATCH_END big_long1.txt
+cmp_stream "pread short nomatch" - "CHAOS_PREAD_SHORT=1:16" \
+  -q NO_SUCH big_long1.txt
+cmp_stream "pread EIO match" - "CHAOS_PREAD_EIO_AT=1" -q MATCH_SF big_text.txt
+cmp_stream "pread EIO nomatch" - "CHAOS_PREAD_EIO_AT=1" -q NO_SUCH big_text.txt
+
+# 5. CHAOS_WRITE_ENOSPC_AT on regular-file exact_stdout (-m1, -c, -l
+#    redirected to a regular file).
+for at in 1 2; do
+  $pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+    CHAOS_WRITE_ENOSPC_AT="$at" PATH="$shrunk_path" \
+    grep -m1 MATCH_SF cmd_files/c*.txt \
+    < /dev/null > enospc_m1.out 2> enospc_m1.err
+  rc=$?
+  if test "$rc" -ne 2 || ! grep -q 'write error' enospc_m1.err; then
+    echo "FAIL (exact_stdout ENOSPC -m1 at=$at): rc=$rc" >&2
+    cat enospc_m1.err >&2
+    fail=1
+  fi
+done
+
+# -c and -l: fail on first write (hits record_stdout_errno & !stdout_errno
+# short-circuit in commit_stdout / walk_commit_ent) and fail on clean_up_stdout
+# fflush (rc=2).
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_WRITE_ENOSPC_AT=1 PATH="$shrunk_path" \
+  grep -c MATCH_SF cmd_files/c01.txt cmd_files/c02.txt \
+  < /dev/null > enospc_c1q.out 2> enospc_c1q.err
+rc=$?
+if test "$rc" -ne 0 || test -s enospc_c1q.out; then
+  echo "FAIL (exact_stdout ENOSPC -c file-queue at=1): rc=$rc" >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_WRITE_ENOSPC_AT=1 PATH="$shrunk_path" \
+  grep -c MATCH_SF cmd_files/c*.txt \
+  < /dev/null > enospc_c1.out 2> enospc_c1.err
+rc=$?
+if test "$rc" -ne 0 || grep -q c01 enospc_c1.out; then
+  echo "FAIL (exact_stdout ENOSPC -c at=1): rc=$rc" >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_WRITE_ENOSPC_AT=2 PATH="$shrunk_path" \
+  grep -c MATCH_SF cmd_files/c01.txt \
+  < /dev/null > enospc_cf.out 2> enospc_cf.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'write error' enospc_cf.err; then
+  echo "FAIL (exact_stdout ENOSPC -c fflush): rc=$rc" >&2
+  cat enospc_cf.err >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_WRITE_ENOSPC_AT=1 PATH="$shrunk_path" \
+  grep -l MATCH_SF cmd_files/c*.txt \
+  < /dev/null > enospc_l1.out 2> enospc_l1.err
+rc=$?
+if test "$rc" -ne 0 || grep -q c01 enospc_l1.out; then
+  echo "FAIL (exact_stdout ENOSPC -l at=1): rc=$rc" >&2
+  fail=1
+fi
+
+$pl_timeout env GREP_THREADS=4 LD_PRELOAD="$shim" \
+  CHAOS_WRITE_ENOSPC_AT=2 PATH="$shrunk_path" \
+  grep -l MATCH_SF cmd_files/c01.txt \
+  < /dev/null > enospc_lf.out 2> enospc_lf.err
+rc=$?
+if test "$rc" -ne 2 || ! grep -q 'write error' enospc_lf.err; then
+  echo "FAIL (exact_stdout ENOSPC -l fflush): rc=$rc" >&2
+  cat enospc_lf.err >&2
+  fail=1
+fi
+
+Exit $fail

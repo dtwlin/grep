@@ -29,6 +29,14 @@ lib/quotearg.c
 lib/regcomp.c
 lib/version-etc.c
 lib/xalloc-die.c
+src/chunksearch.c
 src/dfasearch.c
+src/filesearch.c
 src/grep.c
+src/matcher.c
+src/options.c
+src/output.c
+src/parallel.c
 src/pcresearch.c
+src/stream.c
+src/walk.c

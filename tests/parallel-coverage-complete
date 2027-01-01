@@ -1,0 +1,885 @@
+#! /bin/sh
+# Comprehensive coverage test for all search engines, pre-filters, CLI options,
+# exact-stdout deferral, stream slicer, and chunked mmap parallel paths.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+if test -z "${PCRE_WORKS+set}"; then
+  PCRE_WORKS=0
+  if err=$(echo . | grep -Pq . 2>&1) && test -z "$err"; then
+    PCRE_WORKS=1
+  fi
+fi
+
+# Helper: compare GREP_THREADS=1 against GREP_THREADS=2,4 for stdout, stderr, and exit code.
+check_threads ()
+{
+  tag=$1
+  shift
+  GREP_THREADS=1 "$@" > "exp_$tag" 2> "experr_$tag"
+  rc_exp=$?
+  test "$rc_exp" -le 2 || { fail=1; echo "bad rc_exp=$rc_exp: $tag" >&2; }
+  for t in 2 4; do
+    GREP_THREADS=$t "$@" > "out_${tag}_$t" 2> "outerr_${tag}_$t"
+    rc_got=$?
+    test "$rc_got" -eq "$rc_exp" || { fail=1; echo "rc mismatch: $tag t=$t ($rc_got vs $rc_exp)" >&2; }
+    compare "exp_$tag" "out_${tag}_$t" || fail=1
+    compare "experr_$tag" "outerr_${tag}_$t" || fail=1
+  done
+}
+
+# Detect UTF-8 and non-UTF-8 multibyte locales if installed
+u8_loc=""
+if test "${LOCALE_FR_UTF8:-none}" != "none"; then
+  u8_loc="$LOCALE_FR_UTF8"
+elif locale -a 2>/dev/null | grep -E '^en_US\.(utf8|UTF-8)$' >/dev/null 2>&1; then
+  u8_loc="en_US.UTF-8"
+elif locale -a 2>/dev/null | grep -E '^C\.(utf8|UTF-8)$' >/dev/null 2>&1; then
+  u8_loc="C.UTF-8"
+fi
+
+gb_loc=""
+for cand in zh_CN.gb18030 zh_CN.GB18030 zh_CN.gbk zh_CN.GBK; do
+  if locale -a 2>/dev/null | grep -F -x "$cand" >/dev/null 2>&1; then
+    gb_loc="$cand"
+    break
+  fi
+done
+
+# -------------------------------------------------------------------------
+# 1. searchutils.c & kwsearch.c: Multibyte, Word-Boundary & UTF-8 Quirk Paths
+# -------------------------------------------------------------------------
+# 1a. Non-UTF-8 multibyte (GB18030): invalid multibyte before match (mb_goback clen < 0)
+# and trail-byte false match (\x81\x41 where 0x41 is 'A').
+if test -n "$gb_loc"; then
+  printf '\377ABC\n' > gb_invalid.txt || framework_failure_
+  LC_ALL="$gb_loc" grep -a -F ABC gb_invalid.txt > out_gb_inv || fail=1
+  compare gb_invalid.txt out_gb_inv || fail=1
+
+  # \201A is a single 2-byte GB18030 char; only the second 'A' is a real 'A'.
+  printf '\201AA\n\201AB\n' > gb_trail.txt || framework_failure_
+  printf '\201AA\n' > exp_gb_trail || framework_failure_
+  LC_ALL="$gb_loc" grep -F A gb_trail.txt > out_gb_trail || fail=1
+  compare exp_gb_trail out_gb_trail || fail=1
+
+  # EGexecute exact_kwset_match in non-UTF-8 multibyte locale on line 2 (mb_start < beg)
+  printf 'line1_no_match\nABC_on_line2\n' > gb_eg.txt || framework_failure_
+  printf 'ABC_on_line2\n' > exp_gb_eg || framework_failure_
+  LC_ALL="$gb_loc" grep -E '^ABC' gb_eg.txt > out_gb_eg || fail=1
+  compare exp_gb_eg out_gb_eg || fail=1
+
+  if (grep -P --version) >/dev/null 2>&1; then
+    returns_ 2 env LC_ALL="$gb_loc" grep -P abc gb_eg.txt >/dev/null 2>&1 || fail=1
+  fi
+fi
+
+# 1b. UTF-8 wordchars_count hitting a valid multibyte non-word char (em-dash \342\200\224),
+# Fexecute_core shorter keyword fallback (-F -w -e foo -e foo-bar on foo-barbaz),
+# and Fexecute_with_utf8_quirk / find_utf8_icase_quirk (both <32B, >64B, >1024B lines).
+if test -n "$u8_loc"; then
+  printf 'foob\342\200\224foo\n' > u8_word.txt || framework_failure_
+  LC_ALL="$u8_loc" grep -F -w foo u8_word.txt > out_u8_word || fail=1
+  compare u8_word.txt out_u8_word || fail=1
+
+  printf 'foo-barbaz\n' > u8_shorter.txt || framework_failure_
+  LC_ALL="$u8_loc" grep -F -w -e foo -e foo-bar u8_shorter.txt > out_u8_shorter || fail=1
+  compare u8_shorter.txt out_u8_shorter || fail=1
+
+  printf 'foo\n' > exp_u8_shorter_o || framework_failure_
+  LC_ALL="$u8_loc" grep -F -w -o -e foo -e foo-bar u8_shorter.txt > out_u8_shorter_o || fail=1
+  compare exp_u8_shorter_o out_u8_shorter_o || fail=1
+
+  # Multi-line buffer: line 1 has dotless-i (no match), line 2 has ASCII match before line 3 quirk
+  printf 'no_match_\304\261_line1\nplain_ascii_isi_match_line2\ntrailing_\304\261_line3\n' > u8_quirk_ml.txt || framework_failure_
+  printf 'plain_ascii_isi_match_line2\n' > exp_u8_quirk_ml || framework_failure_
+  LC_ALL="$u8_loc" grep -F -i isi u8_quirk_ml.txt > out_u8_quirk_ml || fail=1
+  compare exp_u8_quirk_ml out_u8_quirk_ml || fail=1
+
+  # Multi-line buffer: line 1 has quirk (no match), line 2 has no quirk and no match (returns -1)
+  printf 'no_match_\304\261_line1\nplain_ascii_nomatch_line2\n' > u8_quirk_none.txt || framework_failure_
+  returns_ 1 env LC_ALL="$u8_loc" grep -F -i isi u8_quirk_none.txt >/dev/null || fail=1
+
+  # AVX2 (>32B) and heap-allocated (>1024B) lines containing both dotless-i (\304\261) and long-s (\305\277)
+  awk 'BEGIN {
+    pad = ""
+    for (i = 0; i < 60; i++) pad = pad "xxxxxxxxxxxxxxxxxxxx"
+    printf "%s_no_match_\304\261_\305\277_%s\n", pad, pad
+    printf "%s_match_i\305\277\304\261_target_%s\n", pad, pad
+  }' > u8_quirk_long.txt || framework_failure_
+  LC_ALL="$u8_loc" grep -F -i isi u8_quirk_long.txt > out_u8_quirk_long || fail=1
+  test "$(wc -l < out_u8_quirk_long)" -eq 1 || fail=1
+
+  # Multiple -o matches on a single line containing a quirk byte (start_ptr > line_beg)
+  printf 'xx_\304\261s\304\261_mid_i\305\277i_end\n' > u8_quirk_multi_o.txt || framework_failure_
+  printf '\304\261s\304\261\ni\305\277i\n' > exp_u8_quirk_multi_o || framework_failure_
+  LC_ALL="$u8_loc" grep -F -i -o isi u8_quirk_multi_o.txt > out_u8_quirk_multi_o || fail=1
+  compare exp_u8_quirk_multi_o out_u8_quirk_multi_o || fail=1
+fi
+
+# -------------------------------------------------------------------------
+# 2. pcresearch.c: Execution Limits & find_must_literal Parser Coverage
+# -------------------------------------------------------------------------
+if (grep -P --version) >/dev/null 2>&1; then
+  # PCRE2_ERROR_MATCHLIMIT, PCRE2_ERROR_RECURSELOOP, PCRE2_ERROR_HEAPLIMIT
+  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\n' > pcre_lim.txt || framework_failure_
+  returns_ 2 grep -P '(*NO_JIT)(*LIMIT_MATCH=3)((a+)*)+$' pcre_lim.txt >/dev/null 2>&1 || fail=1
+  returns_ 2 grep -P '(*NO_JIT)((?1))' pcre_lim.txt >/dev/null 2>&1 || fail=1
+  returns_ 2 grep -P '(*NO_JIT)(*LIMIT_HEAP=1)((a+)*)+$' pcre_lim.txt >/dev/null 2>&1 || fail=1
+
+  # Octal escapes \o{...}, \101, backref \1, leading-] character classes, nested groups/verbs/quantifiers
+  printf 'Abcde\n]bcde\nxbcde\nabbcde\nabcde\nabbbcde\nfoo(bar)\n' > pcre_must.txt || framework_failure_
+  grep -P '\o{101}bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '\101bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(a)\1bcde' pcre_must.txt >/dev/null && fail=1
+  grep -P '[]a]bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '[^]a]bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '((a(*ACCEPT)))bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '((?:ab))bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '((?<=ab))bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(?>ab)cde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(?=ab)abcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(?<!xy)abcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '((?!xy))bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P 'abcde|xyz' pcre_must.txt >/dev/null || fail=1
+  grep -P '(?:a|b)bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '([a-z]\w)bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(?i)abcde' pcre_must.txt >/dev/null || fail=1
+  grep -P '(ab){1,2}bcde' pcre_must.txt >/dev/null || fail=1
+  grep -P 'ab{2,3}cde' pcre_must.txt >/dev/null || fail=1
+  grep -P '.{1,2}cde' pcre_must.txt >/dev/null || fail=1
+  grep -P 'abc+de' pcre_must.txt >/dev/null || fail=1
+  grep -P 'foo\(bar\)' pcre_must.txt >/dev/null || fail=1
+  grep -P 'foo\(?bar\)' pcre_must.txt >/dev/null || fail=1
+  grep -P -w 'abcde' pcre_must.txt >/dev/null || fail=1
+  grep -P -x 'abcde' pcre_must.txt >/dev/null || fail=1
+fi
+
+# -------------------------------------------------------------------------
+# 3. dfasearch.c: kwsmusts_multi & analyze_backref_filter / backref_line_can_match
+# -------------------------------------------------------------------------
+cat <<'EOF' > dfa_in.txt || framework_failure_
+alpha
+beta123
+lit19
+re2099
+foo5xyz
+]quvnt
+xquvnt
+foocxyz
+foo.xyz
+quv..mnt
+foo*xyz
+quv**mnt
+foowordxyz
+quv+mnt
+fooxyz
+quv99mnt
+q9
+]]]]]]
+abcabc
+abc--abd--abc--abc
+abc\
+aabba
+foo-barbaz
+EOF
+
+# Mixed exact + regex alternation with disjoint character sets (branch 0 exact, branch 1 non-exact)
+check_threads dfa_mix_exact grep -E 'fooxyz|quv[0-9]+' dfa_in.txt
+
+# 17 alternation branches (16 '|' separators, hitting nbranches == branch_cap at final branch) and 20 branches
+check_threads dfa_17_branches grep -E \
+  'aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk|ll|mm|nn|oo|pp|qq[0-9]+' \
+  dfa_in.txt
+check_threads dfa_20_branches grep -E \
+  'aa|bb|cc|dd|ee|ff|gg|hh|ii|jj|kk|ll|mm|nn|oo|pp|qq|rr|ss|tt[0-9]+' \
+  dfa_in.txt
+
+# Disjoint-character branches exercising every branch parser construct in kwsmusts_multi
+check_threads dfa_brackets grep -E 'foo[[:digit:]]+xyz|[]m]quvnt' dfa_in.txt
+check_threads dfa_neg_brk grep -E 'foo[[:digit:]]+xyz|[^]m]quvnt' dfa_in.txt
+check_threads dfa_ere_grp grep -E 'foo(c|d\.e)xyz|quv[0-9]+' dfa_in.txt
+check_threads dfa_bre_grp grep 'foo\(c\|d\)xyz\|quv[0-9]\+' dfa_in.txt
+check_threads dfa_ere_esc grep -E 'foo\.xyz|quv\.+mnt' dfa_in.txt
+check_threads dfa_bre_esc grep 'foo\*xyz\|quv\**mnt' dfa_in.txt
+check_threads dfa_word_esc grep -E 'foo\w+xyz|quv\bmnt' dfa_in.txt
+check_threads dfa_bre_qesc grep 'foo\+xyz\|quv\?mnt' dfa_in.txt
+check_threads dfa_bre_meta grep '^fooxyz\|quv.*mnt' dfa_in.txt
+check_threads dfa_short_fb grep -E 'fooxyz|q[0-9]+' dfa_in.txt
+
+# Secondary must-substring extraction (extract_secondary_must & EGexecute must2 filter)
+check_threads dfa_must2_dot grep -E 'foo.*xyz' dfa_in.txt dfa_in.txt
+check_threads dfa_must2_brk grep -E 'foo[0-9a-z.]+xyz' dfa_in.txt
+check_threads dfa_must2_esc grep -E 'foo\w+xyz' dfa_in.txt
+check_threads dfa_must2_grp grep -E 'foo(word|5)xyz' dfa_in.txt
+check_threads dfa_must2_bre grep 'foo\(word\|5\)xyz' dfa_in.txt
+
+# possible_backrefs_in_pattern trailing '\\', regex_compile error with -e and -f,
+# safe_dfaexec >4KiB line with begline, EGexecute match > best_match and shorter_len > 0
+check_threads dfa_trail_bs grep 'abc\\' dfa_in.txt
+returns_ 2 grep -E -e '[z-a]' dfa_in.txt >/dev/null 2>&1 || fail=1
+printf '[z-a]\n' > bad_pat.txt || framework_failure_
+returns_ 2 grep -E -f bad_pat.txt dfa_in.txt >/dev/null 2>&1 || fail=1
+
+awk 'BEGIN {
+  printf "foo"
+  for (i = 0; i < 500; i++) printf "0123456789"
+  printf "bar\n"
+}' > long_begline.txt || framework_failure_
+check_threads dfa_long_begline grep -E '^foo.*bar' long_begline.txt
+
+check_threads dfa_multi_bref_o grep -E -o -e '(a)\1' -e '(b)\1' dfa_in.txt
+check_threads dfa_shorter_w_o grep -E -w -o 'foo(-bar)?' dfa_in.txt
+
+# Backref filter variations (ERE & BRE) and multi-char separator scanning
+check_threads bref_charclass grep -E '([]a]{3})\1' dfa_in.txt
+check_threads bref_bre_alt grep '\(abc\)\1\|alpha' dfa_in.txt
+check_threads bref_ere_nest grep -E '((abc))\1' dfa_in.txt
+check_threads bref_bre_nest grep '\(\(abc\)\)\1' dfa_in.txt
+check_threads bref_word_bdy grep -E '(\<abc\>)\1' dfa_in.txt
+check_threads bref_buf_bdy grep -E '(\`abc\'\'')\1' dfa_in.txt
+check_threads bref_quant_star grep -E '(ab*c)\1' dfa_in.txt
+check_threads bref_quant_plus grep -E '(ab+c)\1' dfa_in.txt
+check_threads bref_quant_qmark grep -E '(ab?c)\1' dfa_in.txt
+check_threads bref_quant_range grep -E '(a{2,12})\1' dfa_in.txt
+check_threads bref_quant_big grep -E '(a{3000})\1' dfa_in.txt
+check_threads bref_bre_qstar grep '\(ab*c\)\1' dfa_in.txt
+check_threads bref_bre_qplus grep '\(ab\+c\)\1' dfa_in.txt
+check_threads bref_bre_qqmark grep '\(ab\?c\)\1' dfa_in.txt
+check_threads bref_bre_qrange grep '\(a\{2,12\}\)\1' dfa_in.txt
+check_threads bref_bre_qbig grep '\(a\{3000\}\)\1' dfa_in.txt
+check_threads bref_bre_qbad grep '\(a\{10,x\}\)\1' dfa_in.txt
+check_threads bref_ere_qbad grep -E '(a{10,x})\1' dfa_in.txt
+check_threads bref_bre_after1 grep '\(abc\)\1*' dfa_in.txt
+check_threads bref_multisep grep -E '(abc)--\1' dfa_in.txt
+
+# -------------------------------------------------------------------------
+# 4. grep.c: CLI Option Errors, fgrep_to_grep_pattern & try_fgrep_pattern
+# -------------------------------------------------------------------------
+returns_ 2 grep -E -F alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+returns_ 2 grep -X unknown_matcher alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+returns_ 2 grep -999999999999999999999999999999 alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+returns_ 2 grep -D unknown_dev_action alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+returns_ 2 grep --binary-files=unknown_mode alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+returns_ 2 grep -f no_such_pattern_file.txt dfa_in.txt >/dev/null 2>&1 || fail=1
+
+grep -00001 alpha dfa_in.txt >/dev/null || fail=1
+grep --binary-files=without-match alpha dfa_in.txt >/dev/null || fail=1
+grep --binary-files=binary alpha dfa_in.txt >/dev/null || fail=1
+grep --binary-files=text alpha dfa_in.txt >/dev/null || fail=1
+for col in never no none auto tty if-tty always yes force; do
+  grep "--color=$col" alpha dfa_in.txt >/dev/null || fail=1
+done
+grep --color alpha dfa_in.txt >/dev/null || fail=1
+returns_ 2 grep --color=invalid_color_mode alpha dfa_in.txt >/dev/null 2>&1 || fail=1
+
+# fgrep_to_grep_pattern escaping $, *, ., [, \, ^ in LC_ALL=C -F -w when a partial word match precedes a match
+printf 'xa$b*c.d[e\\f^gy a$b*c.d[e\\f^g\n' > fgrep_esc.txt || framework_failure_
+LC_ALL=C grep -F -w 'a$b*c.d[e\f^g' fgrep_esc.txt > out_fgrep_esc || fail=1
+compare fgrep_esc.txt out_fgrep_esc || fail=1
+
+# try_fgrep_pattern in BRE with literal (, +, ?, { and empty alternation branches
+printf 'a(b+c?d{e\n' > bre_lit.txt || framework_failure_
+grep 'a(b+c?d{e' bre_lit.txt > out_bre_lit || fail=1
+compare bre_lit.txt out_bre_lit || fail=1
+grep '\|alpha' dfa_in.txt >/dev/null || fail=1
+grep 'alpha\|' dfa_in.txt >/dev/null || fail=1
+
+# -------------------------------------------------------------------------
+# 5. grep.c: exact_stdout Deferred Self-File Search & Large Write Tracking
+# -------------------------------------------------------------------------
+# Create a file with a single > 70 KiB matching line (exceeding BIG_WRITE_MIN = 64 KiB)
+awk 'BEGIN {
+  printf "EXACT_STDOUT_TOKEN_"
+  for (i = 1; i <= 7200; i++)
+    printf "0123456789"
+  printf "\n"
+}' > big_match.txt || framework_failure_
+
+# 5a. ROB deferred self-file
+for t in 1 2 4; do
+  printf 'EXACT_STDOUT_TOKEN initial line\n' > self_rob.txt || framework_failure_
+  GREP_THREADS=$t grep -m 1 EXACT_STDOUT_TOKEN self_rob.txt big_match.txt >> self_rob.txt || fail=1
+  cp self_rob.txt "self_rob_$t.txt" || framework_failure_
+done
+compare self_rob_1.txt self_rob_2.txt || fail=1
+compare self_rob_1.txt self_rob_4.txt || fail=1
+
+# 5b. Walk deferred self-file (-r over a directory containing 01_big.txt with a >64 KiB single line + 02_out.txt)
+for t in 1 2 4; do
+  rm -rf defer_dir && mkdir -p defer_dir || framework_failure_
+  cp big_match.txt defer_dir/01_big.txt || framework_failure_
+  printf 'EXACT_STDOUT_TOKEN in deferred output\n' > defer_dir/02_out.txt || framework_failure_
+  GREP_THREADS=$t grep -r -m 1 EXACT_STDOUT_TOKEN defer_dir >> defer_dir/02_out.txt || fail=1
+  cp defer_dir/02_out.txt "walk_defer_$t.txt" || framework_failure_
+done
+compare walk_defer_1.txt walk_defer_2.txt || fail=1
+compare walk_defer_1.txt walk_defer_4.txt || fail=1
+
+# -------------------------------------------------------------------------
+# 6. grep.c: Parallel Stream Slicer (-n -v, -n offset, >64K residue, >4M no-EOL)
+# -------------------------------------------------------------------------
+# Build a > 4.5 MiB file to span >= 2 4-MiB stream chunks
+awk 'BEGIN {
+  for (i = 1; i <= 62000; i++) {
+    if (i == 10 || i == 58000)
+      printf "line %05d: STREAM_MATCH_TOK payload for stream slicer chunking %d\n", i, i
+    else
+      printf "line %05d: ordinary stream filler line for parallel pipe test %d\n", i, i
+  }
+}' > stream_4m.txt || framework_failure_
+
+for t in 1 2 4; do
+  cat stream_4m.txt | GREP_THREADS=$t grep -n STREAM_MATCH_TOK > "out_stm_n_$t" || fail=1
+  cat stream_4m.txt | GREP_THREADS=$t grep -n -v ordinary > "out_stm_nv_$t" || fail=1
+done
+compare out_stm_n_1 out_stm_n_2 || fail=1
+compare out_stm_n_1 out_stm_n_4 || fail=1
+compare out_stm_nv_1 out_stm_nv_2 || fail=1
+compare out_stm_nv_1 out_stm_nv_4 || fail=1
+
+# Stream slicer with a > 100 KiB line crossing the 1 MiB boundary (next_residue > residue_cap)
+awk 'BEGIN {
+  for (i = 1; i <= 13600; i++)
+    printf "line %05d: filler_padding_to_reach_just_under_1mib_boundary_0123456789\n", i
+  printf "HUGE_CROSSING_LINE:"
+  for (j = 1; j <= 12000; j++)
+    printf "0123456789"
+  printf ":STREAM_HUGE_MATCH\n"
+  for (i = 1; i <= 2000; i++)
+    printf "tail %05d: after_huge_line_filler\n", i
+}' > stream_huge_res.txt || framework_failure_
+
+for t in 1 2 4; do
+  cat stream_huge_res.txt | GREP_THREADS=$t grep -c STREAM_HUGE_MATCH > "out_stm_res_$t" || fail=1
+done
+compare out_stm_res_1 out_stm_res_2 || fail=1
+compare out_stm_res_1 out_stm_res_4 || fail=1
+
+# Stream slicer with a > 4.2 MiB unbroken line without any newline (!last_eol)
+awk 'BEGIN {
+  for (i = 1; i <= 430000; i++)
+    printf "0123456789"
+  printf "NO_EOL_4M_MATCH\n"
+}' > stream_no_eol.txt || framework_failure_
+
+for t in 1 2 4; do
+  cat stream_no_eol.txt | GREP_THREADS=$t grep -c NO_EOL_4M_MATCH > "out_stm_noeol_$t" || fail=1
+done
+compare out_stm_noeol_1 out_stm_noeol_2 || fail=1
+compare out_stm_noeol_1 out_stm_noeol_4 || fail=1
+
+# -------------------------------------------------------------------------
+# 7. grep.c: Chunked Mmap (-q 64K pread, self-out, NUL after 64K, >4096 matches)
+# -------------------------------------------------------------------------
+# 7a. -q on >= 2 MiB file with match in first 64 KiB (synchronous pread fast path before pool startup)
+GREP_THREADS=4 grep -q STREAM_MATCH_TOK stream_4m.txt || fail=1
+
+# 7b. >= 2 MiB input file is also the output file (chunked_grep_fd self-output check -> exit 2)
+cp stream_4m.txt self_chunk.txt || framework_failure_
+returns_ 2 env GREP_THREADS=4 grep ordinary self_chunk.txt >> self_chunk.txt 2>/dev/null || fail=1
+rm -f self_chunk.txt || framework_failure_
+
+# 7c. >= 2.5 MiB file where a NUL byte appears at ~500 KiB (after the 64 KiB header probe),
+# triggering TASK_TYPE_MMAP_SCAN has_nul detection and chunk_sequential_to_rob fallback.
+awk 'BEGIN {
+  for (i = 1; i <= 35000; i++) {
+    if (i == 8000)
+      printf "line %05d: LATE_NUL_MATCH with embedded\0nul byte\n", i
+    else if (i == 30000)
+      printf "line %05d: LATE_NUL_MATCH clean line after nul\n", i
+    else
+      printf "line %05d: normal ascii text line for late nul test %d\n", i, i
+  }
+}' > late_nul.bin || framework_failure_
+
+check_threads late_nul_bin grep LATE_NUL_MATCH late_nul.bin
+check_threads late_nul_n grep -n LATE_NUL_MATCH late_nul.bin
+check_threads late_nul_I grep -I LATE_NUL_MATCH late_nul.bin
+check_threads late_nul_q grep -I -q LATE_NUL_MATCH late_nul.bin
+
+# 7d. >= 4.2 MiB file where chunk 0 has > 5,000 matches (triggering Mode 3A match_overflow
+# for -n) while chunk 1 has 0 matches, plus a > 2.2 MiB file with 68,000 matches for -C 1 realloc.
+awk 'BEGIN {
+  for (i = 1; i <= 60000; i++) {
+    if (i <= 6000)
+      printf "line %05d: DENSE_CHUNK0_MATCH item %d\n", i, i
+    else
+      printf "line %05d: sparse filler in second chunk without token %d\n", i, i
+  }
+}' > dense_chunk0.txt || framework_failure_
+
+check_threads dense_mode3a_n grep -n DENSE_CHUNK0_MATCH dense_chunk0.txt
+
+awk 'BEGIN {
+  for (i = 1; i <= 68000; i++)
+    printf "M012345678901234567890123456789_%05d\n", i
+}' > dense_68k.txt || framework_failure_
+GREP_THREADS=4 grep -C 1 M0123456789 dense_68k.txt > out_dense_68k || fail=1
+test "$(wc -l < out_dense_68k)" -eq 68000 || fail=1
+rm -f dense_68k.txt out_dense_68k || framework_failure_
+
+# -------------------------------------------------------------------------
+# 8. grep.c: Directory Walk (trailing slashes, no-operand -r, >=16 MiB binary
+# packfile scan, dangling symlink -R, deep 24-level walk_before, FD pressure)
+# -------------------------------------------------------------------------
+mkdir -p walk_slash_dir/sub || framework_failure_
+printf 'SLASH_DIR_TOKEN here\n' > walk_slash_dir/sub/f.txt || framework_failure_
+printf 'no_match_here\n' > walk_slash_dir/sub/g.txt || framework_failure_
+check_threads walk_trailing_slash grep -r SLASH_DIR_TOKEN walk_slash_dir///
+check_threads walk_rc grep -r -c SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rc_h grep -r -c -h SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rc_Z grep -r -c -Z SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rc_lb grep -r -c --line-buffered SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rl grep -r -l SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rL grep -r -L SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_rl_lb grep -r -l --line-buffered SLASH_DIR_TOKEN walk_slash_dir
+check_threads walk_r_Tn grep -r -T -n SLASH_DIR_TOKEN walk_slash_dir
+(cd walk_slash_dir && GREP_THREADS=1 grep -r SLASH_DIR_TOKEN) > exp_walk_cwd || fail=1
+(cd walk_slash_dir && GREP_THREADS=4 grep -r SLASH_DIR_TOKEN) > out_walk_cwd || fail=1
+compare exp_walk_cwd out_walk_cwd || fail=1
+
+# 8b. >= 16 MiB binary file inside directory walked with -r -F (walk_bin_scan & walk_help_bin_job)
+mkdir -p bin_walk_dir || framework_failure_
+awk 'BEGIN {
+  printf "BIN_HDR\0with_nul\n"
+  s = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+  for (i = 1; i <= 265000; i++) printf "%s", s
+  printf "WALK_BIN_16M_TARGET\n"
+}' > bin_walk_dir/pack.bin || framework_failure_
+check_threads walk_bin_16m grep -r -F WALK_BIN_16M_TARGET walk_slash_dir bin_walk_dir
+rm -rf bin_walk_dir || framework_failure_
+
+# 8c. Dangling symlink inside directory with -R (walk_ent_stat_error)
+ln -s no_such_target_file walk_slash_dir/sub/dangling_sym || framework_failure_
+returns_ 2 env GREP_THREADS=1 grep -R SLASH_DIR_TOKEN walk_slash_dir > exp_dangle 2> experr_dangle || fail=1
+returns_ 2 env GREP_THREADS=4 grep -R SLASH_DIR_TOKEN walk_slash_dir > out_dangle 2> outerr_dangle || fail=1
+compare exp_dangle out_dangle || fail=1
+compare experr_dangle outerr_dangle || fail=1
+rm -f walk_slash_dir/sub/dangling_sym || framework_failure_
+
+# 8d. 24-level deep directory with sibling branches + low ulimit -n (walk_before & walk_reopen_locked)
+deep_path="deep_root"
+for i in $(seq 1 23); do
+  deep_path="$deep_path/d$i"
+done
+mkdir -p "$deep_path/b1" "$deep_path/b2" || framework_failure_
+printf 'DEEP_MATCH_TOK b1\n' > "$deep_path/b1/f1.txt" || framework_failure_
+printf 'DEEP_MATCH_TOK b2\n' > "$deep_path/b2/f2.txt" || framework_failure_
+for i in $(seq 1 20); do
+  mkdir -p "deep_root/wide_$i/sub" || framework_failure_
+  printf 'DEEP_MATCH_TOK w%d\n' "$i" > "deep_root/wide_$i/sub/f.txt" || framework_failure_
+done
+check_threads deep_walk grep -r DEEP_MATCH_TOK deep_root
+if test -z "$ASAN_OPTIONS" && test -z "$TSAN_OPTIONS" \
+   && (ulimit -n 28) 2>/dev/null; then
+  $PERL -MPOSIX -e 'POSIX::close($_) for 3..1024; exec @ARGV or die $!' \
+    sh -c 'ulimit -n 28 && exec "$@"' sh \
+    env GREP_THREADS=2 grep -r DEEP_MATCH_TOK deep_root > out_fd_press || fail=1
+  compare exp_deep_walk out_fd_press || fail=1
+fi
+rm -rf deep_root || framework_failure_
+
+# 8e. > 10,000 entries in a single directory (walk_sort, walk_ino_cmp, walk_inode_sort_useful)
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import os
+os.makedirs("sort_10k_dir", exist_ok=True)
+base = "sort_10k_dir/f00000.txt"
+with open(base, "w") as f:
+    pass
+for i in range(1, 10005):
+    os.link(base, f"sort_10k_dir/f{i:05d}.txt")
+with open("sort_10k_dir/match_10k.txt", "w") as f:
+    f.write("SORT_10K_MATCH\n")
+' || framework_failure_
+  check_threads walk_sort_r grep -r -F SORT_10K_MATCH sort_10k_dir
+  check_threads walk_sort_R grep -R -F SORT_10K_MATCH sort_10k_dir
+  rm -rf sort_10k_dir || framework_failure_
+
+  # 9. lib/kwset.c: AVL Left-Right rotation (Cx, Ax, Bx), Teddy + scalar trie (<34B & >64B, gc1>=0 & gc1<0)
+  printf 'Bx\n' > kw_avl.txt || framework_failure_
+  grep -F -e Cx -e Ax -e Bx kw_avl.txt > out_kw_avl || fail=1
+  compare kw_avl.txt out_kw_avl || fail=1
+
+  printf 'xx_abcef_yy\n' > kw_short.txt || framework_failure_
+  grep -F -e abcd -e bcde -e bc_nomatch -e cef kw_short.txt >/dev/null || fail=1
+  grep -F -e abcd -e acde -e a_nomatch -e abcef kw_short.txt >/dev/null || fail=1
+
+  python3 -c '
+import random
+rng = random.Random(42)
+alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
+with open("big_ac_pats.txt", "w") as f:
+    for i in range(2500):
+        s = "".join(rng.choice(alphabet) for _ in range(64))
+        f.write(s + "\n")
+    f.write("TARGET_AC_FALLBACK_PAT\n")
+with open("big_ac_in.txt", "w") as f:
+    f.write("prefix_filler_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-\n")
+    f.write("line_with_TARGET_AC_FALLBACK_PAT_here\n")
+' || framework_failure_
+  check_threads kw_ac_fallback grep -F -f big_ac_pats.txt big_ac_in.txt
+  rm -f big_ac_pats.txt big_ac_in.txt kw_avl.txt out_kw_avl kw_short.txt || framework_failure_
+
+  # 10. System-level correctness regressions: brace quantifiers, UTF-8 quantifiers,
+  #     NUL patterns, > 1 MiB pipe line growth, -I -q 96 KiB NUL check, chunk-spanning line
+  if test "$PCRE_WORKS" = 1; then
+    printf 'abc{defx\nabc{ghix\nghi}x\nabcd\nabccd\nabcccd\nab:ghijklmnop\ndef:]ghijklmnop\nabXghijklmnop\n' > pcre_brace.txt || framework_failure_
+    check_threads pcre_brace_nonq grep -P 'abc{def|ghi}x' pcre_brace.txt
+    check_threads pcre_brace_q02 grep -P 'abc{,2}d' pcre_brace.txt
+    check_threads pcre_brace_empty grep -P 'abc{}d' pcre_brace.txt
+    check_threads pcre_cclass_colon grep -P 'ab[[:]|def:]gh[i]jklmnop' pcre_brace.txt
+    check_threads pcre_cclass_posix grep -P 'ab[[:alpha:]]ghijklmnop' pcre_brace.txt
+    rm -f pcre_brace.txt || framework_failure_
+  fi
+
+  printf 'foo_axyz\nfoo}xyz\nabbar{b\nfoo12xyz\nfoo123xyz\nfoo{}xyz\nfooaaxyz\n' > dfa_brace.txt || framework_failure_
+  check_threads ere_brace_must2 grep -E 'foo.{a|foo}xyz' dfa_brace.txt
+  check_threads ere_brace_multi grep -E '[a-c]*.{,2}bar?{a|b}{,2}' dfa_brace.txt
+  check_threads ere_brace_litq grep -E 'fooa{,2}xyz|NEVER_HIT' dfa_brace.txt
+  check_threads ere_brace_empty grep -E 'foo.{}xyz|NEVER_HIT' dfa_brace.txt
+  check_threads bre_brace_must2 grep 'foo.\{1,2\}xyz' dfa_brace.txt
+  check_threads bre_brace_lit grep 'foo.{a\|foo}xyz' dfa_brace.txt
+  check_threads bre_brace_q02 grep 'fooa\{,2\}xyz\|NEVER_HIT' dfa_brace.txt
+  rm -f dfa_brace.txt || framework_failure_
+
+  if test -n "$u8_loc"; then
+    printf 'fooxxxb\nfoo\342\202\254\342\202\254b\nabcd\nab\303\251cd\nxyz\n' > utf8_quant.txt || framework_failure_
+    LC_ALL=$u8_loc check_threads utf8_must2 grep -E 'foo.*€*b' utf8_quant.txt
+    LC_ALL=$u8_loc check_threads utf8_ere_alt grep -E 'abé?cd|xyz' utf8_quant.txt
+    LC_ALL=$u8_loc check_threads utf8_bre_alt grep 'abé\?cd\|xyz' utf8_quant.txt
+    rm -f utf8_quant.txt || framework_failure_
+  fi
+
+  python3 -c '
+with open("pat_nul.bin", "wb") as f:
+    f.write(b"foo\x00bar\n")
+with open("in_nul_small.bin", "wb") as f:
+    f.write(b"hello foo\x00bar world\nplain foo\n")
+with open("in_nul_large.bin", "wb") as f:
+    f.write((b"filler line without nul bytes 0123456789\n") * 55000 + b"hello foo\x00bar world\n")
+with open("pipe_giant.txt", "wb") as f:
+    f.write(b"line 1 before giant\n")
+    f.write(b"A" * 600000 + b" PIPE_GIANT_HIT " + b"B" * 1600000 + b" PIPE_GIANT_HIT end\n")
+    f.write(b"line 3 after giant PIPE_GIANT_HIT\n")
+    f.write((b"trailing pipe line filler 0123456789\n") * 30000)
+with open("pipe_noeol_giant.txt", "wb") as f:
+    f.write(b"A" * 1200000 + b" PIPE_NOEOL_GIANT_HIT")
+with open("pipe_exact_1mb.txt", "wb") as f:
+    f.write((b"EXACT_1MB_TOK_" + b"x" * 49 + b"\n") * 16384)
+with open("bin_70k_nul.bin", "wb") as f:
+    f.write(b"EARLY_HIT_TOK line 1\n" + (b"x" * 69 + b"\n") * 1000 + b"nul\x00here\n" + (b"y" * 69 + b"\n") * 32000)
+with open("span_chunk.txt", "wb") as f:
+    f.write(b"SPAN_CHUNK_HIT start\n")
+    f.write((b"normal line filler 0123456789abcdef\n") * 20000)
+    f.write(b"S" * 1600000 + b" SPAN_CHUNK_HIT end\n")
+' || framework_failure_
+
+  returns_ 1 env GREP_THREADS=1 grep -F -f pat_nul.bin in_nul_small.bin > exp_nul_def || fail=1
+  returns_ 1 env GREP_THREADS=4 grep -F -f pat_nul.bin in_nul_small.bin > out_nul_def || fail=1
+  compare exp_nul_def out_nul_def || fail=1
+  check_threads nul_pat_a grep -a -F -f pat_nul.bin in_nul_small.bin
+  returns_ 1 env GREP_THREADS=4 grep -F -f pat_nul.bin in_nul_large.bin > out_nul_lg || fail=1
+  check_threads nul_pat_lg_c grep -c -F -f pat_nul.bin in_nul_large.bin
+  check_threads nul_pat_lg_ac grep -a -c -F -f pat_nul.bin in_nul_large.bin
+
+  cat pipe_giant.txt | GREP_THREADS=1 grep -n -b PIPE_GIANT_HIT > exp_pipe_giant || fail=1
+  cat pipe_giant.txt | GREP_THREADS=4 grep -n -b PIPE_GIANT_HIT > out_pipe_giant || fail=1
+  compare exp_pipe_giant out_pipe_giant || fail=1
+  cat pipe_giant.txt | GREP_THREADS=1 grep -v -c PIPE_GIANT_HIT > exp_pipe_vc || fail=1
+  cat pipe_giant.txt | GREP_THREADS=4 grep -v -c PIPE_GIANT_HIT > out_pipe_vc || fail=1
+  compare exp_pipe_vc out_pipe_vc || fail=1
+  cat pipe_noeol_giant.txt | GREP_THREADS=4 grep -c PIPE_NOEOL_GIANT_HIT > out_pipe_noeol_g || fail=1
+  cat pipe_exact_1mb.txt | GREP_THREADS=1 grep -c EXACT_1MB_TOK > exp_pipe_1m_c || fail=1
+  cat pipe_exact_1mb.txt | GREP_THREADS=4 grep -c EXACT_1MB_TOK > out_pipe_1m_c || fail=1
+  compare exp_pipe_1m_c out_pipe_1m_c || fail=1
+
+  returns_ 1 env GREP_THREADS=1 grep -I -q EARLY_HIT_TOK bin_70k_nul.bin || fail=1
+  returns_ 1 env GREP_THREADS=4 grep -I -q EARLY_HIT_TOK bin_70k_nul.bin || fail=1
+  check_threads span_chunk_n grep -n -b SPAN_CHUNK_HIT span_chunk.txt
+  check_threads span_chunk_c1 grep -C 1 -n SPAN_CHUNK_HIT span_chunk.txt
+
+  rm -f pat_nul.bin in_nul_small.bin in_nul_large.bin pipe_giant.txt pipe_noeol_giant.txt pipe_exact_1mb.txt bin_70k_nul.bin span_chunk.txt \
+        exp_nul_def out_nul_def out_nul_lg exp_pipe_giant out_pipe_giant exp_pipe_vc out_pipe_vc out_pipe_noeol_g exp_pipe_1m_c out_pipe_1m_c || framework_failure_
+
+  # 11. Extreme regex/engine/stream edge cases (Bugs 1-11: PCRE \g/\k in [...],
+  #     ERE/BRE backref edge cases, lazy worker dfawarn suppression, -X gawk/awk/posixawk
+  #     escaped ']' in [...], {,} / \{,\} interval quantifiers, sparse regular stdin
+  #     at non-zero offset, -n -T stdin offset_width after small file, -C 0 encoding
+  #     error in chunked file, and UTF-8 -F -i -w -o / --color quirk normalization)
+  if test "$PCRE_WORKS" = 1; then
+    printf 'gv}xy\ngv>xy\ngv'\''xy\nkv}xy\nkv>xy\nkv'\''xy\n' > pcre_gk_cclass.txt || framework_failure_
+    check_threads pcre_g_brace grep -P '[\g{a]*gv}[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_g_angle grep -P '[\g<a>*gv>[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_g_quote grep -P "[\g'a'*gv'[]bcdef]*xy" pcre_gk_cclass.txt
+    check_threads pcre_k_brace grep -P '[\k{a}*kv}[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_k_angle grep -P '[\k<a>*kv>[]bcdef]*xy' pcre_gk_cclass.txt
+    check_threads pcre_k_quote grep -P "[\k'a'*kv'[]bcdef]*xy" pcre_gk_cclass.txt
+    rm -f pcre_gk_cclass.txt || framework_failure_
+  fi
+
+  printf 'xy\nabcdefabcdef\n' > bref_edge.txt || framework_failure_
+  check_threads bref_unmatched_rparen grep -E '(abcdef)\1)|xy' bref_edge.txt
+  check_threads bref_lead_star grep -E '(*abcdef)\1' bref_edge.txt
+  check_threads bref_lead_plus grep -E '(+abcdef)\1' bref_edge.txt
+  check_threads bref_lead_qmark grep -E '(?abcdef)\1' bref_edge.txt
+  rm -f bref_edge.txt || framework_failure_
+
+  if test -n "$u8_loc"; then
+    python3 -c '
+with open("bref_u8.bin", "wb") as f:
+    f.write(b"\x80\x80\x80\x80\x80\x80\nabcabc\n\xc3\xa9abc\xc3\xa9abc\n")
+' || framework_failure_
+    LC_ALL=$u8_loc check_threads bref_inv_u8 grep -a -E "$(printf '(\200\200{2})\\1')" bref_u8.bin
+    LC_ALL=$u8_loc check_threads bref_esc_u8 grep -a -E "$(printf '(\\\303\251*abc)\\1')" bref_u8.bin
+    rm -f bref_u8.bin || framework_failure_
+
+    printf 'i!i\ni!\304\261\n\304\261!i\ns!s\ns!\305\277\n\305\277!s\n' > utf8_quirk_w.txt || framework_failure_
+    LC_ALL=$u8_loc check_threads u8_quirk_wo_i grep -F -i -w -o -e i -e '!i' utf8_quirk_w.txt
+    LC_ALL=$u8_loc check_threads u8_quirk_wo_s grep -F -i -w -o -e s -e '!s' utf8_quirk_w.txt
+    LC_ALL=$u8_loc check_threads u8_quirk_col_i grep -F -i -w --color=always -e i -e '!i' utf8_quirk_w.txt
+    rm -f utf8_quirk_w.txt || framework_failure_
+  fi
+
+  printf 'x\nabcdef\n\nabd\nabccd\n' > gawk_brace.txt || framework_failure_
+  check_threads gawk_esc_rbrack1 grep -X gawk '[\]bcdef]*x|yz' gawk_brace.txt
+  check_threads gawk_esc_rbrack2 grep -X gawk 'abcdef[\]xyz]*' gawk_brace.txt
+  check_threads gawk_esc_rbrack3 grep -X gawk '([\]abcdef]*)\1' gawk_brace.txt
+  check_threads awk_esc_rbrack grep -X awk '[\]bcdef]*x|yz' gawk_brace.txt
+  check_threads posixawk_esc_rbrack grep -X posixawk '[\]bcdef]*x|yz' gawk_brace.txt
+  check_threads ere_empty_comma_brace grep -E 'abc{,}d|ef' gawk_brace.txt
+  check_threads bre_empty_comma_brace grep 'abc\{,\}d\|ef' gawk_brace.txt
+  rm -f gawk_brace.txt || framework_failure_
+
+  python3 -c '
+import os, subprocess
+
+# 11a. Lazy worker DFA compilation warning deduplication on > 2 MiB file
+with open("dfawarn_big.txt", "wb") as f:
+    f.write((b"a" * 100 + b"\n") * 30000)
+
+# 11b. Sparse regular file on stdin at non-zero initial offset
+with open("sparse_stdin.bin", "wb") as f:
+    f.write(b"0123456789match_sparse_here\n" + (b"x" * 79 + b"\n") * 30000)
+    f.seek(4 * 1024 * 1024)
+    f.write(b"tail\n")
+
+# 11c. Small slow file for -n -T stdin offset_width test
+with open("small_slow_align.txt", "wb") as f:
+    f.write(b"aaaaaaaaaaaaaaaaaaaaaaaa\n")
+
+# 11d. > 2 MiB file with encoding error and -C 0
+with open("chunk_c0_enc.bin", "wb") as f:
+    f.write((b"filler line 0123456789abcdef\n") * 40000)
+    f.write(b"ENC_C0_HIT \x80 invalid utf8\n")
+    f.write((b"filler line 0123456789abcdef\n") * 40000)
+' || framework_failure_
+
+  check_threads dfawarn_dedup grep -E '\q.' dfawarn_big.txt
+
+  python3 -c '
+import os, subprocess
+for th, out_f, err_f in [("1", "exp_sparse_out", "exp_sparse_err"), ("4", "out_sparse_out", "out_sparse_err")]:
+    fd = os.open("sparse_stdin.bin", os.O_RDONLY)
+    os.lseek(fd, 10, os.SEEK_SET)
+    env = os.environ.copy()
+    env["GREP_THREADS"] = th
+    p = subprocess.run(["grep", "match_sparse_here"], stdin=fd, capture_output=True, env=env)
+    os.close(fd)
+    with open(out_f, "wb") as f:
+        f.write(p.stdout)
+    with open(err_f, "wb") as f:
+        f.write(p.stderr)
+' || framework_failure_
+  compare exp_sparse_out out_sparse_out || fail=1
+  compare exp_sparse_err out_sparse_err || fail=1
+
+  printf 'bb\n' | GREP_THREADS=1 grep -E -n -T '(a|a)((a+)+b)\2|(b)\4' small_slow_align.txt - > exp_nt_stdin || fail=1
+  printf 'bb\n' | GREP_THREADS=4 grep -E -n -T '(a|a)((a+)+b)\2|(b)\4' small_slow_align.txt - > out_nt_stdin || fail=1
+  compare exp_nt_stdin out_nt_stdin || fail=1
+
+  if test -n "$u8_loc"; then
+    LC_ALL=$u8_loc GREP_THREADS=1 grep -C 0 ENC_C0_HIT chunk_c0_enc.bin > exp_c0_enc_out 2> exp_c0_enc_err || fail=1
+    LC_ALL=$u8_loc GREP_THREADS=4 grep -C 0 ENC_C0_HIT chunk_c0_enc.bin > out_c0_enc_out 2> out_c0_enc_err || fail=1
+    compare exp_c0_enc_out out_c0_enc_out || fail=1
+    compare exp_c0_enc_err out_c0_enc_err || fail=1
+  fi
+
+  rm -f dfawarn_big.txt sparse_stdin.bin small_slow_align.txt chunk_c0_enc.bin \
+        exp_dfawarn_out out_dfawarn_out exp_dfawarn_err out_dfawarn_err \
+        exp_sparse_out out_sparse_out exp_sparse_err out_sparse_err \
+        exp_nt_stdin out_nt_stdin exp_c0_enc_out out_c0_enc_out exp_c0_enc_err out_c0_enc_err || framework_failure_
+
+  # 12. Concurrency, multithreaded & cross-mode transition regressions (Bugs 12-19:
+  #     /proc seq_file multi-read under walk, unreadable root dir trailing slashes,
+  #     concurrent >=16 MiB walk_bin_scan, stream_slicer_stdin ECONNRESET read error
+  #     ordering & incomplete line truncation, chunked context + encoding error + -m1
+  #     state restoration across files, stream slicer --group-separator across files,
+  #     open-pipe -q/-l/-L/--line-buffered non-blocking, and multi-stdin offset preservation)
+  if test -d "/proc/$$/task"; then
+    check_threads proc_smaps_walk grep -r --include=smaps '^Private_Hugetlb:' "/proc/$$/task"
+  fi
+
+  mkdir -p unread_slash_dir || framework_failure_
+  chmod 000 unread_slash_dir || framework_failure_
+  if ! test -r unread_slash_dir; then
+    returns_ 2 env GREP_THREADS=1 grep -r pat unread_slash_dir/// > exp_urs_out 2> exp_urs_err || fail=1
+    returns_ 2 env GREP_THREADS=4 grep -r pat unread_slash_dir/// > out_urs_out 2> out_urs_err || fail=1
+    compare exp_urs_out out_urs_out || fail=1
+    compare exp_urs_err out_urs_err || fail=1
+  fi
+  chmod 755 unread_slash_dir || framework_failure_
+  rm -rf unread_slash_dir exp_urs_out out_urs_out exp_urs_err out_urs_err || framework_failure_
+
+  U8_LOC="$u8_loc" python3 -c '
+import os, subprocess, tempfile, socket, struct, select
+
+with tempfile.TemporaryDirectory() as td:
+    # 12a. Concurrent walk_bin_scan on multiple >=16 MiB files in a directory tree
+    bdir = os.path.join(td, "bdir")
+    os.mkdir(bdir)
+    for i in range(3):
+        p = os.path.join(bdir, f"big_{i}.txt")
+        with open(p, "wb") as f:
+            f.write(b"aaaa_no_match_line\n" * 900000)
+            if i == 1:
+                f.write(b"WALK_CONC_16M_HIT\n")
+            f.write(b"bbbb_no_match_line\n" * 50000)
+    for flag in ["-l", "-L", "-q", "-c"]:
+        outs = []
+        for th in ["1", "4"]:
+            env = os.environ.copy()
+            env["GREP_THREADS"] = th
+            r = subprocess.run(["grep", "-r", flag, "WALK_CONC_16M_HIT", bdir], capture_output=True, env=env)
+            outs.append((r.stdout, r.stderr, r.returncode))
+        assert outs[0] == outs[1], f"walk_bin_scan mismatch for {flag}: {outs}"
+
+    # 12b. Chunked >2 MiB file with context (-C1), invalid UTF-8 byte, and -m1/-m2 followed by second file
+    u8_loc = os.environ.get("U8_LOC", "")
+    f_enc1 = os.path.join(td, "enc1.txt")
+    f_enc2 = os.path.join(td, "enc2.txt")
+    with open(f_enc1, "wb") as f:
+        f.write(b"line_0\nmatch_target\nline_2\n")
+        f.write(b"padding_line_ascii_only\n" * 100000)
+        f.write(b"bad_utf8_\xff_match_target\nafter_bad\n")
+    with open(f_enc2, "wb") as f:
+        f.write(b"before2\nmatch_target\nafter2\n")
+    for flags in [["-C1", "-m1"], ["-C1", "-m2"], ["-C1", "-n"]]:
+        outs = []
+        for th in ["1", "4"]:
+            env = os.environ.copy()
+            env["GREP_THREADS"] = th
+            if u8_loc:
+                env["LC_ALL"] = u8_loc
+            r = subprocess.run(["grep"] + flags + ["match_target", f_enc1, f_enc2], capture_output=True, env=env)
+            outs.append((r.stdout, r.stderr, r.returncode))
+        assert outs[0] == outs[1], f"chunk_context_enc mismatch for {flags}: {outs}"
+        if u8_loc and flags != ["-C1", "-m1"]:
+            assert outs[0][2] == 0, f"expected rc=0 for {flags}: {outs[0]}"
+            assert outs[0][1], f"expected encoding-error diagnostic on stderr for {flags}: {outs[0]}"
+            assert b"bad_utf8_" not in outs[0][0], f"expected encoding-error line omitted for {flags}: {outs[0]}"
+
+    # 12c. Stream slicer >2 MiB pipe followed by second file with -C1 (group separator)
+    f_pipe = os.path.join(td, "pipe_src.txt")
+    with open(f_pipe, "wb") as f:
+        f.write(b"ctx0\nmatch_target\nctx1\n")
+        f.write(b"filler_line_0123456789\n" * 120000)
+    with open(f_pipe, "rb") as fp:
+        pipe_bytes = fp.read()
+    for flags in [["-C1"], ["-C1", "-n"], ["-C1", "-H", "--label=STDIN_LBL"]]:
+        outs = []
+        for th in ["1", "4"]:
+            env = os.environ.copy()
+            env["GREP_THREADS"] = th
+            r = subprocess.run(["grep"] + flags + ["match_target", "-", f_enc2], input=pipe_bytes, capture_output=True, env=env)
+            outs.append((r.stdout, r.stderr, r.returncode))
+        assert outs[0] == outs[1], f"stream_sep mismatch for {flags}: {outs}"
+
+    # 12d. TCP RST on stdin in stream_slicer_stdin and producer_enqueue_stdin
+    f1 = os.path.join(td, "f1.txt")
+    f2 = os.path.join(td, "f2.txt")
+    with open(f1, "wb") as f:
+        f.write(b"before_match_target\n")
+    with open(f2, "wb") as f:
+        f.write(b"after_match_target\n")
+    for flags in [["-a"], ["-a", "-c"], ["-a", "-l"], ["-a", "-L"], ["-a", "--label=SOCK_IN", "-H", "-n"]]:
+        outs = []
+        for th in ["1", "4"]:
+            env = os.environ.copy()
+            env["GREP_THREADS"] = th
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            cli.connect(srv.getsockname())
+            conn, _ = srv.accept()
+            srv.close()
+            conn.sendall(b"first_match_target\nincomplete_match_target")
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+            r = subprocess.run(["grep"] + flags + ["match_target", f1, "-", f2], stdin=cli.fileno(), capture_output=True, env=env)
+            cli.close()
+            outs.append((r.stdout, r.stderr, r.returncode))
+        assert outs[0] == outs[1], f"TCP RST mismatch for {flags}: {outs}"
+
+    # 12e. Open pipe with -q, -l, -L, and --line-buffered (must not block waiting for 2 MiB)
+    for flags in [["-q"], ["-l"], ["-L"]]:
+        for extra in [[], [f2, "-", f1]]:
+            outs = []
+            for th in ["1", "4"]:
+                env = os.environ.copy()
+                env["GREP_THREADS"] = th
+                rfd, wfd = os.pipe()
+                os.write(wfd, b"match_target\n")
+                p = subprocess.Popen(["grep"] + flags + ["match_target"] + extra, stdin=rfd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, env=env)
+                os.close(rfd)
+                out, err = p.communicate(timeout=5.0)
+                os.close(wfd)
+                outs.append((out, err, p.returncode))
+            assert outs[0] == outs[1], f"Open pipe mismatch for {flags} {extra}: {outs}"
+
+    rfd, wfd = os.pipe()
+    os.write(wfd, b"match_target_1\n")
+    env = os.environ.copy()
+    env["GREP_THREADS"] = "4"
+    p = subprocess.Popen(["grep", "--line-buffered", "match_target"], stdin=rfd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, env=env)
+    os.close(rfd)
+    rlist, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert rlist, "--line-buffered hung on open pipe"
+    assert p.stdout.readline() == b"match_target_1\n"
+    os.write(wfd, b"match_target_2\n")
+    rlist, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert rlist, "--line-buffered hung on 2nd line"
+    assert p.stdout.readline() == b"match_target_2\n"
+    os.close(wfd)
+    p.communicate(timeout=5.0)
+
+    # 12f. Multiple stdin operands ("-" "-") and stdin file offset preservation on >=3 MiB file
+    big_in = os.path.join(td, "big_in.txt")
+    with open(big_in, "wb") as f:
+        f.write(b"match_target\n")
+        f.write(b"filler_line_0123456789\n" * 150000)
+        f.write(b"match_target\n")
+    for flags in [[], ["-c"], ["-l"], ["-L"], ["-q"], ["-m1"]]:
+        for extra in [[], ["-", "-"]]:
+            outs = []
+            for th in ["1", "4"]:
+                env = os.environ.copy()
+                env["GREP_THREADS"] = th
+                with open(big_in, "rb") as fp:
+                    r = subprocess.run(["grep"] + flags + ["match_target"] + extra, stdin=fp, capture_output=True, env=env)
+                    pos = os.lseek(fp.fileno(), 0, os.SEEK_CUR)
+                    outs.append((r.stdout, r.stderr, r.returncode, pos))
+            assert outs[0] == outs[1], f"Multi-stdin/offset mismatch for {flags} {extra}: {outs}"
+' || fail=1
+fi
+
+Exit $fail

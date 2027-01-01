@@ -1,0 +1,1298 @@
+#! /bin/sh
+# Test directory, device, recursion, and file-filter CLI options.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+# Helper: run grep with expected exit status, sort stdout, verify empty stderr.
+check_sorted_ok () {
+  exp_file=$1
+  shift
+  grep "$@" > raw 2> err || fail=1
+  LC_ALL=C sort raw > out || framework_failure_
+  compare "$exp_file" out || fail=1
+  compare /dev/null err || fail=1
+}
+
+# Helper: check stderr contains fixed substring.
+check_err_has () {
+  err_file=$1
+  needle=$2
+  grep -Fq -- "$needle" "$err_file" || fail=1
+}
+
+# Helper: run grep inside DIR with exit 0, sort stdout, verify empty stderr.
+check_in_dir_ok () {
+  sub_dir=$1
+  exp_file=$2
+  shift 2
+  raw_p=$PWD/raw
+  err_p=$PWD/err
+  (cd "$sub_dir" && grep "$@" > "$raw_p" 2> "$err_p") || fail=1
+  LC_ALL=C sort raw > out || framework_failure_
+  compare "$exp_file" out || fail=1
+  compare /dev/null err || fail=1
+}
+
+# Helper: feed a single line to a FIFO in background while running grep.
+run_fifo_read () {
+  exp_rc=$1
+  fifo_path=$2
+  payload=$3
+  exp_file=$4
+  shift 4
+  (printf '%s\n' "$payload" > "$fifo_path") &
+  wpid=$!
+  if test "$exp_rc" -eq 0; then
+    grep "$@" > raw 2> err || fail=1
+  else
+    returns_ "$exp_rc" grep "$@" > raw 2> err || fail=1
+  fi
+  wait "$wpid" || fail=1
+  LC_ALL=C sort raw > out || framework_failure_
+  compare "$exp_file" out || fail=1
+  compare /dev/null err || fail=1
+}
+
+# Helper: compare GREP_THREADS=1 vs GREP_THREADS=4 output, status, and stderr.
+# err_mode: "empty" -> both stderr empty; "nonempty" -> both stderr non-empty;
+#           otherwise a fixed substring required in both stderr files.
+check_thread_parity () {
+  exp_rc=$1
+  err_mode=$2
+  shift 2
+  if test "$exp_rc" -eq 0; then
+    GREP_THREADS=1 grep "$@" > raw1 2> err1 || fail=1
+    GREP_THREADS=4 grep "$@" > raw4 2> err4 || fail=1
+  else
+    returns_ "$exp_rc" env GREP_THREADS=1 grep "$@" > raw1 2> err1 || fail=1
+    returns_ "$exp_rc" env GREP_THREADS=4 grep "$@" > raw4 2> err4 || fail=1
+  fi
+  LC_ALL=C sort raw1 > out1 || framework_failure_
+  LC_ALL=C sort raw4 > out4 || framework_failure_
+  compare out1 out4 || fail=1
+  case $err_mode in
+    empty)
+      compare /dev/null err1 || fail=1
+      compare /dev/null err4 || fail=1
+      ;;
+    nonempty)
+      test -s err1 || fail=1
+      test -s err4 || fail=1
+      ;;
+    *)
+      check_err_has err1 "$err_mode"
+      check_err_has err4 "$err_mode"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Fixture creation
+# ---------------------------------------------------------------------------
+
+mkdir -p base/sub/deep base/skipdir base/keepdir emptydir || framework_failure_
+printf 'needle\n' > base/a.txt || framework_failure_
+printf 'needle\n' > base/b.tmp || framework_failure_
+printf 'other\n' > base/c.log || framework_failure_
+printf 'needle\n' > base/sub/d.txt || framework_failure_
+printf 'needle\n' > base/sub/deep/e.txt || framework_failure_
+printf 'needle\n' > base/skipdir/s.txt || framework_failure_
+printf 'needle\n' > base/keepdir/k.txt || framework_failure_
+printf 'needle\n' > base/keepdir/skipdir || framework_failure_
+printf 'needle\n' > single.txt || framework_failure_
+
+# Symlink fixtures: symclean has only valid links; symroot also has dangling.
+mkdir -p extdir symclean/sub symroot/sub || framework_failure_
+printf 'needle-extfile\n' > extfile.txt || framework_failure_
+printf 'needle-extdir\n' > extdir/inside.txt || framework_failure_
+printf 'needle-reg\n' > symclean/reg.txt || framework_failure_
+printf 'needle-nested\n' > symclean/sub/nested.txt || framework_failure_
+ln -s ../extfile.txt symclean/link_file || framework_failure_
+ln -s ../extdir symclean/link_dir || framework_failure_
+
+printf 'needle-reg\n' > symroot/reg.txt || framework_failure_
+printf 'needle-nested\n' > symroot/sub/nested.txt || framework_failure_
+ln -s ../extfile.txt symroot/link_file || framework_failure_
+ln -s ../extdir symroot/link_dir || framework_failure_
+ln -s ../no-such-target symroot/dangling || framework_failure_
+
+ln -s extfile.txt cmd_link_file || framework_failure_
+ln -s extdir cmd_link_dir || framework_failure_
+ln -s no-such-target cmd_dangling || framework_failure_
+
+# Symlink loop fixture.
+mkdir -p loopdir/sub || framework_failure_
+printf 'needle-loop\n' > loopdir/sub/f.txt || framework_failure_
+ln -s .. loopdir/sub/back || framework_failure_
+
+# Suffix boundary fixture for --include (1, 16, and 17+ simple *.ext patterns).
+mkdir -p sfxdir || framework_failure_
+printf 'needle\n' > sfxdir/a || framework_failure_
+printf 'needle\n' > sfxdir/.e01 || framework_failure_
+for n in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17; do
+  printf 'needle\n' > "sfxdir/f.e$n" || framework_failure_
+done
+printf 'needle\n' > sfxdir/other.zzz || framework_failure_
+
+# Glob, wildcard, and escaped-literal fixture.
+mkdir -p globdir/d1 globdir/d2 globdir/sub1 globdir/sub2 globdir/sub3 \
+  globdir/keep || framework_failure_
+for f in a1.log a2.log ab.log a.dat b.dat c.dat 1.num 9.num x.num \
+  'a*b' axb skip1 skip2 skip12; do
+  printf 'needle\n' > "globdir/$f" || framework_failure_
+done
+for d in d1 d2 sub1 sub2 sub3 keep; do
+  printf 'needle\n' > "globdir/$d/x.txt" || framework_failure_
+done
+
+# Exclude-from pattern files.
+printf '*.tmp\n' > ex-tmp || framework_failure_
+printf 'a.txt\n' > ex-a || framework_failure_
+printf 'd.txt\n' > ex-d || framework_failure_
+printf '*.tmp' > ex-nonl || framework_failure_
+printf '*.tmp\na.txt\n' > ex-multi || framework_failure_
+printf '*.tmp\na.txt' > ex-multi-nonl || framework_failure_
+: > ex-empty || framework_failure_
+
+# ---------------------------------------------------------------------------
+# Section 1: -d / --directories
+# ---------------------------------------------------------------------------
+
+# (a) Normal usage: all 4 argument forms across skip, recurse, and read.
+for form in '-dskip' '-d skip' '--directories=skip' '--directories skip'; do
+  # shellcheck disable=SC2086
+  returns_ 1 grep $form needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+for form in '-drecurse' '-d recurse' \
+  '--directories=recurse' '--directories recurse'; do
+  # shellcheck disable=SC2086
+  check_sorted_ok exp $form needle base/keepdir
+done
+
+for form in '-dread' '-d read' '--directories=read' '--directories read'; do
+  # shellcheck disable=SC2086
+  returns_ 2 grep $form needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'base'
+done
+
+# -d read on a regular file succeeds normally.
+printf 'needle\n' > exp || framework_failure_
+grep -d read needle single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (b) Invalid and missing arguments.
+# Missing argument -> exit 2.
+returns_ 2 grep -d > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --directories > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Bogus, case-mismatched, empty, and ambiguous prefix -> exit 2 (EXIT_TROUBLE).
+for bad in bogus SKIP READ RECURSE; do
+  returns_ 2 grep -d "$bad" needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'invalid argument'
+
+  returns_ 2 grep "--directories=$bad" needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'invalid argument'
+done
+
+returns_ 2 grep --directories bogus needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'invalid argument'
+
+for ambig in '' r re; do
+  returns_ 2 grep -d "$ambig" needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'ambiguous argument'
+
+  returns_ 2 grep "--directories=$ambig" needle base > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'ambiguous argument'
+done
+
+# (c) Boundaries: unambiguous XARGMATCH prefixes, overrides, empty dir,
+# implicit current directory, and mixed operands.
+returns_ 2 grep -d rea needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'base'
+
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+check_sorted_ok exp -d rec needle base/keepdir
+check_sorted_ok exp --directories=recu needle base/keepdir
+
+returns_ 1 grep -d s needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --directories=sk needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated overrides (last wins).
+check_sorted_ok exp -d skip -d recurse needle base/keepdir
+
+returns_ 1 grep -d recurse -d skip needle base/keepdir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 2 grep -d skip -d read needle base/keepdir > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'base/keepdir'
+
+returns_ 1 grep -d read -d skip needle base/keepdir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Empty directory with -d recurse -> exit 1 cleanly.
+returns_ 1 grep -d recurse needle emptydir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Implicit '.' with -d recurse (no FILE operand).
+printf '%s\n' k.txt:needle skipdir:needle > exp || framework_failure_
+check_in_dir_ok base/keepdir exp -d recurse needle
+
+# -d skip with directory plus regular file skips directory and matches file.
+printf 'single.txt:needle\n' > exp || framework_failure_
+grep -d skip needle base/keepdir single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: -r, -R, -s, and filters.
+returns_ 1 grep -r -d skip needle base/keepdir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# -r -d skip with no FILE operand reverts to reading stdin.
+printf 'stdin-ok\n' > exp || framework_failure_
+printf 'stdin-ok\n' | grep -r -d skip stdin-ok > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+check_sorted_ok exp -d skip -r needle base/keepdir
+
+returns_ 1 grep -R -d skip needle symclean > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -d skip -R needle symclean
+
+# -d read -s suppresses error message but still exits 2.
+returns_ 2 grep -d read -s needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# -d recurse with --exclude-dir, --include, and --exclude.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -d recurse --exclude-dir=skipdir \
+  --include='*.txt' --exclude='a.txt' needle base
+
+# ---------------------------------------------------------------------------
+# Section 2: -D / --devices
+# ---------------------------------------------------------------------------
+
+# (a) All 4 argument forms for read and skip on regular file.
+printf 'needle\n' > exp || framework_failure_
+for form in '-Dskip' '-D skip' '--devices=skip' '--devices skip' \
+  '-Dread' '-D read' '--devices=read' '--devices read'; do
+  # shellcheck disable=SC2086
+  grep $form needle single.txt > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# (b) Invalid and missing arguments (all exit 2; -D uses exact STREQ).
+returns_ 2 grep -D > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --devices > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+for bad in bogus '' SKIP READ s r sk rea; do
+  returns_ 2 grep -D "$bad" needle single.txt > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'unknown devices method'
+
+  returns_ 2 grep "--devices=$bad" needle single.txt > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has err 'unknown devices method'
+done
+
+returns_ 2 grep --devices bogus needle single.txt > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'unknown devices method'
+
+# (c) Boundaries: /dev/null is a character device skipped by -D skip,
+# whereas standard input is never skipped even when redirected from /dev/null.
+returns_ 1 grep -D skip -c needle /dev/null > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --devices=skip -L needle /dev/null > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '0\n' > exp || framework_failure_
+returns_ 1 grep -D read -c needle /dev/null > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '/dev/null\n' > exp || framework_failure_
+returns_ 1 grep --devices=read -L needle /dev/null > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '0\n' > exp || framework_failure_
+returns_ 1 grep -D skip -c needle < /dev/null > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --devices=skip -c needle - < /dev/null > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input)\n' > exp || framework_failure_
+returns_ 1 grep -D skip -L needle < /dev/null > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'stdin-hit\n' > exp || framework_failure_
+printf 'stdin-hit\n' | grep -D skip stdin-hit > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'stdin-hit\n' | grep --devices=skip stdin-hit - > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Real FIFO tests (guarded if mkfifo succeeds).
+have_fifo=0
+mkdir -p fifodir || framework_failure_
+printf 'reg-hit\n' > fifodir/reg.txt || framework_failure_
+if mkfifo cmd_fifo 2>/dev/null && mkfifo fifodir/p 2>/dev/null; then
+  have_fifo=1
+
+  # All 4 -D skip forms skip FIFO immediately without blocking.
+  for form in '-Dskip' '-D skip' '--devices=skip' '--devices skip'; do
+    # shellcheck disable=SC2086
+    returns_ 1 grep $form hit cmd_fifo > out 2> err || fail=1
+    compare /dev/null out || fail=1
+    compare /dev/null err || fail=1
+  done
+
+  # All 4 -D read forms read from FIFO cleanly.
+  printf 'fifo-hit\n' > exp || framework_failure_
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp -Dread hit cmd_fifo
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp -D read hit cmd_fifo
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp --devices=read hit cmd_fifo
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp --devices read hit cmd_fifo
+
+  # Default command-line action reads FIFO.
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp hit cmd_fifo
+
+  # -D skip does NOT skip stdin even when stdin is redirected from a FIFO.
+  printf 'fifo-stdin\n' > exp || framework_failure_
+  (printf 'fifo-stdin\n' > cmd_fifo) &
+  wpid=$!
+  grep -D skip fifo-stdin < cmd_fifo > out 2> err || fail=1
+  wait "$wpid" || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+
+  # Repeated overrides (last wins).
+  returns_ 1 grep -D read -D skip hit cmd_fifo > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+
+  printf 'fifo-hit\n' > exp || framework_failure_
+  run_fifo_read 0 cmd_fifo 'fifo-hit' exp -D skip -D read hit cmd_fifo
+
+  # (d) Interactions with -r and -R.
+  # -r default skips FIFOs inside directories.
+  printf 'fifodir/reg.txt:reg-hit\n' > exp || framework_failure_
+  check_sorted_ok exp -r hit fifodir
+
+  # -r -D skip skips FIFOs inside directories.
+  check_sorted_ok exp -r -D skip hit fifodir
+
+  # -r -D read reads FIFOs inside directories.
+  printf '%s\n' \
+    fifodir/p:fifo-hit \
+    fifodir/reg.txt:reg-hit > exp-both || framework_failure_
+  run_fifo_read 0 fifodir/p 'fifo-hit' exp-both -r -D read hit fifodir
+
+  # -R upgrades default devices action to read FIFOs inside directories.
+  run_fifo_read 0 fifodir/p 'fifo-hit' exp-both -R hit fifodir
+
+  # -R -D skip and -D skip -R both skip FIFOs inside directories.
+  check_sorted_ok exp -R -D skip hit fifodir
+  check_sorted_ok exp -D skip -R hit fifodir
+fi
+
+# ---------------------------------------------------------------------------
+# Section 3: -r / --recursive
+# ---------------------------------------------------------------------------
+
+# (a) Normal valid usage: both -r and --recursive.
+printf '%s\n' \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r needle base/sub
+check_sorted_ok exp --recursive needle base/sub
+
+# (b) Invalid/malformed: unexpected argument on no_argument long option.
+returns_ 2 grep --recursive=foo needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --recursive= needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# (c) Boundaries and edge cases.
+# Implicit '.' when no FILE operand is given (no './' prefix).
+printf '%s\n' d.txt:needle deep/e.txt:needle > exp || framework_failure_
+check_in_dir_ok base/sub exp -r needle
+check_in_dir_ok base/sub exp --recursive needle
+
+# Explicit '.' preserves './' prefix.
+printf '%s\n' ./d.txt:needle ./deep/e.txt:needle > exp || framework_failure_
+check_in_dir_ok base/sub exp -r needle .
+
+# Single regular file with -r prints no filename prefix unless -H is given.
+printf 'needle\n' > exp || framework_failure_
+grep -r needle single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'single.txt:needle\n' > exp || framework_failure_
+grep -r -H needle single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Explicit '-' operand with -r reads stdin rather than searching '.'
+# (exercises fstat(STDIN_FILENO) path in src/grep.c).
+out_p=$PWD/out
+err_p=$PWD/err
+printf 'stdin-only\n' > exp || framework_failure_
+(cd base/sub && printf 'stdin-only\n' \
+  | grep -r stdin-only - > "$out_p" 2> "$err_p") || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+(cd base/sub && printf 'other\n' \
+  | returns_ 1 grep -r needle - > "$out_p" 2> "$err_p") || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input):stdin-needle\n' > exp || framework_failure_
+printf 'stdin-needle\n' | grep -r -H needle - > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Mixed explicit '-' with regular file and directory operands under -r.
+printf '%s\n' \
+  '(standard input):stdin-needle' \
+  'single.txt:needle' > exp || framework_failure_
+printf 'stdin-needle\n' | grep -r needle - single.txt > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' \
+  '(standard input):stdin-needle' \
+  'base/keepdir/k.txt:needle' \
+  'base/keepdir/skipdir:needle' > exp || framework_failure_
+printf 'stdin-needle\n' \
+  | grep -r needle - base/keepdir > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Empty directory -> exit 1 cleanly.
+returns_ 1 grep -r needle emptydir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated -r / --recursive.
+printf '%s\n' \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r -r needle base/sub
+check_sorted_ok exp --recursive --recursive needle base/sub
+
+# Symlink rules under -r (FTS_PHYSICAL | FTS_COMFOLLOW):
+# Command-line symlink to file IS followed.
+printf 'needle-extfile\n' > exp || framework_failure_
+grep -r needle cmd_link_file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Command-line symlink to dir IS followed.
+printf 'cmd_link_dir/inside.txt:needle-extdir\n' > exp || framework_failure_
+check_sorted_ok exp -r needle cmd_link_dir
+
+# Command-line dangling symlink fails with exit 2 (silenced by -s).
+returns_ 2 grep -r needle cmd_dangling > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'cmd_dangling'
+
+returns_ 2 grep -r -s needle cmd_dangling > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Sub-symlinks (to file, dir, or dangling) inside a tree are NOT followed
+# and do NOT emit errors under -r.
+printf '%s\n' \
+  symroot/reg.txt:needle-reg \
+  symroot/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -r needle symroot
+
+# (d) Interactions: -h, -l, -L, -c, -Z, -R, and filters.
+printf 'needle\nneedle\n' > exp || framework_failure_
+check_sorted_ok exp -r -h needle base/sub
+
+printf '%s\n' base/sub/d.txt base/sub/deep/e.txt > exp || framework_failure_
+check_sorted_ok exp -r -l needle base/sub
+
+printf 'base/c.log\n' > exp || framework_failure_
+check_sorted_ok exp -r -L needle base
+
+printf '%s\n' \
+  base/sub/d.txt:1 \
+  base/sub/deep/e.txt:1 > exp || framework_failure_
+check_sorted_ok exp -r -c needle base/sub
+
+printf 'base/keepdir/k.txt\0needle\n' > exp || framework_failure_
+grep -r -Z --include='*.txt' needle base/keepdir > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -r -R and -R -r both follow sub-symlinks (FTS_LOGICAL is sticky).
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -r -R needle symclean
+check_sorted_ok exp -R -r needle symclean
+
+# ---------------------------------------------------------------------------
+# Section 4: -R / --dereference-recursive
+# ---------------------------------------------------------------------------
+
+# (a) Normal valid usage: both -R and --dereference-recursive.
+check_sorted_ok exp -R needle symclean
+check_sorted_ok exp --dereference-recursive needle symclean
+
+# (b) Invalid/malformed: unexpected argument on no_argument long option.
+returns_ 2 grep --dereference-recursive=foo needle symclean \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --dereference-recursive= needle symclean \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# (c) Boundaries and edge cases.
+# Implicit '.' with -R and --dereference-recursive (no './' prefix).
+printf '%s\n' \
+  link_dir/inside.txt:needle-extdir \
+  link_file:needle-extfile \
+  reg.txt:needle-reg \
+  sub/nested.txt:needle-nested > exp || framework_failure_
+check_in_dir_ok symclean exp -R needle
+check_in_dir_ok symclean exp --dereference-recursive needle
+
+# Single regular file and empty dir with -R.
+printf 'needle\n' > exp || framework_failure_
+grep -R needle single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'single.txt:needle\n' > exp || framework_failure_
+grep -R -H needle single.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -R needle emptydir > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated -R / --dereference-recursive.
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -R -R needle symclean
+check_sorted_ok exp --dereference-recursive -R needle symclean
+
+# Symlink loop terminates cleanly with warning on stderr and exit 0 (match)
+# or exit 1 (no match), silenced by -s.
+printf 'loopdir/sub/f.txt:needle-loop\n' > exp || framework_failure_
+grep -R needle loopdir > out 2> err || fail=1
+compare exp out || fail=1
+check_err_has err 'recursive directory loop'
+
+grep --dereference-recursive needle loopdir > out 2> err || fail=1
+compare exp out || fail=1
+check_err_has err 'recursive directory loop'
+
+returns_ 1 grep -R nomatch loopdir > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'recursive directory loop'
+
+grep -R -s needle loopdir > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Dangling symlink inside tree under -R emits error and exits 2;
+# -s suppresses stderr while still exiting 2.
+printf '%s\n' \
+  symroot/link_dir/inside.txt:needle-extdir \
+  symroot/link_file:needle-extfile \
+  symroot/reg.txt:needle-reg \
+  symroot/sub/nested.txt:needle-nested > exp || framework_failure_
+returns_ 2 grep -R needle symroot > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp out || fail=1
+check_err_has err 'dangling'
+
+returns_ 2 grep -R -s needle symroot > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: --dereference-recursive --recursive (sticky FTS_LOGICAL),
+# --exclude-dir on symlinked dir, and combined filters.
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp --dereference-recursive --recursive needle symclean
+
+# --exclude-dir matches the symlink entry name (link_dir), not target (extdir).
+printf '%s\n' \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -R --exclude-dir=link_dir needle symclean
+
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -R --exclude-dir=extdir needle symclean
+
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -R --include='*.txt' --exclude='reg.txt' needle symclean
+
+# ---------------------------------------------------------------------------
+# Section 5: --include
+# ---------------------------------------------------------------------------
+
+# (a) Normal usage: both --include=GLOB and --include GLOB.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/keepdir/k.txt:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp-txt || framework_failure_
+check_sorted_ok exp-txt -r --include='*.txt' needle base
+check_sorted_ok exp-txt -r --include '*.txt' needle base
+
+# (b) Invalid/malformed: missing argument -> exit 2.
+returns_ 2 grep --include > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# (c) Boundaries and edge cases.
+# Empty pattern matches no filename -> exit 1.
+returns_ 1 grep -r --include='' needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -r --include '' needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Glob wildcards: ?, [...].
+printf '%s\n' \
+  globdir/a1.log:needle \
+  globdir/a2.log:needle \
+  globdir/ab.log:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='a?.log' needle globdir
+
+printf '%s\n' \
+  globdir/a.dat:needle \
+  globdir/b.dat:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='[ab].dat' needle globdir
+
+# Escaped literal wildcard matches literal 'a*b' only, not 'axb'.
+printf 'globdir/a*b:needle\n' > exp || framework_failure_
+check_sorted_ok exp -r --include='a\*b' needle globdir
+
+# Fast-path boundary in src/options.c: 1, 16, 17, and 18 simple *.ext patterns.
+# 1 simple pattern: matches .e01 (len == suffix len) and f.e01; skips 'a'.
+printf '%s\n' \
+  sfxdir/.e01:needle \
+  sfxdir/f.e01:needle > exp-sfx1 || framework_failure_
+check_sorted_ok exp-sfx1 -r --include='*.e01' needle sfxdir
+
+# Exactly 16 simple patterns (hits fast suffix matcher limit).
+: > exp-sfx16 || framework_failure_
+printf 'sfxdir/.e01:needle\n' >> exp-sfx16 || framework_failure_
+for n in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do
+  printf 'sfxdir/f.e%s:needle\n' "$n" >> exp-sfx16 || framework_failure_
+done
+LC_ALL=C sort exp-sfx16 > exp-sfx16.s && mv exp-sfx16.s exp-sfx16 \
+  || framework_failure_
+
+check_sorted_ok exp-sfx16 -r \
+  --include='*.e01' --include='*.e02' --include='*.e03' --include='*.e04' \
+  --include='*.e05' --include='*.e06' --include='*.e07' --include='*.e08' \
+  --include='*.e09' --include='*.e10' --include='*.e11' --include='*.e12' \
+  --include='*.e13' --include='*.e14' --include='*.e15' --include='*.e16' \
+  needle sfxdir
+
+# 17 simple patterns (exceeds 16-entry cap -> falls back to exclude list).
+cp exp-sfx16 exp-sfx17 || framework_failure_
+printf 'sfxdir/f.e17:needle\n' >> exp-sfx17 || framework_failure_
+LC_ALL=C sort exp-sfx17 > exp-sfx17.s && mv exp-sfx17.s exp-sfx17 \
+  || framework_failure_
+
+check_sorted_ok exp-sfx17 -r \
+  --include='*.e01' --include='*.e02' --include='*.e03' --include='*.e04' \
+  --include='*.e05' --include='*.e06' --include='*.e07' --include='*.e08' \
+  --include='*.e09' --include='*.e10' --include='*.e11' --include='*.e12' \
+  --include='*.e13' --include='*.e14' --include='*.e15' --include='*.e16' \
+  --include='*.e17' \
+  needle sfxdir
+
+# 18 simple patterns including .zzz confirms fallback matches entries past 17.
+cp exp-sfx17 exp-sfx18 || framework_failure_
+printf 'sfxdir/other.zzz:needle\n' >> exp-sfx18 || framework_failure_
+LC_ALL=C sort exp-sfx18 > exp-sfx18.s && mv exp-sfx18.s exp-sfx18 \
+  || framework_failure_
+
+check_sorted_ok exp-sfx18 -r \
+  --include='*.e01' --include='*.e02' --include='*.e03' --include='*.e04' \
+  --include='*.e05' --include='*.e06' --include='*.e07' --include='*.e08' \
+  --include='*.e09' --include='*.e10' --include='*.e11' --include='*.e12' \
+  --include='*.e13' --include='*.e14' --include='*.e15' --include='*.e16' \
+  --include='*.e17' --include='*.zzz' \
+  needle sfxdir
+
+# Multiple --include union semantics.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/k.txt:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='*.txt' --include='*.tmp' needle base
+
+# Command-line file operands ARE filtered by --include.
+printf 'base/a.txt:needle\n' > exp || framework_failure_
+grep --include='*.txt' needle base/a.txt base/b.tmp > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --include='*.txt' needle base/b.tmp > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep --include='base/a.txt' needle base/a.txt base/sub/d.txt \
+  > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Standard input '-' is NOT filtered by --include.
+printf 'needle\n' > exp || framework_failure_
+printf 'needle\n' | grep --include='*.txt' needle - > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: --include + --exclude (last match wins; first option sets
+# default for non-matching names), --exclude-from, --exclude-dir.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='*.txt' --exclude='a.txt' needle base
+
+# When --exclude comes first, non-matching files default to included,
+# and a later matching --include overrides the earlier --exclude.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude='*.txt' --include='a.txt' needle base
+
+# Reverse order (--exclude='a.txt' before --include='*.txt'): a.txt is
+# re-included by *.txt and non-matching files stay included by default.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude='a.txt' --include='*.txt' needle base
+
+# Earlier --include overridden by later broader --exclude -> exit 1.
+returns_ 1 grep -r --include='a.txt' --exclude='*.txt' needle base \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Chained --exclude='*' --include='*.txt' --exclude='a.txt'.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude='*' --include='*.txt' --exclude='a.txt' \
+  needle base
+
+# --include + --exclude-from + --exclude-dir.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='*.txt' --exclude-from=ex-a \
+  --exclude-dir=skipdir needle base
+
+# ---------------------------------------------------------------------------
+# Section 6: --exclude
+# ---------------------------------------------------------------------------
+
+# (a) Normal usage: both --exclude=GLOB and --exclude GLOB.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp-notmp || framework_failure_
+check_sorted_ok exp-notmp -r --exclude='*.tmp' needle base
+check_sorted_ok exp-notmp -r --exclude '*.tmp' needle base
+
+# (b) Invalid/malformed: missing argument -> exit 2.
+returns_ 2 grep --exclude > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# (c) Boundaries and edge cases.
+# Empty --exclude='' excludes nothing.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp-allbase || framework_failure_
+check_sorted_ok exp-allbase -r --exclude='' needle base
+check_sorted_ok exp-allbase -r --exclude '' needle base
+
+# Wildcards: ?, [...], escaped literal \*.
+printf 'globdir/skip12:needle\n' > exp || framework_failure_
+check_sorted_ok exp -r --include='skip*' --exclude='skip?' needle globdir
+
+printf 'globdir/x.num:needle\n' > exp || framework_failure_
+check_sorted_ok exp -r --include='*.num' --exclude='[0-9].num' needle globdir
+
+printf 'globdir/axb:needle\n' > exp || framework_failure_
+check_sorted_ok exp -r --include='a?b' --exclude='a\*b' needle globdir
+
+# Multiple --exclude patterns (union).
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude='*.tmp' --exclude='a.txt' \
+  --exclude='d.txt' needle base
+
+# Command-line file operands filtered by basename and by path suffix.
+printf 'base/a.txt:needle\n' > exp || framework_failure_
+grep --exclude='d.txt' needle base/a.txt base/sub/d.txt > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --exclude='sub/d.txt' needle base/a.txt base/sub/d.txt \
+  > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --exclude='*.txt' needle base/a.txt > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Stdin '-' is NOT excluded by --exclude='-'.
+printf 'needle\n' > exp || framework_failure_
+printf 'needle\n' | grep --exclude='-' needle - > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'needle\n' | grep --exclude='-' needle > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: --exclude with --exclude-from, --exclude-dir, and -R.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude='*.tmp' --exclude='a.txt' \
+  --exclude-from=ex-d --exclude-dir=skipdir needle base
+
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/reg.txt:needle-reg \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+check_sorted_ok exp -R --exclude='link_file' needle symclean
+
+# ---------------------------------------------------------------------------
+# Section 7: --exclude-from
+# ---------------------------------------------------------------------------
+
+# (a) Normal usage: both --exclude-from=FILE and --exclude-from FILE.
+check_sorted_ok exp-notmp -r --exclude-from=ex-tmp needle base
+check_sorted_ok exp-notmp -r --exclude-from ex-tmp needle base
+
+# (b) Invalid/malformed: missing arg, nonexistent file, unreadable file.
+returns_ 2 grep --exclude-from > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep -r --exclude-from=no-such-exfile needle base \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has err 'no-such-exfile'
+
+if test "$(id -u)" -ne 0; then
+  printf '*.tmp\n' > ex-unreadable || framework_failure_
+  chmod 000 ex-unreadable || framework_failure_
+  returns_ 2 grep -r --exclude-from=ex-unreadable needle base \
+    > out 2> err || fail=1
+  chmod 644 ex-unreadable || framework_failure_
+  compare /dev/null out || fail=1
+  check_err_has err 'ex-unreadable'
+fi
+
+# (c) Boundaries and edge cases.
+# Empty exclude file (/dev/null and empty regular file) excludes nothing.
+check_sorted_ok exp-allbase -r --exclude-from=/dev/null needle base
+check_sorted_ok exp-allbase -r --exclude-from=ex-empty needle base
+
+# File without trailing newline still excludes matching files.
+check_sorted_ok exp-notmp -r --exclude-from=ex-nonl needle base
+
+# Multiple --exclude-from files combine patterns.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp-notmp-a || framework_failure_
+check_sorted_ok exp-notmp-a -r --exclude-from=ex-tmp \
+  --exclude-from=ex-a needle base
+
+# Multi-line pattern files (with and without trailing newline) split on '\n'.
+check_sorted_ok exp-notmp-a -r --exclude-from=ex-multi needle base
+check_sorted_ok exp-notmp-a -r --exclude-from=ex-multi-nonl needle base
+
+# File-based --exclude-from excludes BOTH -r subfiles and command-line files.
+printf 'base/a.txt:needle\n' > exp || framework_failure_
+grep --exclude-from=ex-tmp needle base/a.txt base/b.tmp > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'base/sub/d.txt:needle\n' > exp || framework_failure_
+grep --exclude-from=ex-multi needle base/a.txt base/b.tmp base/sub/d.txt \
+  > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# --exclude-from=- reads patterns from stdin:
+# Under -r, excluded_patterns[0] reads stdin and excludes matching subfiles.
+printf '*.tmp\n' | grep -r --exclude-from=- needle base \
+  > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp-notmp out || fail=1
+compare /dev/null err || fail=1
+
+# Multi-line patterns piped to --exclude-from=- under -r.
+printf '*.tmp\na.txt\n' | grep -r --exclude-from=- needle base \
+  > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp-notmp-a out || fail=1
+compare /dev/null err || fail=1
+
+# --exclude-from=- reads stdin once and populates both recursive and
+# command-line exclude lists, so command-line file operands are excluded too.
+returns_ 1 sh -c 'printf "*.tmp\n" | grep --exclude-from=- needle base/b.tmp' \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'base/a.txt:needle\n' > exp || framework_failure_
+printf '*.tmp\n' | grep --exclude-from=- needle base/a.txt base/b.tmp \
+  > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Combined -r with both a command-line file operand and a directory operand.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+printf '*.tmp\n' | grep -r --exclude-from=- needle base/b.tmp base/keepdir \
+  > raw 2> err || fail=1
+LC_ALL=C sort raw > out || framework_failure_
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: --exclude-from with --include, --exclude, --exclude-dir, -R.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/skipdir/s.txt:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='*.txt' --exclude-from=ex-a needle base
+
+check_sorted_ok exp-allbase -r --exclude-from=ex-a --include='*.txt' \
+  needle base
+
+printf '%s\n' \
+  symclean/link_dir/inside.txt:needle-extdir \
+  symclean/link_file:needle-extfile \
+  symclean/sub/nested.txt:needle-nested > exp || framework_failure_
+printf 'reg.txt\n' > ex-reg || framework_failure_
+check_sorted_ok exp -R --exclude-from=ex-reg needle symclean
+
+# ---------------------------------------------------------------------------
+# Section 8: --exclude-dir
+# ---------------------------------------------------------------------------
+
+# (a) Normal usage: both --exclude-dir=GLOB and --exclude-dir GLOB.
+# Regular file base/keepdir/skipdir is NOT excluded by --exclude-dir=skipdir.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle \
+  base/sub/d.txt:needle \
+  base/sub/deep/e.txt:needle > exp-noskip || framework_failure_
+check_sorted_ok exp-noskip -r --exclude-dir=skipdir needle base
+check_sorted_ok exp-noskip -r --exclude-dir skipdir needle base
+
+# (b) Invalid/malformed: missing argument -> exit 2.
+returns_ 2 grep --exclude-dir > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# (c) Boundaries and edge cases.
+# Trailing slashes are stripped.
+check_sorted_ok exp-noskip -r --exclude-dir=skipdir/ needle base
+check_sorted_ok exp-noskip -r --exclude-dir=skipdir/// needle base
+
+# Glob patterns in --exclude-dir.
+printf '%s\n' \
+  globdir/keep/x.txt:needle \
+  globdir/sub3/x.txt:needle > exp || framework_failure_
+check_sorted_ok exp -r --include='x.txt' \
+  --exclude-dir='d*' --exclude-dir='sub[12]' needle globdir
+
+# Empty --exclude-dir='' excludes no directories.
+check_sorted_ok exp-allbase -r --exclude-dir='' needle base
+check_sorted_ok exp-allbase -r --exclude-dir '' needle base
+
+# Repeated --exclude-dir patterns.
+printf '%s\n' \
+  base/a.txt:needle \
+  base/b.tmp:needle \
+  base/keepdir/k.txt:needle \
+  base/keepdir/skipdir:needle > exp || framework_failure_
+check_sorted_ok exp -r --exclude-dir=skipdir --exclude-dir=sub needle base
+
+# Command-line directory excluded by name, ./name, and trailing-slash pattern.
+for op in base ./base; do
+  returns_ 1 grep -r --exclude-dir=base needle "$op" > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+returns_ 1 grep -r --exclude-dir=base/// needle base > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Implicit '.' is NOT excluded by --exclude-dir=. (omit_dot_slash is true),
+# whereas explicit '.' IS excluded.
+printf '%s\n' k.txt:needle skipdir:needle > exp || framework_failure_
+check_in_dir_ok base/keepdir exp -r --exclude-dir=. needle
+
+out_p=$PWD/out
+err_p=$PWD/err
+(cd base/keepdir && returns_ 1 grep -r --exclude-dir=. needle . \
+  > "$out_p" 2> "$err_p") || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: --exclude-dir with -d recurse, -R, --include, --exclude,
+# and --exclude-from.
+printf '%s\n' \
+  base/keepdir/k.txt:needle \
+  base/sub/deep/e.txt:needle > exp || framework_failure_
+check_sorted_ok exp -d recurse --include='*.txt' --exclude='a.txt' \
+  --exclude-from=ex-d --exclude-dir=skipdir needle base
+
+# ---------------------------------------------------------------------------
+# Section 9: GREP_THREADS=1 vs GREP_THREADS=4 parity
+# ---------------------------------------------------------------------------
+
+# 1, 16, and 17 simple --include suffixes (fast path vs general fallback).
+check_thread_parity 0 empty -r --include='*.e01' needle sfxdir
+
+check_thread_parity 0 empty -r \
+  --include='*.e01' --include='*.e02' --include='*.e03' --include='*.e04' \
+  --include='*.e05' --include='*.e06' --include='*.e07' --include='*.e08' \
+  --include='*.e09' --include='*.e10' --include='*.e11' --include='*.e12' \
+  --include='*.e13' --include='*.e14' --include='*.e15' --include='*.e16' \
+  needle sfxdir
+
+check_thread_parity 0 empty -r \
+  --include='*.e01' --include='*.e02' --include='*.e03' --include='*.e04' \
+  --include='*.e05' --include='*.e06' --include='*.e07' --include='*.e08' \
+  --include='*.e09' --include='*.e10' --include='*.e11' --include='*.e12' \
+  --include='*.e13' --include='*.e14' --include='*.e15' --include='*.e16' \
+  --include='*.e17' \
+  needle sfxdir
+
+# Escaped literal wildcard --include (non-simple fallback).
+check_thread_parity 0 empty -r --include='a\*b' needle globdir
+
+# Combined --include, --exclude, --exclude-from, --exclude-dir.
+check_thread_parity 0 empty -r --include='*.txt' --exclude='a.txt' \
+  --exclude-from=ex-d --exclude-dir=skipdir needle base
+
+check_thread_parity 0 empty -r --exclude='*.txt' --include='a.txt' \
+  --exclude-dir=skipdir needle base
+
+check_thread_parity 0 empty -d recurse --exclude-dir=skipdir \
+  --include='*.txt' needle base
+
+check_thread_parity 1 empty -r --exclude-dir=base needle base
+check_thread_parity 1 empty -r --include='' needle base
+check_thread_parity 0 empty -r -l needle base
+check_thread_parity 0 empty -r -L needle base
+check_thread_parity 0 empty -r -c needle base
+
+# Multi-line --exclude-from file and stdin parity under -r.
+check_thread_parity 0 empty -r --exclude-from=ex-multi needle base
+
+printf '*.tmp\na.txt\n' | GREP_THREADS=1 grep -r --exclude-from=- needle base \
+  > raw1 2> err1 || fail=1
+printf '*.tmp\na.txt\n' | GREP_THREADS=4 grep -r --exclude-from=- needle base \
+  > raw4 2> err4 || fail=1
+LC_ALL=C sort raw1 > out1 || framework_failure_
+LC_ALL=C sort raw4 > out4 || framework_failure_
+compare out1 out4 || fail=1
+compare /dev/null err1 || fail=1
+compare /dev/null err4 || fail=1
+
+# Mixed stdin '-' and directory operand parity under -r.
+printf 'stdin-needle\n' | GREP_THREADS=1 grep -r needle - base/keepdir \
+  > raw1 2> err1 || fail=1
+printf 'stdin-needle\n' | GREP_THREADS=4 grep -r needle - base/keepdir \
+  > raw4 2> err4 || fail=1
+LC_ALL=C sort raw1 > out1 || framework_failure_
+LC_ALL=C sort raw4 > out4 || framework_failure_
+compare out1 out4 || fail=1
+compare /dev/null err1 || fail=1
+compare /dev/null err4 || fail=1
+
+# Symlinks, dangling symlinks, symlink loops, and --exclude-dir under -r / -R.
+check_thread_parity 0 empty -r needle symroot
+check_thread_parity 0 empty -R needle symclean
+check_thread_parity 0 empty -R --exclude-dir=link_dir needle symclean
+check_thread_parity 2 'dangling' -R needle symroot
+check_thread_parity 2 empty -R -s needle symroot
+check_thread_parity 0 'recursive directory loop' -R needle loopdir
+check_thread_parity 0 empty -R -s needle loopdir
+
+# FIFO parity under -r and -R (when mkfifo succeeded).
+if test "$have_fifo" -eq 1; then
+  check_thread_parity 0 empty -r hit fifodir
+  check_thread_parity 0 empty -R -D skip hit fifodir
+
+  for th in 1 4; do
+    (printf 'fifo-hit\n' > fifodir/p) &
+    wpid=$!
+    GREP_THREADS=$th grep -r -D read hit fifodir > "raw$th" 2> "err$th" \
+      || fail=1
+    wait "$wpid" || fail=1
+    LC_ALL=C sort "raw$th" > "out$th" || framework_failure_
+    compare /dev/null "err$th" || fail=1
+  done
+  compare out1 out4 || fail=1
+
+  for th in 1 4; do
+    (printf 'fifo-hit\n' > fifodir/p) &
+    wpid=$!
+    GREP_THREADS=$th grep -R hit fifodir > "raw$th" 2> "err$th" || fail=1
+    wait "$wpid" || fail=1
+    LC_ALL=C sort "raw$th" > "out$th" || framework_failure_
+    compare /dev/null "err$th" || fail=1
+  done
+  compare out1 out4 || fail=1
+fi
+
+Exit $fail

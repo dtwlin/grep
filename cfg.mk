@@ -21,35 +21,25 @@ ifeq ($(build_triplet), $(host_triplet))
 export PATH := $(builddir)/src$(PATH_SEPARATOR)$(PATH)
 endif
 
-# Used in maint.mk's web-manual rule
-manual_title = GNU Grep: Print lines matching a pattern
-
-# Use the direct link.  This is guaranteed to work immediately, while
-# it can take a while for the faster mirror links to become usable.
-url_dir_list = https://ftp.gnu.org/gnu/$(PACKAGE)
+# Upstream GNU grep version stays fixed at 3.12; Supercharged grep tracks
+# its own release version (e.g., v1.0) via build-aux/sc-version-gen.
+_is-dist-target =
+_is-install-target =
 
 # Tests not to run as part of "make distcheck".
 local-checks-to-skip =			\
   sc_indent				\
-  sc_texinfo_acronym			\
   sc_unportable_grep_q
-
-# Tools used to bootstrap this package, used for "announcement".
-bootstrap-tools = autoconf,automake,gnulib
-
-# Override the default Cc: used in generating an announcement.
-announcement_Cc_ = $(translation_project_), $(PACKAGE)-devel@gnu.org
 
 # The tight_scope test gets confused about inline functions.
 # like 'to_uchar'.
 _gl_TS_unmarked_extern_functions = \
-  main usage mb_clen to_uchar dfaerror dfawarn imbrlen
-
-# Write base64-encoded (not hex) checksums into the announcement.
-announce_gen_args = --cksum-checksums
-
-# Add an exemption for sc_makefile_at_at_check.
-_makefile_at_at_check_exceptions = ' && !/MAKEINFO/'
+  main usage mb_clen to_uchar dfaerror dfawarn imbrlen \
+  kwsalloc kwsincr kwswords kwsprep kwsexec kwsfree
+# Recognize the per-task _Thread_local variables declared via the
+# GREP_TASK_TLS_{SAVED,UNSAVED} X-macros in src/output.h.
+export _gl_TS_var_match = \
+  /^(?:$(_gl_TS_extern)) .*?(\w+)(\[.*?])?;/ || /^  X \([^,]+, (\w+),/
 
 # Now that we have better tests, make this the default.
 export VERBOSE = yes
@@ -73,8 +63,6 @@ export VERBOSE = yes
 # 1127556 8e
 # 1127556 9e
 export XZ_OPT = -6e
-
-old_NEWS_hash = 3713245f672c3a9d1b455d6cc410c9ec
 
 # We prefer to spell it back-reference, as POSIX does.
 sc_prohibit_backref:
@@ -103,8 +91,6 @@ sc_prohibit_echo_minus_en:
 LINE_LEN_MAX = 80
 FILTER_LONG_LINES =							\
   /^[^:]*\.diff:[^:]*:@@ / d;						\
-  \|^[^:]*TODO:| d;							\
-  \|^[^:]*doc/fdl.texi:| d;						\
   \|^[^:]*man/help2man:| d;						\
   \|^[^:]*tests/misc/sha[0-9]*sum.*\.pl[-:]| d;				\
   \|^[^:]*tests/pr/|{ \|^[^:]*tests/pr/pr-tests:| !d; };
@@ -134,19 +120,6 @@ sc_sorted_tests:
 	    '/^TESTS =(.*?)^$$/ms; ($$t = $$1) =~ s/[\\\s\n]+/\n/g;print $$t' \
 	  tests/Makefile.am | sort -c
 
-# THANKS.in is a list of name/email pairs for people who are mentioned in
-# commit logs (and generated ChangeLog), but who are not also listed as an
-# author of a commit.  Name/email pairs of commit authors are automatically
-# extracted from the repository.  As a very minor factorization, when
-# someone who was initially listed only in THANKS.in later authors a commit,
-# this rule detects that their pair may now be removed from THANKS.in.
-sc_THANKS_in_duplicates:
-	@{ git log --pretty=format:%aN | sort -u;			\
-	    cut -b-36 THANKS.in | sed '/^$$/d;s/  *$$//'; }		\
-	  | sort | uniq -d | grep .					\
-	    && { echo '$(ME): remove the above names from THANKS.in'	\
-		  1>&2; exit 1; } || :
-
 # Ensure that tests don't use `cmd ... && fail=1` as that hides crashes.
 # The "exclude" expression allows common idioms like `test ... && fail=1`
 # and the 2>... portion allows commands that redirect stderr and so probably
@@ -158,23 +131,18 @@ sc_prohibit_and_fail_1:
 	in_vc_files='^tests/'						\
 	  $(_sc_search_regexp)
 
-update-copyright-env = \
-  UPDATE_COPYRIGHT_USE_INTERVALS=1 \
-  UPDATE_COPYRIGHT_MAX_LINE_LENGTH=79
-
-include $(abs_top_srcdir)/dist-check.mk
-
 exclude_file_name_regexp--sc_bindtextdomain = \
-  ^tests/get-mb-cur-max\.c$$
+  ^(src/.*-test|tests/get-mb-cur-max)\.c$$
 
 exclude_file_name_regexp--sc_prohibit_strcmp = /colorize-.*\.c$$
 exclude_file_name_regexp--sc_prohibit_xalloc_without_use = ^src/kwset\.c$$
 exclude_file_name_regexp--sc_prohibit_tab_based_indentation = \
-  (Makefile|\.(am|mk)$$)
+  (GNUmakefile|Makefile|\.(am|mk)$$)
 
 exclude_file_name_regexp--sc_prohibit_doubled_word = ^tests/count-newline$$
 
 exclude_file_name_regexp--sc_long_lines = ^tests/.*$$
+
 
 # If a test uses timeout, it must also use require_timeout_.
 # Grandfather-exempt the fedora test, since it ensures timeout works

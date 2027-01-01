@@ -1,4 +1,5 @@
   Copyright (C) 1992, 1997-2002, 2004-2026 Free Software Foundation, Inc.
+  Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
   Copying and distribution of this file, with or without modification,
   are permitted in any medium without royalty provided the copyright
@@ -48,8 +49,10 @@ fixes, particularly to multi-byte matchers.
 Paul Eggert contributed support for recursive grep, as well as several
 performance improvements such as searching file holes efficiently.
 
-Many other folks contributed.  See THANKS; if someone is omitted
-please file a bug report.
+David Lin <dtwlin@gmail.com> created the Supercharged grep fork,
+adding multi-threaded execution, parallel directory traversal and
+file chunking, SIMD-accelerated search kernels, and the dense
+Aho-Corasick automaton.
 
 Alain Magloire maintained GNU grep until version 2.5e.
 

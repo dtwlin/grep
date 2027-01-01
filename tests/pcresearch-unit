@@ -1,0 +1,31 @@
+#! /bin/sh
+# Run unit tests for src/pcresearch.c in C and UTF-8 locales.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+prog="$abs_top_builddir/src/pcresearch-unit-test"
+if test "$PCRE_WORKS" != 1; then
+  skip_ "PCRE support not enabled"
+fi
+if test ! -x "$prog"; then
+  ${MAKE:-make} -C "$abs_top_builddir/src" pcresearch-unit-test >&2 \
+    || framework_failure_
+fi
+
+fail=0
+
+LC_ALL=C "$prog" || fail=1
+
+"$prog" --utf8
+rc=$?
+if test $rc -ne 0 && test $rc -ne 77; then
+  fail=1
+fi
+
+Exit $fail

@@ -1,0 +1,109 @@
+#! /bin/sh
+# Test GREP_THREADS environment variable and resource limit bounds, and
+# that threads have as much stack as serial grep usually has.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+mkdir -p env_tree/dir1 env_tree/dir2 || framework_failure_
+
+for i in $(seq 1 30); do
+  printf "env_record_%03d DATA_TARGET id=%d\n" "$i" "$i" > "env_tree/dir1/f$i.txt" || framework_failure_
+  printf "env_record_%03d DATA_TARGET id=%d\n" "$i" "$i" > "env_tree/dir2/g$i.txt" || framework_failure_
+done
+
+# Baseline expected output
+GREP_THREADS=1 grep -r 'DATA_TARGET' env_tree > exp_all || fail=1
+
+# 0. Verify --version identifies Supercharged grep version and reflects GREP_THREADS
+grep --version | grep -Eq '^Supercharged grep v([0-9]+\.[0-9]+(\.[0-9]+)*(-[0-9]+-g[0-9a-f]+)?|[0-9]{4}\.[0-9]{2}\.[0-9]{2}\+g[0-9a-f]+)(-dirty)? \(up to [0-9]+ threads?, (AVX2|SWAR)\)' || fail=1
+GREP_THREADS=1 grep --version | grep -q '^Supercharged grep v[^ ]* (up to 1 thread, \(AVX2\|SWAR\))' || fail=1
+GREP_THREADS=8 grep --version | grep -q '^Supercharged grep v[^ ]* (up to 8 threads, \(AVX2\|SWAR\))' || fail=1
+
+# 1. Invalid or boundary GREP_THREADS values
+# Non-numeric should default gracefully
+GREP_THREADS=invalid_str grep -r 'DATA_TARGET' env_tree > out_inv || fail=1
+compare exp_all out_inv || fail=1
+
+# Zero should default gracefully
+GREP_THREADS=0 grep -r 'DATA_TARGET' env_tree > out_zero || fail=1
+compare exp_all out_zero || fail=1
+
+# Negative should default gracefully
+GREP_THREADS=-10 grep -r 'DATA_TARGET' env_tree > out_neg || fail=1
+compare exp_all out_neg || fail=1
+
+# Large thread count should clamp to maximum
+GREP_THREADS=99999 grep -r 'DATA_TARGET' env_tree > out_large || fail=1
+compare exp_all out_large || fail=1
+
+# 2. Low file descriptor limits (RLIMIT_NOFILE)
+# Subshell with ulimit -n 48 should complete without 'Too many open files'
+if test -z "$ASAN_OPTIONS" && test -z "$TSAN_OPTIONS" \
+   && (ulimit -n 48) 2>/dev/null; then
+  $PERL -MPOSIX -e 'POSIX::close($_) for 3..1024; exec @ARGV or die $!' \
+    sh -c 'ulimit -n 48 2>/dev/null || exit 0; exec "$@"' sh \
+    grep -r 'DATA_TARGET' env_tree > out_nofile || fail=1
+  compare exp_all out_nofile || fail=1
+fi
+
+# 3. Low address space limits (RLIMIT_AS)
+# Skip if running under AddressSanitizer or ThreadSanitizer where virtual address
+# space is required for shadow memory.
+if (ulimit -v 524288 2>/dev/null && grep --version >/dev/null 2>&1); then
+  # Subshell with ulimit -v 524288 (512 MiB virtual address space)
+  (
+    ulimit -v 524288 2>/dev/null || exit 0
+    grep -r 'DATA_TARGET' env_tree > out_as_512 || exit 1
+    compare exp_all out_as_512 || exit 1
+  ) || fail=1
+
+  # Subshell with ulimit -v 262144 (256 MiB virtual address space)
+  (
+    ulimit -v 262144 2>/dev/null || exit 0
+    grep -r 'DATA_TARGET' env_tree > out_as_256 || exit 1
+    compare exp_all out_as_256 || exit 1
+  ) || fail=1
+fi
+
+# A file that is large enough for threads.
+$PERL -e 'print "=" x 3000, "\n", ("ab" x 31 . "c\n") x 35000' > large \
+  || framework_failure_
+
+# 4. Low data limit (RLIMIT_DATA)
+# Threads might get by with it once in a while, so check that there are none.
+shrunk=$abs_top_builddir/src/grep-shrunk
+if (ulimit -d 40000 && "$shrunk" --version) >/dev/null 2>&1; then
+  echo 35000 > exp_data || framework_failure_
+  printf 'serial\tlarge\n' > exp_route || framework_failure_
+  (ulimit -d 40000 &&
+   GREP_THREADS=32 GREP_ROUTE_LOG=$PWD/out_route "$shrunk" -c ab large \
+     > out_data 2>&1) || fail=1
+  compare exp_data out_data || fail=1
+  compare exp_route out_route || fail=1
+fi
+
+# 5. Deep recursion in worker threads
+# Matching this back-reference recurses for each character of the first
+# line, and compiling the nested pattern for each parenthesis.
+nested=$($PERL -e 'print "(" x 2000, "[[:digit:]]x?=", ")" x 2000') \
+  || framework_failure_
+for pattern in '^(.)\1+$' "$nested"; do
+  GREP_THREADS=1 grep -nE "$pattern" large > exp_deep 2> exp_err
+  exp_st=$?
+  # Serial grep itself might need too much stack in some builds.
+  test $exp_st -le 1 || continue
+  GREP_THREADS=8 grep -nE "$pattern" large > out_deep 2> out_err
+  test $? = $exp_st || fail=1
+  compare exp_deep out_deep || fail=1
+  compare exp_err out_err || fail=1
+done
+
+Exit $fail

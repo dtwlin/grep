@@ -2,6 +2,7 @@ dnl
 dnl autoconf input file for GNU grep
 dnl
 dnl Copyright (C) 1997-2006, 2009-2026 Free Software Foundation, Inc.
+dnl Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 dnl
 dnl This file is part of GNU grep.
 dnl
@@ -19,8 +20,8 @@ dnl You should have received a copy of the GNU General Public License
 dnl along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 AC_INIT([GNU grep],
-        m4_esyscmd([build-aux/git-version-gen .tarball-version]),
-        [bug-grep@gnu.org])
+        [3.12],
+        [dtwlin@gmail.com])
 
 AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_SRCDIR([src/grep.c])
@@ -41,7 +42,7 @@ dnl Checks for programs.
 AC_CANONICAL_HOST
 AC_PROG_AWK
 AC_PROG_INSTALL
-AC_PROG_CC
+AC_PROG_CC([clang gcc cc])
 gl_EARLY
 AC_PROG_RANLIB
 PKG_PROG_PKG_CONFIG([0.9.0], [PKG_CONFIG=false])
@@ -51,6 +52,28 @@ PKG_PROG_PKG_CONFIG([0.9.0], [PKG_CONFIG=false])
 # as working around it would merely slow grep down.
 gl_cv_func_mbrtowc_empty_input='assume yes'
 gl_cv_func_mbrlen_empty_input='assume yes'
+
+# Reject system regex if it misses the empty match in tests/triple-backref.
+# glibc 2.44 passes gnulib's m4/regex.m4 probes (e.g. "^(.?)(.?).?\\2\\1"
+# matches "a" via the middle ".?"), yet still fails "(.?)(.?)(.?)\\3\\2\\1"
+# on "a" when subexpression registers are requested.  Setting the cache var
+# before gl_INIT makes gl_REGEX select the included lib/regex.c.
+if test -z "$with_included_regex" \
+   && test -z "$gl_cv_func_re_compile_pattern_working"; then
+  AC_RUN_IFELSE(
+    [AC_LANG_PROGRAM(
+      [[#include <regex.h>]],
+      [[regex_t re;
+        regmatch_t pm[4];
+        if (regcomp (&re, "(.?)(.?)(.?)\\\\3\\\\2\\\\1", REG_EXTENDED) != 0)
+          return 1;
+        int rc = regexec (&re, "a", 4, pm, 0);
+        regfree (&re);
+        return rc != 0;]])],
+    [],
+    [gl_cv_func_re_compile_pattern_working=no],
+    [:])
+fi
 
 dnl Checks for typedefs, structures, and compiler characteristics.
 gl_INIT
@@ -100,7 +123,7 @@ AC_DEFUN([gl_GCC_VERSION_IFELSE],
 
 AC_ARG_ENABLE([gcc-warnings],
   [AS_HELP_STRING([--enable-gcc-warnings@<:@=TYPE@:>@],
-    [control generation of GCC warnings.  The TYPE 'no' disables
+    [control generation of GCC and Clang warnings.  The TYPE 'no' disables
      warnings (default for non-developer builds); 'yes' generates
      cheap warnings if available (default for developer builds);
      'expensive' in addition generates expensive-to-compute warnings
@@ -111,15 +134,26 @@ AC_ARG_ENABLE([gcc-warnings],
    esac
    gl_gcc_warnings=$enableval],
   [
-   # GCC provides fine-grained control over diagnostics which
-   # is used in gnulib for example to suppress warnings from
-   # certain sections of code.  So if this is available and
-   # we're running from a git repo, then auto enable the warnings.
+   # GCC 4.6+ and Clang 10+ (Apple Clang 12+) provide fine-grained
+   # diagnostic pragmas and fallthrough attributes.  Auto-enable
+   # warnings when building from a git checkout.  Clang reports
+   # __GNUC__ 4.2, so test it explicitly alongside GCC.
    gl_gcc_warnings=no
-   gl_GCC_VERSION_IFELSE([4], [6],
-                         [test -d "$srcdir"/.git \
-                          && ! test -f "$srcdir"/.tarball-version \
-                          && gl_gcc_warnings=yes])]
+   if test -d "$srcdir"/.git && ! test -f "$srcdir"/.tarball-version; then
+     gl_GCC_VERSION_IFELSE([4], [6], [gl_gcc_warnings=yes],
+       [AC_PREPROC_IFELSE(
+          [AC_LANG_PROGRAM([[
+#if (defined __clang__                                             \
+     && (defined __apple_build_version__                           \
+         ? 12000000 <= __apple_build_version__                     \
+         : 10 <= __clang_major__))
+/* ok */
+#else
+# error "clang is older than 10 (or Apple clang older than 12)"
+#endif
+          ]])],
+          [gl_gcc_warnings=yes])])
+   fi]
 )
 
 if test $gl_gcc_warnings != no; then
@@ -138,10 +172,61 @@ if test $gl_gcc_warnings != no; then
   nw="$nw -Winline"                 # suppress warnings from streq.h's streq5
   nw="$nw -Wsystem-headers"         # Don't let system headers trigger warnings
   nw="$nw -Wstack-protector"        # generates false alarms for useful code
+  nw="$nw -Wunused-macros"          # probed below without confdefs -Werror
 
   gl_MANYWARN_ALL_GCC([ws])
   gl_MANYWARN_COMPLEMENT([ws], [$ws], [$nw])
   for w in $ws; do
+    gl_WARN_ADD([$w])
+  done
+
+  # m4/warnings.m4 probes AC_LANG_PROGRAM with bare -Werror, so Clang
+  # rejects -Wunused-macros on unused HAVE_* macros in confdefs.h.
+  gl_saved_uw=$gl_unknown_warnings_are_errors
+  case $gl_saved_uw in
+    *-Wunknown-warning-option*)
+      gl_unknown_warnings_are_errors='-Werror=unknown-warning-option' ;;
+  esac
+  gl_WARN_ADD([-Wunused-macros])
+  gl_unknown_warnings_are_errors=$gl_saved_uw
+
+  # gl_MANYWARN_ALL_GCC probes several options only in GCC-suffixed form
+  # (=N or =strict) or bare -fstrict-flex-arrays, which Clang rejects.
+  # Add the Clang forms only when the stricter GCC form was not accepted.
+  case " $WARN_CFLAGS " in
+    *" -Wimplicit-fallthrough="*) ;;
+    *) gl_WARN_ADD([-Wimplicit-fallthrough]) ;;
+  esac
+  case " $WARN_CFLAGS " in
+    *" -Wcast-align="*) ;;
+    *) gl_WARN_ADD([-Wcast-align]) ;;
+  esac
+  case " $WARN_CFLAGS " in
+    *" -Wunused-const-variable="*) ;;
+    *) gl_WARN_ADD([-Wunused-const-variable]) ;;
+  esac
+  case " $WARN_CFLAGS " in
+    *" -fstrict-flex-arrays"*) ;;
+    *) gl_WARN_ADD([-fstrict-flex-arrays=3]) ;;
+  esac
+
+  # Additional high-signal Clang diagnostics not in gl_MANYWARN_ALL_GCC
+  # (rejected cleanly on GCC by gl_WARN_ADD).
+  for w in \
+    -Warray-bounds-pointer-arithmetic \
+    -Wassign-enum \
+    -Wbitfield-enum-conversion \
+    -Wduplicate-enum \
+    -Wformat-type-confusion \
+    -Wloop-analysis \
+    -Wnon-literal-null-conversion \
+    -Wnull-pointer-arithmetic \
+    -Wnull-pointer-subtraction \
+    -Wshift-sign-overflow \
+    -Wstring-conversion \
+    -Wunreachable-code-break \
+    -Wunreachable-code-return
+  do
     gl_WARN_ADD([$w])
   done
   gl_WARN_ADD([-Wtrailing-whitespace]) # This project's coding style
@@ -173,6 +258,7 @@ if test $gl_gcc_warnings != no; then
   # Remove the following and save the result in GNULIB_WARN_CFLAGS.
   nw=
   nw="$nw -Wunused-macros"
+  nw="$nw -Wstring-conversion"      # lib/dfa.c uses assert (!"...")
   gl_WARN_ADD([-Wno-format-nonliteral])
   gl_MANYWARN_COMPLEMENT([GNULIB_WARN_CFLAGS], [$WARN_CFLAGS], [$nw])
   AC_SUBST([GNULIB_WARN_CFLAGS])
@@ -191,6 +277,7 @@ if test $gl_gcc_warnings != no; then
   nw="$nw -Wsuggest-attribute=const"
   nw="$nw -Wsuggest-attribute=format"
   nw="$nw -Wsuggest-attribute=pure"
+  nw="$nw -Wunreachable-code-return" # test-xalloc-die.c after xalloc_die
 
   # Disable to avoid warnings in e.g., test-intprops.c and test-limits-h.c
   # due to overlong expansions like this:
@@ -204,13 +291,27 @@ if test $gl_gcc_warnings != no; then
   AC_SUBST([GNULIB_TEST_WARN_CFLAGS])
 fi
 
-# By default, argmatch should fail calling usage (EXIT_FAILURE).
-AC_DEFINE([ARGMATCH_DIE], [usage (EXIT_FAILURE)],
+# By default, argmatch should fail calling usage (2) (EXIT_TROUBLE).
+AC_DEFINE([ARGMATCH_DIE], [usage (2)],
           [Define to the function xargmatch calls on failures.])
 AC_DEFINE([ARGMATCH_DIE_DECL], [void usage (int _e)],
           [Define to the declaration of the xargmatch failure function.])
 
-AC_CHECK_FUNCS_ONCE([setlocale])
+AC_CHECK_FUNCS_ONCE([setlocale memrchr])
+
+dnl src/lookahead.c needs reads that fail rather than wait for the disk.
+AC_CACHE_CHECK([for preadv2 with RWF_NOWAIT],
+  [grep_cv_func_preadv2_nowait],
+  [AC_LINK_IFELSE(
+     [AC_LANG_PROGRAM([[#include <sys/uio.h>]],
+        [[struct iovec iov = { 0 };
+          return preadv2 (0, &iov, 1, 0, RWF_NOWAIT) < 0;]])],
+     [grep_cv_func_preadv2_nowait=yes],
+     [grep_cv_func_preadv2_nowait=no])])
+if test "$grep_cv_func_preadv2_nowait" = yes; then
+  AC_DEFINE([HAVE_PREADV2_NOWAIT], [1],
+            [Define to 1 if preadv2 and RWF_NOWAIT exist.])
+fi
 
 dnl I18N feature
 AM_GNU_GETTEXT_VERSION([0.18.2])
@@ -229,6 +330,19 @@ fi
 
 gl_FUNC_PCRE
 AM_CONDITIONAL([USE_PCRE], [test $use_pcre = yes])
+
+dnl Skip thread-pool teardown at exit only in uninstrumented release builds.
+case " $CFLAGS $LDFLAGS " in
+  *--coverage*|*-fprofile-arcs*|*-ftest-coverage*|\
+  *-fprofile-generate*|*-fcs-profile-generate*|\
+  *-fprofile-instr-generate*|*-fcoverage-mapping*|\
+  *-fsanitize=*|*-pg*)
+    ;;
+  *)
+    AC_DEFINE([GREP_ALLOW_FAST_EXIT], [1],
+              [Define to 1 to skip thread-pool join and free at exit.])
+    ;;
+esac
 
 case $host_os in
   mingw*) suffix=w32 ;;

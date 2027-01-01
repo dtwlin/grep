@@ -1,0 +1,1065 @@
+#! /bin/sh
+# Test context (-A/-B/-C/-0..-9), group separators, and color CLI options.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+esc=$(printf '\033')
+
+# Helper: expect exit 2, empty stdout, non-empty stderr (with optional needle).
+check_err2()
+{
+  needle=$1
+  shift
+  returns_ 2 grep "$@" >out 2>err || fail=1
+  compare /dev/null out || fail=1
+  if test ! -s err; then
+    warn_ "expected stderr for: grep $*"
+    fail=1
+  elif test -n "$needle" && ! grep -F -- "$needle" err >/dev/null; then
+    warn_ "missing '$needle' in stderr for: grep $*"
+    cat err >&2
+    fail=1
+  fi
+}
+
+# Helper: expect exit 0, exact stdout match against exp, empty stderr.
+check_ok()
+{
+  grep "$@" >out 2>err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+}
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+printf '%s\n' \
+  L01 L02 'L03 HIT' L04 L05 L06 L07 'L08 HIT' L09 L10 \
+  >lines10 || framework_failure_
+
+printf '%s\n' \
+  S01 S02 'S03 HIT' S04 S05 S06 S07 S08 S09 'S10 HIT' S11 S12 \
+  >sep12 || framework_failure_
+
+: >lines25 || framework_failure_
+i=1
+while test "$i" -le 25; do
+  if test "$i" -eq 13; then
+    printf 'L%02d HIT\n' "$i" >>lines25
+  else
+    printf 'L%02d\n' "$i" >>lines25
+  fi
+  i=$((i + 1))
+done
+
+printf '%s\n' HIT1 mid2 mid3 mid4 HIT5 >edge_hits || framework_failure_
+
+printf '%s\n' \
+  g1 'g2 HIT' 'g3 HIT' g4 g5 'g6 HIT' g7 g8 g9 'g10 HIT' \
+  >groups || framework_failure_
+
+printf '%s\n' f1a 'f1b HIT' f1c f1d 'f1e HIT' f1f >f1 || framework_failure_
+printf '%s\n' f2a f2b 'f2c HIT' f2d >f2 || framework_failure_
+printf '%s\n' f3a 'f3b HIT' f3c f3d f3e 'f3f HIT' >f3 || framework_failure_
+
+printf 'alpha\nbeta' >nonl || framework_failure_
+printf 'a\nxHITy\nb\n' >colin || framework_failure_
+printf 'always\nother\n' >colfile || framework_failure_
+printf 'always here\n' >patfile || framework_failure_
+printf 'HIT one HIT two HIT\n' >multihit || framework_failure_
+printf 'pre Hit mid hIt end\n' >casehit || framework_failure_
+printf 'foo\0bar\0' >nuldata || framework_failure_
+: >empty || framework_failure_
+
+# ===========================================================================
+# 1. -A / --after-context (required_argument)
+# ===========================================================================
+
+# (a) Normal valid usage: all 4 argument forms.
+printf '%s\n' 'L03 HIT' L04 -- 'L08 HIT' L09 >exp || framework_failure_
+check_ok -A1 HIT lines10
+check_ok -A 1 HIT lines10
+check_ok --after-context=1 HIT lines10
+check_ok --after-context 1 HIT lines10
+
+# (b) Missing required argument and invalid values.
+check_err2 '' -A
+check_err2 '' --after-context
+for bad in -1 abc '' 1x 1.5 -99999999999999999999999999; do
+  check_err2 'invalid context length argument' -A "$bad" HIT lines10
+  check_err2 'invalid context length argument' \
+    "--after-context=$bad" HIT lines10
+done
+
+# (c) Domain boundaries: 0, +1, -0, > file lines, overflow, last line,
+#     empty file, no trailing EOL, overlapping/touching groups, repeated.
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -A 0 HIT lines10
+check_ok --after-context=0 HIT lines10
+check_ok -A -0 HIT lines10
+check_ok --after-context=-0 HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 -- 'L08 HIT' L09 >exp || framework_failure_
+check_ok -A +1 HIT lines10
+check_ok --after-context=+1 HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 L05 L06 L07 'L08 HIT' L09 L10 \
+  >exp || framework_failure_
+check_ok -A 50 HIT lines10
+check_ok -A 99999999999999999999999999 HIT lines10
+check_ok --after-context=99999999999999999999999999 HIT lines10
+
+returns_ 1 grep -A 99999999999999999999999999 NOMATCH lines10 >out 2>err \
+  || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' HIT5 >exp || framework_failure_
+check_ok -A 3 HIT5 edge_hits
+
+returns_ 1 grep -A 2 HIT empty >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' alpha beta >exp || framework_failure_
+check_ok -A 1 alpha nonl
+
+# Overlapping (g2, g3), touching (g3+2=g5, g6 starts next), separated (g10).
+printf '%s\n' 'g2 HIT' 'g3 HIT' g4 g5 'g6 HIT' g7 g8 -- 'g10 HIT' \
+  >exp || framework_failure_
+check_ok -A 2 HIT groups
+
+# Repeated -A: last wins.
+printf '%s\n' 'L03 HIT' L04 L05 -- 'L08 HIT' L09 L10 \
+  >exp || framework_failure_
+check_ok -A 1 -A 2 HIT lines10
+
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -A 2 -A 0 HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 -- 'L08 HIT' L09 >exp || framework_failure_
+check_ok --after-context=2 -A 1 HIT lines10
+
+# (d) Interactions: overrides -C/-NUM in either order; combines with
+#     -B, -n, -b, -H, -m, -v, group-separator, --color.
+printf '%s\n' L01 L02 'L03 HIT' L04 L05 L06 L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 3 -A 1 HIT lines10
+check_ok -A 1 -C 3 HIT lines10
+check_ok -3 -A 1 HIT lines10
+check_ok -A 1 -3 HIT lines10
+
+printf '%s\n' L01 L02 'L03 HIT' L04 -- L06 L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -A 1 -B 2 HIT lines10
+
+printf '%s\n' 'lines10:3:8:L03 HIT' 'lines10-4-16-L04' -- \
+  'lines10:8:32:L08 HIT' 'lines10-9-40-L09' >exp || framework_failure_
+check_ok -A 1 -H -n -b HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 >exp || framework_failure_
+check_ok -A 1 -m 1 HIT lines10
+
+printf '%s\n' mid2 mid3 mid4 HIT5 >exp || framework_failure_
+check_ok -A 1 -v HIT edge_hits
+
+printf '%s\n' 'L03 HIT' L04 === 'L08 HIT' L09 >exp || framework_failure_
+check_ok -A 1 --group-separator='===' HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 'L08 HIT' L09 >exp || framework_failure_
+check_ok -A 1 --no-group-separator HIT lines10
+
+s_ms="${esc}[01;31m${esc}[K"
+s_se="${esc}[36m${esc}[K"
+s_end="${esc}[m${esc}[K"
+
+printf '%s\n' \
+  "L03 ${s_ms}HIT${s_end}" L04 "${s_se}--${s_end}" \
+  "L08 ${s_ms}HIT${s_end}" L09 >exp || framework_failure_
+check_ok -A 1 --color=always HIT lines10
+
+# ===========================================================================
+# 2. -B / --before-context (required_argument)
+# ===========================================================================
+
+# (a) Normal valid usage: all 4 argument forms.
+printf '%s\n' L02 'L03 HIT' -- L07 'L08 HIT' >exp || framework_failure_
+check_ok -B1 HIT lines10
+check_ok -B 1 HIT lines10
+check_ok --before-context=1 HIT lines10
+check_ok --before-context 1 HIT lines10
+
+# (b) Missing required argument and invalid values.
+check_err2 '' -B
+check_err2 '' --before-context
+for bad in -1 abc '' 1x 1.5 -99999999999999999999999999; do
+  check_err2 'invalid context length argument' -B "$bad" HIT lines10
+  check_err2 'invalid context length argument' \
+    "--before-context=$bad" HIT lines10
+done
+
+# (c) Domain boundaries: 0, +1, -0, > file lines (50), INTMAX_MAX overflow
+#     on matching & non-matching input, first line, empty, groups, repeated.
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -B 0 HIT lines10
+check_ok --before-context=0 HIT lines10
+check_ok -B -0 HIT lines10
+check_ok --before-context=-0 HIT lines10
+
+printf '%s\n' L02 'L03 HIT' -- L07 'L08 HIT' >exp || framework_failure_
+check_ok -B +1 HIT lines10
+check_ok --before-context=+1 HIT lines10
+
+printf '%s\n' L01 L02 'L03 HIT' L04 L05 L06 L07 'L08 HIT' \
+  >exp || framework_failure_
+check_ok -B 50 HIT lines10
+
+# Overflow clamped to INTMAX_MAX: must finish immediately on matching input too.
+check_ok -B 99999999999999999999999999 HIT lines10
+check_ok --before-context=99999999999999999999999999 HIT lines10
+returns_ 1 grep -B 99999999999999999999999999 NOMATCH lines10 >out 2>err \
+  || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+returns_ 1 grep --before-context=99999999999999999999999999 NOMATCH lines10 \
+  >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' HIT1 >exp || framework_failure_
+check_ok -B 3 HIT1 edge_hits
+
+returns_ 1 grep -B 2 HIT empty >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Overlapping (g2, g3), touching (g3 then g4,g5,g6), separated (g8,g9,g10).
+printf '%s\n' g1 'g2 HIT' 'g3 HIT' g4 g5 'g6 HIT' -- g8 g9 'g10 HIT' \
+  >exp || framework_failure_
+check_ok -B 2 HIT groups
+
+# Repeated -B: last wins.
+printf '%s\n' L01 L02 'L03 HIT' -- L06 L07 'L08 HIT' \
+  >exp || framework_failure_
+check_ok -B 1 -B 2 HIT lines10
+
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -B 2 -B 0 HIT lines10
+
+printf '%s\n' L02 'L03 HIT' -- L07 'L08 HIT' >exp || framework_failure_
+check_ok --before-context=2 -B 1 HIT lines10
+
+# (d) Interactions: overrides -C/-NUM in either order; combines with
+#     -A, -n, -b, -H, -m, -v, group-separator.
+printf '%s\n' L02 'L03 HIT' L04 L05 L06 L07 'L08 HIT' L09 L10 \
+  >exp || framework_failure_
+check_ok -C 3 -B 1 HIT lines10
+check_ok -B 1 -C 3 HIT lines10
+check_ok -3 -B 1 HIT lines10
+check_ok -B 1 -3 HIT lines10
+
+printf '%s\n' 'lines10-2-4-L02' 'lines10:3:8:L03 HIT' -- \
+  'lines10-7-28-L07' 'lines10:8:32:L08 HIT' >exp || framework_failure_
+check_ok -B 1 -H -n -b HIT lines10
+
+printf '%s\n' L02 'L03 HIT' >exp || framework_failure_
+check_ok -B 1 -m 1 HIT lines10
+
+printf '%s\n' HIT1 mid2 mid3 mid4 >exp || framework_failure_
+check_ok -B 1 -v HIT edge_hits
+
+printf '%s\n' L02 'L03 HIT' === L07 'L08 HIT' >exp || framework_failure_
+check_ok -B 1 --group-separator='===' HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L07 'L08 HIT' >exp || framework_failure_
+check_ok -B 1 --no-group-separator HIT lines10
+
+printf '%s\n' \
+  L02 "L03 ${s_ms}HIT${s_end}" "${s_se}--${s_end}" \
+  L07 "L08 ${s_ms}HIT${s_end}" >exp || framework_failure_
+check_ok -B 1 --color=always HIT lines10
+
+# ===========================================================================
+# 3. -C / --context (required_argument)
+# ===========================================================================
+
+# (a) Normal valid usage: all 4 argument forms.
+printf '%s\n' L02 'L03 HIT' L04 -- L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C1 HIT lines10
+check_ok -C 1 HIT lines10
+check_ok --context=1 HIT lines10
+check_ok --context 1 HIT lines10
+
+# (b) Missing required argument and invalid values.
+check_err2 '' -C
+check_err2 '' --context
+for bad in -1 abc '' 1x 1.5 -99999999999999999999999999; do
+  check_err2 'invalid context length argument' -C "$bad" HIT lines10
+  check_err2 'invalid context length argument' "--context=$bad" HIT lines10
+done
+
+# (c) Domain boundaries: 0, +1, -0, > file lines (50), INTMAX_MAX overflow
+#     on matching & non-matching input, first/last lines, touching vs
+#     separated groups, repeated.
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -C 0 HIT lines10
+check_ok --context=0 HIT lines10
+check_ok -C -0 HIT lines10
+check_ok --context=-0 HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 -- L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C +1 HIT lines10
+check_ok --context=+1 HIT lines10
+
+cp lines10 exp || framework_failure_
+check_ok -C 50 HIT lines10
+check_ok -C 99999999999999999999999999 HIT lines10
+check_ok --context=99999999999999999999999999 HIT lines10
+
+returns_ 1 grep -C 99999999999999999999999999 NOMATCH lines10 >out 2>err \
+  || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+returns_ 1 grep --context=99999999999999999999999999 NOMATCH lines10 \
+  >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' HIT1 mid2 -- mid4 HIT5 >exp || framework_failure_
+check_ok -C 1 HIT edge_hits
+
+# Touching (g1..g4 touches g5..g7) has no separator; gap at g8 emits '--'.
+printf '%s\n' g1 'g2 HIT' 'g3 HIT' g4 g5 'g6 HIT' g7 -- g9 'g10 HIT' \
+  >exp || framework_failure_
+check_ok -C 1 HIT groups
+
+# Repeated -C: last wins (with -C 2, L01..L05 touches L06..L10, no '--').
+cp lines10 exp || framework_failure_
+check_ok -C 1 -C 2 HIT lines10
+
+printf '%s\n' S01 S02 'S03 HIT' S04 S05 -- S08 S09 'S10 HIT' S11 S12 \
+  >exp || framework_failure_
+check_ok -C 1 -C 2 HIT sep12
+
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -C 2 -C 0 HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 -- L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok --context=2 -C 1 HIT lines10
+
+# (d) Interactions: -C with -A/-B/-NUM, -n, -b, -H, -o, -v, -m.
+printf '%s\n' L01 L02 'L03 HIT' -- L06 L07 'L08 HIT' \
+  >exp || framework_failure_
+check_ok -C 2 -A 0 HIT lines10
+
+printf '%s\n' 'L03 HIT' L04 L05 -- 'L08 HIT' L09 L10 \
+  >exp || framework_failure_
+check_ok -C 2 -B 0 HIT lines10
+
+printf '%s\n' L01 L02 'L03 HIT' L04 -- L06 L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -A 1 -B 2 -C 4 HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 -- L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 2 -1 HIT lines10
+check_ok -2 -C 1 HIT lines10
+
+printf '%s\n' \
+  'lines10-2-4-L02' 'lines10:3:8:L03 HIT' 'lines10-4-16-L04' -- \
+  'lines10-7-28-L07' 'lines10:8:32:L08 HIT' 'lines10-9-40-L09' \
+  >exp || framework_failure_
+check_ok -C 1 -H -n -b HIT lines10
+
+printf '%s\n' HIT -- HIT >exp || framework_failure_
+check_ok -C 1 -o HIT lines10
+
+printf '%s\n' HIT1 mid2 mid3 mid4 HIT5 >exp || framework_failure_
+check_ok -C 1 -v HIT edge_hits
+
+printf '%s\n' L02 'L03 HIT' L04 >exp || framework_failure_
+check_ok -C 1 -m 1 HIT lines10
+
+# ===========================================================================
+# 4. Digit context options -0 .. -9 and multi-digit -NUM
+# ===========================================================================
+
+# (a) Explicitly test EVERY single digit -0 through -9 on 25-line fixture.
+check_digit()
+{
+  d=$1
+  lo=$((13 - d))
+  hi=$((13 + d))
+  exp_lines=$((2 * d + 1))
+  : >exp
+  k=$lo
+  while test "$k" -le "$hi"; do
+    if test "$k" -eq 13; then
+      printf 'L%02d HIT\n' "$k" >>exp
+    else
+      printf 'L%02d\n' "$k" >>exp
+    fi
+    k=$((k + 1))
+  done
+  grep "-$d" HIT lines25 >out 2>err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+  got_lines=$(wc -l <out)
+  if test "$got_lines" -ne "$exp_lines"; then
+    warn_ "digit -$d: expected $exp_lines lines, got $got_lines"
+    fail=1
+  fi
+}
+
+check_digit 0
+check_digit 1
+check_digit 2
+check_digit 3
+check_digit 4
+check_digit 5
+check_digit 6
+check_digit 7
+check_digit 8
+check_digit 9
+
+# Multi-digit -10 (21 lines) and -12 (25 lines).
+check_digit 10
+check_digit 12
+
+# -0 enables context separator between non-adjacent matches like -C 0.
+printf '%s\n' 'L03 HIT' -- 'L08 HIT' >exp || framework_failure_
+check_ok -0 HIT lines10
+
+# (b) Overflow and >21-digit diagnostic ("...").
+check_err2 '...' -1234567890123456789012 HIT lines10
+check_err2 'invalid context length argument' -1234567890123456789012 \
+  HIT lines10
+
+# 20-digit & 21-digit overflows clamp to INTMAX_MAX on matching & non-matching.
+cp lines10 exp || framework_failure_
+check_ok -99999999999999999999 HIT lines10
+check_ok -123456789012345678901 HIT lines10
+returns_ 1 grep -99999999999999999999 NOMATCH lines10 >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+returns_ 1 grep -123456789012345678901 NOMATCH lines10 >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# (c) Leading zeros >21 chars, bundled flags, repeated digit options.
+printf '%s\n' L11 L12 'L13 HIT' L14 L15 >exp || framework_failure_
+check_ok -0000000000000000000000002 HIT lines25
+
+printf '%s\n' 'L13 HIT' >exp || framework_failure_
+check_ok -0000000000000000000000000 HIT lines25
+
+printf '%s\n' '11-L11' '12-L12' '13:L13 HIT' '14-L14' '15-L15' \
+  >exp || framework_failure_
+check_ok -n2 HIT lines25
+check_ok -2n HIT lines25
+# -1n2: 'n' breaks the digit run so '2' overrides '1' (not 12).
+check_ok -1n2 HIT lines25
+
+printf '%s\n' 'lines25-12-L12' 'lines25:13:L13 HIT' 'lines25-14-L14' \
+  >exp || framework_failure_
+check_ok -H1n HIT lines25
+
+# Repeated digit options: last wins (not concatenated).
+printf '%s\n' L10 L11 L12 'L13 HIT' L14 L15 L16 >exp || framework_failure_
+check_ok -1 -3 HIT lines25
+
+printf '%s\n' 'L13 HIT' >exp || framework_failure_
+check_ok -3 -0 HIT lines25
+
+# (d) Interactions with -A, -B, -C, -n, group separators.
+printf '%s\n' L11 L12 'L13 HIT' >exp || framework_failure_
+check_ok -2 -A 0 HIT lines25
+check_ok -A 0 -2 HIT lines25
+
+printf '%s\n' 'L13 HIT' L14 L15 >exp || framework_failure_
+check_ok -2 -B 0 HIT lines25
+check_ok -B 0 -2 HIT lines25
+
+printf '%s\n' L12 'L13 HIT' L14 >exp || framework_failure_
+check_ok -2 -C 1 HIT lines25
+check_ok -C 2 -1 HIT lines25
+
+printf '%s\n' '2-L02' '3:L03 HIT' '4-L04' -- '7-L07' '8:L08 HIT' '9-L09' \
+  >exp || framework_failure_
+check_ok -1 -n HIT lines10
+
+printf '%s\n' S01 S02 'S03 HIT' S04 S05 === S08 S09 'S10 HIT' S11 S12 \
+  >exp || framework_failure_
+check_ok -2 --group-separator='===' HIT sep12
+
+printf '%s\n' S01 S02 'S03 HIT' S04 S05 S08 S09 'S10 HIT' S11 S12 \
+  >exp || framework_failure_
+check_ok -2 --no-group-separator HIT sep12
+
+# ===========================================================================
+# 5. --group-separator (required_argument) & --no-group-separator (no_arg)
+# ===========================================================================
+
+# (a) Normal valid usage: both = and space forms, plus --no-group-separator.
+printf '%s\n' L02 'L03 HIT' L04 SEP L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 1 --group-separator=SEP HIT lines10
+check_ok -C 1 --group-separator SEP HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 L07 'L08 HIT' L09 >exp || framework_failure_
+check_ok -C 1 --no-group-separator HIT lines10
+
+# (b) Missing required argument and unexpected =arg on no_argument option.
+check_err2 '' --group-separator
+check_err2 '' --no-group-separator=foo HIT lines10
+check_err2 '' --no-group-separator= HIT lines10
+
+# (c) Boundaries: empty "", special chars, no context active, multi-file,
+#     touching groups, repeated.
+printf '%s\n' L02 'L03 HIT' L04 '' L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 1 --group-separator= HIT lines10
+check_ok -C 1 --group-separator '' HIT lines10
+
+for sep in '===' '---' '***:::***' 'a b'; do
+  printf '%s\n' L02 'L03 HIT' L04 "$sep" L07 'L08 HIT' L09 \
+    >exp || framework_failure_
+  check_ok -C 1 "--group-separator=$sep" HIT lines10
+done
+
+# No context active: --group-separator emits no separator (single & multi).
+printf '%s\n' 'L03 HIT' 'L08 HIT' >exp || framework_failure_
+check_ok --group-separator='===' HIT lines10
+
+printf '%s\n' 'f1:f1b HIT' 'f1:f1e HIT' 'f2:f2c HIT' \
+  >exp || framework_failure_
+check_ok --group-separator='===' HIT f1 f2
+
+# Multi-file with context emits custom separator between files too.
+printf '%s\n' \
+  'f1-f1a' 'f1:f1b HIT' 'f1-f1c' 'f1-f1d' 'f1:f1e HIT' 'f1-f1f' \
+  '===' \
+  'f2-f2b' 'f2:f2c HIT' 'f2-f2d' >exp || framework_failure_
+check_ok -C 1 --group-separator='===' HIT f1 f2
+
+printf '%s\n' \
+  'f1-f1a' 'f1:f1b HIT' 'f1-f1c' 'f1-f1d' 'f1:f1e HIT' 'f1-f1f' \
+  'f2-f2b' 'f2:f2c HIT' 'f2-f2d' >exp || framework_failure_
+check_ok -C 1 --no-group-separator HIT f1 f2
+
+# Touching groups emit no separator; only separated groups emit custom sep.
+printf '%s\n' g1 'g2 HIT' 'g3 HIT' g4 g5 'g6 HIT' g7 '===' g9 'g10 HIT' \
+  >exp || framework_failure_
+check_ok -C 1 --group-separator='===' HIT groups
+
+# Repeated --group-separator / --no-group-separator: last wins.
+printf '%s\n' L02 'L03 HIT' L04 BBB L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 1 --group-separator=AAA --group-separator=BBB HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 L07 'L08 HIT' L09 >exp || framework_failure_
+check_ok -C 1 --no-group-separator --no-group-separator HIT lines10
+
+# (d) Interactions: override order, --color=always, -o -C 1.
+printf '%s\n' L02 'L03 HIT' L04 L07 'L08 HIT' L09 >exp || framework_failure_
+check_ok -C 1 --group-separator=X --no-group-separator HIT lines10
+
+printf '%s\n' L02 'L03 HIT' L04 X L07 'L08 HIT' L09 \
+  >exp || framework_failure_
+check_ok -C 1 --no-group-separator --group-separator=X HIT lines10
+
+printf '%s\n' \
+  L02 "L03 ${s_ms}HIT${s_end}" L04 \
+  "${s_se}===${s_end}" \
+  L07 "L08 ${s_ms}HIT${s_end}" L09 >exp || framework_failure_
+check_ok --color=always -C 1 --group-separator='===' HIT lines10
+
+printf '%s\n' \
+  L02 "L03 ${esc}[01;31mHIT${esc}[m" L04 \
+  "${esc}[91m===${esc}[m" \
+  L07 "L08 ${esc}[01;31mHIT${esc}[m" L09 >exp || framework_failure_
+GREP_COLORS='se=91:ne' grep --color=always -C 1 --group-separator='===' \
+  HIT lines10 >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' \
+  "L03 ${s_ms}HIT${s_end}" "${s_se}${s_end}" "L08 ${s_ms}HIT${s_end}" \
+  >exp || framework_failure_
+check_ok --color=always -C 0 --group-separator='' HIT lines10
+
+printf '%s\n' HIT HIT HIT '===' HIT >exp || framework_failure_
+check_ok -o -C 1 --group-separator='===' HIT groups
+
+printf '%s\n' HIT HIT HIT HIT >exp || framework_failure_
+check_ok -o -C 1 --no-group-separator HIT groups
+
+# ===========================================================================
+# 6. --color / --colour (optional_argument), GREP_COLORS, GREP_COLOR, TERM
+# ===========================================================================
+
+# (a) Normal valid usage: both --color and --colour, all 9 explicit aliases,
+#     case-insensitivity, and bare form (on pipe stdout).
+printf 'x%sHIT%sy\n' "$s_ms" "$s_end" >exp_col || framework_failure_
+printf 'xHITy\n' >exp_plain || framework_failure_
+
+for opt in --color --colour; do
+  for val in always yes force ALWAYS Yes FoRcE; do
+    grep "$opt=$val" HIT colin >out 2>err || fail=1
+    compare exp_col out || fail=1
+    compare /dev/null err || fail=1
+  done
+  for val in never no none NEVER No NONE auto tty if-tty AUTO TTY If-Tty; do
+    TERM=xterm grep "$opt=$val" HIT colin >out 2>err || fail=1
+    compare exp_plain out || fail=1
+    compare /dev/null err || fail=1
+  done
+  TERM=xterm grep "$opt" HIT colin >out 2>err || fail=1
+  compare exp_plain out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# (b) Space-separated arg behavior & invalid --color=arg rejection.
+# Space-separated: --color takes no space arg; 'always' is treated as PATTERN.
+printf '%s\n' always >exp || framework_failure_
+check_ok --color always colfile
+check_ok --colour always colfile
+
+printf '%s\n' 'patfile:always here' 'colfile:always' \
+  >exp || framework_failure_
+check_ok --color always patfile colfile
+
+# Invalid --color=/--colour= dies immediately with exit 2 and diagnostic.
+check_err2 'unknown --color argument' --color=bogus HIT colin
+check_err2 'unknown --color argument' --color= HIT colin
+check_err2 'unknown --color argument' --colour=bogus HIT colin
+check_err2 'unknown --color argument' --colour= HIT colin
+check_err2 'unknown --color argument' --color=always --color=bogus HIT colin
+check_err2 'unknown --color argument' --color=bogus --color=always HIT colin
+
+# (c) Repeated --color/--colour overrides, empty pattern, non-match,
+#     multi-match per line, and PTY vs pipe with TERM=xterm/dumb/unset.
+grep --color=always --color=never HIT colin >out 2>err || fail=1
+compare exp_plain out || fail=1
+compare /dev/null err || fail=1
+
+grep --color=never --color=always HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+grep --colour=always --color=none HIT colin >out 2>err || fail=1
+compare exp_plain out || fail=1
+compare /dev/null err || fail=1
+
+grep --color=no --colour=force HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+TERM=xterm grep --color=always --color=auto HIT colin >out 2>err || fail=1
+compare exp_plain out || fail=1
+compare /dev/null err || fail=1
+
+# Empty pattern with --color=always must not hang and emits plain lines.
+cp colin exp || framework_failure_
+check_ok --color=always '' colin
+
+# Non-matching input with --color=always exits 1 with empty output.
+returns_ 1 grep --color=always NOMATCH colin >out 2>err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Multiple matches on a single line.
+printf '%sHIT%s one %sHIT%s two %sHIT%s\n' \
+  "$s_ms" "$s_end" "$s_ms" "$s_end" "$s_ms" "$s_end" \
+  >exp || framework_failure_
+check_ok --color=always HIT multihit
+
+# PTY auto-color verification with TERM=xterm, empty TERM, TERM=dumb,
+# and unset TERM.
+if command -v python3 >/dev/null 2>&1; then
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PYEOF' || fail=1
+import errno, os, pty, select, subprocess, sys, termios, time
+
+def run_pty(term, args):
+    master, slave = pty.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[1] &= ~termios.OPOST
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    env = os.environ.copy()
+    if term is None:
+        env.pop("TERM", None)
+    else:
+        env["TERM"] = term
+    p = subprocess.Popen(
+        ["grep"] + args,
+        stdin=subprocess.DEVNULL,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    chunks = []
+    deadline = time.monotonic() + 10.0
+    # Keep slave open until child exits and master drains (macOS PTY safety).
+    try:
+        while True:
+            done = p.poll() is not None
+            rem = max(0.0, deadline - time.monotonic())
+            wait_sec = 0.05 if done else min(0.05, rem)
+            rlist, _, _ = select.select([master], [], [], wait_sec)
+            if rlist:
+                try:
+                    buf = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not buf:
+                    break
+                chunks.append(buf)
+                deadline = time.monotonic() + 10.0
+            elif done:
+                break
+            elif time.monotonic() >= deadline:
+                p.kill()
+                raise RuntimeError("PTY read stall")
+    finally:
+        os.close(slave)
+        os.close(master)
+    err = p.stderr.read()
+    p.stderr.close()
+    rc = p.wait()
+    return rc, b"".join(chunks), err
+
+cases = [
+    ("xterm", ["--color", "HIT", "colin"], True),
+    ("xterm", ["--colour", "HIT", "colin"], True),
+    ("xterm", ["--color=auto", "HIT", "colin"], True),
+    ("xterm", ["--color=tty", "HIT", "colin"], True),
+    ("xterm", ["--color=if-tty", "HIT", "colin"], True),
+    ("xterm", ["--colour=auto", "HIT", "colin"], True),
+    ("xterm", ["--colour=tty", "HIT", "colin"], True),
+    ("xterm", ["--colour=if-tty", "HIT", "colin"], True),
+    ("xterm", ["--color=AUTO", "HIT", "colin"], True),
+    ("xterm", ["--color=never", "HIT", "colin"], False),
+    ("xterm", ["--colour=never", "HIT", "colin"], False),
+    ("xterm", ["--color=no", "HIT", "colin"], False),
+    ("xterm", ["--color=none", "HIT", "colin"], False),
+    ("", ["--color=auto", "HIT", "colin"], True),
+    ("", ["--colour=auto", "HIT", "colin"], True),
+    ("", ["--color=never", "HIT", "colin"], False),
+    ("dumb", ["--color=auto", "HIT", "colin"], False),
+    ("dumb", ["--colour=auto", "HIT", "colin"], False),
+    ("dumb", ["--color", "HIT", "colin"], False),
+    ("dumb", ["--color=always", "HIT", "colin"], True),
+    ("dumb", ["--colour=always", "HIT", "colin"], True),
+    (None, ["--color=auto", "HIT", "colin"], False),
+    (None, ["--colour=auto", "HIT", "colin"], False),
+    (None, ["--color", "HIT", "colin"], False),
+    (None, ["--colour", "HIT", "colin"], False),
+    (None, ["--color=always", "HIT", "colin"], True),
+    (None, ["--colour=always", "HIT", "colin"], True),
+]
+
+exp_col = b"x\x1b[01;31m\x1b[KHIT\x1b[m\x1b[Ky\n"
+exp_plain = b"xHITy\n"
+
+for term, args, want_esc in cases:
+    rc, out, err = run_pty(term, args)
+    want_out = exp_col if want_esc else exp_plain
+    if rc != 0 or err != b"" or out != want_out:
+        sys.stderr.write(
+            f"FAIL PTY term={term!r} args={args!r}: "
+            f"rc={rc} out={out!r} want={want_out!r} err={err!r}\n"
+        )
+        sys.exit(1)
+PYEOF
+fi
+
+# (d) GREP_COLORS: all 11 capabilities (mt, ms, mc, sl, cx, rv, fn, ln, bn,
+#     se, ne) and deprecated GREP_COLOR.
+
+# mt sets both ms and mc.
+printf 'x%s[35mHIT%s[my\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='mt=35:ne' grep --color=always HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a\nx%s[35mHIT%s[my\nb\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='mt=35:ne' grep --color=always -C 1 -v HIT colin >out 2>err \
+  || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# mt vs ms order: mt=35:ms=31 leaves mc=35; ms=31:mt=35 overrides both to 35.
+printf 'x%s[31mHIT%s[my\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='mt=35:ms=31:ne' grep --color=always HIT colin >out 2>err \
+  || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a\nx%s[35mHIT%s[my\nb\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='mt=35:ms=31:ne' grep --color=always -C 1 -v HIT colin \
+  >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'x%s[35mHIT%s[my\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='ms=31:mt=35:ne' grep --color=always HIT colin >out 2>err \
+  || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Empty ms= disables match highlighting.
+GREP_COLORS='ms=' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_plain out || fail=1
+compare /dev/null err || fail=1
+
+# Semicolon-compound SGR codes in GREP_COLORS (ms, mc, fn, ln).
+printf 'x%s[01;32mHIT%s[my\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='ms=01;32:mc=04;36:ne' grep --color=always HIT colin \
+  >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a\nx%s[04;36mHIT%s[my\nb\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='ms=01;32:mc=04;36:ne' grep --color=always -C 1 -v HIT colin \
+  >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+p_cf="${esc}[01;35mcolin${esc}[m"
+p_cs="${esc}[36m:${esc}[m"
+p_cl="${esc}[01;32m2${esc}[m"
+printf '%s%s%s%sx%s[01;32mHIT%s[my\n' \
+  "$p_cf" "$p_cs" "$p_cl" "$p_cs" "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='fn=01;35:ln=01;32:ms=01;32:ne' \
+  grep --color=always -H -n HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# fn, ln, bn, se, ms, sl, cx, ne combined with -H -n -b -C 1.
+p_fn="${esc}[35mcolin${esc}[m"
+p_sc="${esc}[91m:${esc}[m"
+p_sd="${esc}[91m-${esc}[m"
+l1="${p_fn}${p_sd}${esc}[36m1${esc}[m${p_sd}${esc}[37m0${esc}[m${p_sd}"
+l1="${l1}${esc}[34ma${esc}[m"
+l2="${p_fn}${p_sc}${esc}[36m2${esc}[m${p_sc}${esc}[37m2${esc}[m${p_sc}"
+l2="${l2}${esc}[33mx${esc}[31mHIT${esc}[m${esc}[33my${esc}[m"
+l3="${p_fn}${p_sd}${esc}[36m3${esc}[m${p_sd}${esc}[37m8${esc}[m${p_sd}"
+l3="${l3}${esc}[34mb${esc}[m"
+printf '%s\n' "$l1" "$l2" "$l3" >exp || framework_failure_
+GREP_COLORS='fn=35:ln=36:bn=37:se=91:ms=31:mc=32:sl=33:cx=34:ne' \
+  grep --color=always -H -n -b -C 1 HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Without rv, -v -C 1 uses sl for selected lines, cx for context, mc for match.
+printf '%s\n' \
+  "${esc}[33ma${esc}[m" \
+  "${esc}[34mx${esc}[32mHIT${esc}[m${esc}[34my${esc}[m" \
+  "${esc}[33mb${esc}[m" >exp || framework_failure_
+GREP_COLORS='ms=31:mc=32:sl=33:cx=34:ne' \
+  grep --color=always -C 1 -v HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# With rv and -v -C 1, sl and cx swap (mc stays 32).
+printf '%s\n' \
+  "${esc}[34ma${esc}[m" \
+  "${esc}[33mx${esc}[32mHIT${esc}[m${esc}[33my${esc}[m" \
+  "${esc}[34mb${esc}[m" >exp || framework_failure_
+GREP_COLORS='ms=31:mc=32:sl=33:cx=34:rv:ne' \
+  grep --color=always -C 1 -v HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# With rv and NO -v, sl and cx do NOT swap.
+printf '%s\n' \
+  "${esc}[34ma${esc}[m" \
+  "${esc}[33mx${esc}[31mHIT${esc}[m${esc}[33my${esc}[m" \
+  "${esc}[34mb${esc}[m" >exp || framework_failure_
+GREP_COLORS='ms=31:mc=32:sl=33:cx=34:rv:ne' \
+  grep --color=always -C 1 HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Deprecated GREP_COLOR: warning, compound SGR, empty/invalid handling,
+# override by GREP_COLORS, empty GREP_COLORS, and --color=never suppression.
+printf 'x%s[32m%s[KHIT%s[m%s[Ky\n' "$esc" "$esc" "$esc" "$esc" \
+  >exp_g32 || framework_failure_
+GREP_COLOR='32' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g32 out || fail=1
+grep -F "GREP_COLOR='32' is deprecated" err >/dev/null || fail=1
+
+# Compound semicolon SGR in GREP_COLOR works and emits deprecation warning.
+printf 'x%s[01;32m%s[KHIT%s[m%s[Ky\n' "$esc" "$esc" "$esc" "$esc" \
+  >exp_g0132 || framework_failure_
+GREP_COLOR='01;32' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g0132 out || fail=1
+grep -F "GREP_COLOR='01;32' is deprecated" err >/dev/null || fail=1
+
+# Empty GREP_COLOR="" falls back to default 01;31 without warning.
+GREP_COLOR='' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+# Partially valid/invalid GREP_COLOR='32;bad' is ignored without warning.
+GREP_COLOR='32;bad' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+# GREP_COLORS=mt=33 overrides both ms and mc -> no deprecation warning.
+printf 'x%s[33m%s[KHIT%s[m%s[Ky\n' "$esc" "$esc" "$esc" "$esc" \
+  >exp_g33 || framework_failure_
+GREP_COLOR='32' GREP_COLORS='mt=33' \
+  grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g33 out || fail=1
+compare /dev/null err || fail=1
+
+# GREP_COLORS=ms=33:mc=34 overrides both -> no deprecation warning.
+GREP_COLOR='32' GREP_COLORS='ms=33:mc=34' \
+  grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g33 out || fail=1
+compare /dev/null err || fail=1
+
+# GREP_COLORS=ms=33 leaves mc from GREP_COLOR -> still warns.
+GREP_COLOR='32' GREP_COLORS='ms=33' \
+  grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g33 out || fail=1
+grep -F "GREP_COLOR='32' is deprecated" err >/dev/null || fail=1
+
+# Empty GREP_COLORS="" falls back to GREP_COLOR=32 and warns.
+GREP_COLOR='32' GREP_COLORS='' \
+  grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g32 out || fail=1
+grep -F "GREP_COLOR='32' is deprecated" err >/dev/null || fail=1
+
+# Non-numeric GREP_COLOR is ignored without warning.
+GREP_COLOR='abc' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+# --color=never does not warn about deprecated GREP_COLOR.
+GREP_COLOR='32' grep --color=never HIT colin >out 2>err || fail=1
+compare exp_plain out || fail=1
+compare /dev/null err || fail=1
+
+# Empty GREP_COLORS="" alone uses default colors cleanly.
+GREP_COLORS='' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_col out || fail=1
+compare /dev/null err || fail=1
+
+# Valid prefix before malformed entry, and unknown cap before valid cap.
+GREP_COLORS='ms=32:ms=bad' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g32 out || fail=1
+compare /dev/null err || fail=1
+
+GREP_COLORS='unknown=31:ms=32' grep --color=always HIT colin \
+  >out 2>err || fail=1
+compare exp_g32 out || fail=1
+compare /dev/null err || fail=1
+
+# Malformed, boolean-with-value, and boolean/unknown-only GREP_COLORS must not
+# leak under LSan and must not trigger cap->fct() on invalid syntax.
+for gc in '=31' 'ms=bad' 'ms=1=2' 'rv' 'unknown=31' ':::' \
+          'ne=0' 'ne=' 'rv=0' 'rv='; do
+  GREP_COLORS="$gc" grep --color=always HIT colin >out 2>err || fail=1
+  compare exp_col out || fail=1
+  compare /dev/null err || fail=1
+done
+
+GREP_COLORS='ms=32:ne=0' grep --color=always HIT colin >out 2>err || fail=1
+compare exp_g32 out || fail=1
+compare /dev/null err || fail=1
+
+printf '%s\n' \
+  "${esc}[33ma${esc}[m" \
+  "${esc}[34mx${esc}[32mHIT${esc}[m${esc}[34my${esc}[m" \
+  "${esc}[33mb${esc}[m" >exp || framework_failure_
+GREP_COLORS='ms=31:mc=32:sl=33:cx=34:ne:rv=0' \
+  grep --color=always -C 1 -v HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Bare 'mt' without '=' must not clobber mc with selected_match_color.
+printf 'a\nx%s[34mHIT%s[my\nb\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='mc=34:mt:ne' grep --color=always -C 1 -v HIT colin \
+  >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'x%s[01;31mHIT%s[my\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='ne' grep --color=always HIT colin >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (e) Color interactions with -o, -v, -H -n -b -C 1, -i, -z.
+printf '%sHIT%s\n%sHIT%s\n%sHIT%s\n' \
+  "$s_ms" "$s_end" "$s_ms" "$s_end" "$s_ms" "$s_end" \
+  >exp || framework_failure_
+check_ok --color=always -o HIT multihit
+
+printf '%s\n' a b >exp || framework_failure_
+check_ok --color=always -v HIT colin
+
+printf 'a\nx%sHIT%sy\nb\n' "$s_ms" "$s_end" >exp || framework_failure_
+check_ok --color=always -v -C 1 HIT colin
+
+printf '%s[32mHIT%s[m\n' "$esc" "$esc" >exp || framework_failure_
+GREP_COLORS='ms=31:mc=32:ne' grep --color=always -o -v -C 1 HIT colin \
+  >out 2>err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'pre %sHit%s mid %shIt%s end\n' "$s_ms" "$s_end" "$s_ms" "$s_end" \
+  >exp || framework_failure_
+check_ok --color=always -i hit casehit
+
+printf 'f%soo%s\0' "$s_ms" "$s_end" >exp || framework_failure_
+check_ok --color=always -z oo nuldata
+
+# ===========================================================================
+# 7. GREP_THREADS=1 vs GREP_THREADS=4 parity for context & color
+# ===========================================================================
+
+check_thread_parity()
+{
+  gc_val=$1
+  shift
+  GREP_THREADS=1 GREP_COLORS="$gc_val" grep "$@" >t1.out 2>t1.err
+  rc1=$?
+  GREP_THREADS=4 GREP_COLORS="$gc_val" grep "$@" >t4.out 2>t4.err
+  rc4=$?
+  if test "$rc1" -ne 0 || test "$rc4" -ne 0; then
+    warn_ "thread parity rc mismatch ($rc1 vs $rc4) for: $*"
+    fail=1
+  fi
+  compare t1.out t4.out || fail=1
+  compare /dev/null t1.err || fail=1
+  compare /dev/null t4.err || fail=1
+}
+
+check_thread_parity '' -C 1 HIT f1 f2 f3
+check_thread_parity '' -A 1 -B 2 HIT f1 f2 f3
+check_thread_parity '' -2 -n --group-separator='===' HIT f1 f2 f3
+check_thread_parity '' -C 1 --no-group-separator HIT f1 f2 f3
+check_thread_parity '' --color=always -H -n -b -C 1 HIT f1 f2 f3
+check_thread_parity 'ms=31:mc=32:sl=33:cx=34:fn=35:ln=36:se=91:rv:ne' \
+  --color=always -H -n -C 1 -v HIT f1 f2 f3
+check_thread_parity '' --color=always -o -C 1 --group-separator='---' \
+  HIT f1 f2 f3
+check_thread_parity '' -C 1 --group-separator='===' HIT f1 empty f2 f3
+
+Exit $fail

@@ -1,5 +1,6 @@
 /* Portability cruft.  Include after config.h and sys/types.h.
    Copyright 1996, 1998-2000, 2007, 2009-2026 Free Software Foundation, Inc.
+   Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -32,6 +33,28 @@
 #include <limits.h>
 #include <string.h>
 #include <ctype.h>
+
+#ifndef HAVE_MEMRCHR
+# define HAVE_MEMRCHR 0
+#endif
+
+#if !HAVE_MEMRCHR
+static inline void *
+rpl_memrchr (void const *s, int c_in, size_t n)
+{
+  unsigned char const *p = (unsigned char const *) s;
+  unsigned char c = (unsigned char) c_in;
+  while (n > 0)
+    {
+      --n;
+      if (p[n] == c)
+        return (void *) (p + n);
+    }
+  return NULL;
+}
+# undef memrchr
+# define memrchr rpl_memrchr
+#endif
 
 enum { EXIT_TROUBLE = 2 };
 enum { NCHAR = UCHAR_MAX + 1 };
@@ -106,10 +129,15 @@ __asan_unpoison_memory_region (void const volatile *addr, size_t size) { }
 #endif
 
 #ifndef FALLTHROUGH
-# if __GNUC__ < 7
-#  define FALLTHROUGH ((void) 0)
-# else
+# if 201710L < __STDC_VERSION__
+#  define FALLTHROUGH [[__fallthrough__]]
+# elif ((7 <= __GNUC__ && !defined __clang__) \
+        || (defined __apple_build_version__ \
+            ? 12000000 <= __apple_build_version__ \
+            : 10 <= __clang_major__))
 #  define FALLTHROUGH __attribute__ ((__fallthrough__))
+# else
+#  define FALLTHROUGH ((void) 0)
 # endif
 #endif
 

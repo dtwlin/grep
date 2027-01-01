@@ -14,7 +14,7 @@ encode AA > input
 fail=0
 
 # Before 2.15, this would infloop.
-LC_ALL=en_US.UTF-8 timeout 10 grep -aF $(encode A) input > out
+pat=$(encode A) LC_ALL=en_US.UTF-8 timeout 10 sh -c 'exec grep -aF "$pat" input' > out
 status=$?
 if test $status -eq 0; then
   compare input out
@@ -24,7 +24,7 @@ else
   test $status -eq 2
 fi || fail=1
 
-LC_ALL=en_US.UTF-8 timeout 10 grep -F $(encode A) input > out
+pat=$(encode A) LC_ALL=en_US.UTF-8 timeout 10 sh -c 'exec grep -F "$pat" input' > out
 status=$?
 if test $status -eq 0; then
   compare /dev/null out

@@ -1,0 +1,474 @@
+#! /bin/sh
+# Check the route trace of the test builds, and that each input reaches
+# the path meant for it.  A test build run with GREP_ROUTE_LOG=FILE
+# writes to FILE one line per decision about how to search an operand;
+# see GREP_TEST_ROUTE in src/grep-test-hooks.h.  Every route needs a
+# case below: the test fails if the build lists a route that no case
+# requires, so adding a route means adding a case here.  The "!ROUTE"
+# cases are routing guards: they pin paths that some options must avoid.
+#
+# The trace must not exist in the release build: src/grep must ignore
+# GREP_ROUTE_LOG and must not contain the route names.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+. "$abs_srcdir/parallel-lib.sh"
+
+pl_setup_bins
+pl_have_bin shrunk || skip_ "src/grep-shrunk is not built"
+pl_have_shrunk=yes
+PL_TIMEOUT=${PL_TIMEOUT:-30}
+
+# The release build compiles the trace away.
+env GREP_ROUTE_LOG="$PWD/rel.log" grep -c x /dev/null > /dev/null
+test -e rel.log && { echo "FAIL: src/grep wrote GREP_ROUTE_LOG" >&2; pl_fail=1; }
+test "$(env GREP_ROUTE_LOG=list grep -c x /dev/null)" = 0 \
+  || { echo "FAIL: src/grep honors GREP_ROUTE_LOG=list" >&2; pl_fail=1; }
+if LC_ALL=C grep -a -q -F chunk-nul-sequential "$abs_top_builddir/src/grep"
+then
+  echo "FAIL: src/grep contains route names" >&2
+  pl_fail=1
+fi
+
+# Inputs, sized for grep-shrunk: files of at least 128 KiB are chunked,
+# the first 96 KiB decide whether a NUL stops chunking, and a -q search
+# of a binary file uses one mmap scan from 2 MiB.
+$PERL -e '
+  sub put { my ($f, $s) = @_; open my $h, ">", $f or die "$f: $!";
+            print $h $s; close $h or die "$f: $!"; }
+  my $big = join "", map { "line $_ text\n" } 1 .. 40000;
+  put ("big.txt", $big);
+  put ("nul_early.txt", substr ($big, 0, 50000) . "x\0y\n" . $big);
+  put ("nul_late.txt", $big . "x\0y\n" . $big);
+  put ("enc.txt", substr ($big, 0, 300000) . "ctx \377 byte\nneedle\n" . $big);
+  my $bin = ("z" x 1023 . "\n") x 2100;
+  put ("bin.dat", $bin . "\0needle\n");
+  my $med_bin = ("z" x 1023 . "\n") x 160;
+  put ("s1", "small 7\n");
+  put ("s2", "small 8\n");
+  put ("ops$_", "op $_\n") for 1 .. 16;
+  mkdir "tree"; put ("tree/a", "small 7\n"); put ("tree/bin.dat", $bin . "\0needle\n");
+  mkdir "tree_med"; put ("tree_med/med.dat", $med_bin . "\0needle\n");
+  mkdir "dir1"; put ("dir1/a", "small 7\n");
+  mkdir "excluded_dir"; put ("excluded_dir/b", "small 7\n");
+  mkdir "dir2"; put ("dir2/c", "small 7\n");
+' || framework_failure_
+
+# Top-level dispatch.
+PL_ROUTE_THREADS=1
+pl_route serial - 7 s1 s2
+unset PL_ROUTE_THREADS
+pl_route serial - 7 s1
+pl_route file-queue - 7 s1 s2
+pl_route walk-files - -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 ops9 \
+  ops10 ops11 ops12 ops13 ops14 ops15 ops16
+pl_route walk-dirs - -r small tree s1
+pl_route file-chunk - 777 big.txt s1
+pl_route stdin-chunk big.txt 777
+pl_route stdin-slice "|big.txt" 777
+pl_route stdin-queue s1 7 - s2
+
+# Modes of a chunked file.
+pl_route chunk-stateless - 777 big.txt
+pl_route chunk-count - -c 777 big.txt
+pl_route chunk-count - -l 777 big.txt s1
+pl_route chunk-context - -n 777 big.txt
+pl_route chunk-context - -C1 777 big.txt
+pl_route chunk-lineno - -n text big.txt
+pl_route chunk-lineno - -v -n 777 big.txt
+pl_route chunk-quiet-probe - -q 777 big.txt
+pl_route chunk-fallback - -n 777 nul_early.txt
+pl_route chunk-nul-sequential - -n 777 nul_late.txt
+pl_route chunk-nul-research - -c 777 nul_late.txt
+pl_route quiet-mmap - -q -F needle bin.dat
+pl_route walk-bin-scan - -r -q -F needle tree s1
+# Regular-file stdin with early NUL (< 96 KiB) takes stdin-chunk then
+# falls back to sequential scanning.
+pl_route stdin-chunk nul_early.txt -n 777
+pl_route chunk-fallback nul_early.txt -n 777
+# Binary file in [FAST_BIN_MMAP_MIN, WALK_BIN_SCAN_MIN) inside a walk
+# takes walk-dirs + quiet-mmap, not walk-bin-scan.
+pl_route quiet-mmap - -r -q -F needle tree_med
+pl_route '!walk-bin-scan' - -r -q -F needle tree_med
+# Adjacent dirs coalesce into one walk-dirs; an excluded dir between
+# them splits into two walk-dirs generations.
+pl_route walk-dirs:1 - -r small dir1 dir2
+pl_route walk-dirs:2 - -r --exclude-dir=excluded_dir small dir1 excluded_dir dir2
+# Threads look ahead for the first match, on systems where they can.
+if env GREP_ROUTE_LOG=list pl_bin/shrunk/grep | grep '^lookahead$' \
+     > /dev/null; then
+  PL_ENV=GREP_LOOK_CACHED=999999999
+  pl_route lookahead - -m1 nosuch big.txt
+  PL_ENV=
+fi
+exempt=
+path_prepend_ .
+utf8_loc=
+for loc in "${LOCALE_FR_UTF8-}" en_US.UTF-8 C.UTF-8; do
+  test -n "$loc" && test "$loc" != none || continue
+  case $(get-mb-cur-max "$loc" 2>/dev/null) in
+    [3456]) utf8_loc=$loc; break;;
+  esac
+done
+if test -n "$utf8_loc"; then
+  PL_ENV="LC_ALL=$utf8_loc"
+  pl_route chunk-enc-sequential - -C1 needle enc.txt
+  PL_ENV=
+else
+  exempt=chunk-enc-sequential
+fi
+
+# Routing guards: options that a path does not support must avoid it.
+pl_route '!file-chunk' - -m1 777 big.txt s1
+pl_route '!file-chunk' - -v -C1 777 big.txt s1
+pl_route '!stdin-slice' "|big.txt" -C1 777
+pl_route '!stdin-slice' "|big.txt" -m1 777
+pl_route '!stdin-slice' "|big.txt" -q 777
+pl_route '!stdin-slice' "|big.txt" -l 777
+pl_route '!stdin-slice' "|big.txt" --line-buffered 777
+pl_route '!stdin-slice' "|big.txt" --binary-files=without-match 777
+pl_route '!stdin-chunk' big.txt -l 777
+pl_route '!stdin-chunk' big.txt -L 777
+pl_route '!stdin-chunk' big.txt -q 777
+pl_route '!stdin-chunk' big.txt -m1 777
+pl_route '!chunk-stateless' - -n 777 nul_late.txt
+pl_route '!walk-files' s1 -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 \
+  ops9 ops10 ops11 ops12 ops13 ops14 ops15 -
+pl_route '!walk-files' - -r -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 \
+  ops9 ops10 ops11 ops12 ops13 ops14 ops15 ops16
+
+# Helper: require ROUTE present (or absent if prefixed with '!') in LOG.
+check_log_route ()
+{
+  clr_spec=$1 clr_log=$2 clr_desc=$3
+  clr_name=${clr_spec#!}
+  clr_n=0
+  test -f "$clr_log" \
+    && clr_n=$(awk -F '\t' -v r="$clr_name" '$1 == r { n++ } END { print n + 0 }' \
+                 "$clr_log")
+  case $clr_spec in
+    !*)
+      if test "$clr_n" -ne 0; then
+        echo "FAIL [$clr_desc]: unexpected route $clr_name ($clr_n times)" >&2
+        pl_fail=1
+      fi;;
+    *)
+      if test "$clr_n" -eq 0; then
+        echo "FAIL [$clr_desc]: expected route $clr_name not taken" >&2
+        pl_fail=1
+      fi;;
+  esac
+}
+
+# output_is_operand -> serial (regular file operand under exact_stdout).
+pl_cases=$((pl_cases + 1))
+cp s2 out_io || framework_failure_
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep -c 7 s1 out_io \
+  >> out_io 2> oe_reg.exp.err
+echo $? > oe_reg.exp.rc
+mv out_io oe_reg.exp.out || framework_failure_
+cp s2 out_io || framework_failure_
+rm -f oe_reg.log
+env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/oe_reg.log" \
+  PATH="$(pl_bin_dir shrunk):$PATH" grep -c 7 s1 out_io \
+  >> out_io 2> oe_reg.got.err
+echo $? > oe_reg.got.rc
+mv out_io oe_reg.got.out || framework_failure_
+pl_same oe_reg.got oe_reg.exp \
+  || pl_report "output_is_operand regular" oe_reg.got oe_reg.exp -c 7 s1 out_io
+check_log_route serial oe_reg.log "output_is_operand regular"
+check_log_route '!file-queue' oe_reg.log "output_is_operand regular"
+
+# output_is_operand -> serial ("-" redirected from output file, exact_stdout).
+pl_cases=$((pl_cases + 1))
+cp big.txt out_io || framework_failure_
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep -c 7 s1 - \
+  < out_io >> out_io 2> oe_stdin.exp.err
+echo $? > oe_stdin.exp.rc
+mv out_io oe_stdin.exp.out || framework_failure_
+cp big.txt out_io || framework_failure_
+rm -f oe_stdin.log
+env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/oe_stdin.log" \
+  PATH="$(pl_bin_dir shrunk):$PATH" grep -c 7 s1 - \
+  < out_io >> out_io 2> oe_stdin.got.err
+echo $? > oe_stdin.got.rc
+mv out_io oe_stdin.got.out || framework_failure_
+pl_same oe_stdin.got oe_stdin.exp \
+  || pl_report "output_is_operand stdin" oe_stdin.got oe_stdin.exp -c 7 s1 -
+check_log_route serial oe_stdin.log "output_is_operand stdin"
+check_log_route '!stdin-chunk' oe_stdin.log "output_is_operand stdin"
+check_log_route '!stdin-queue' oe_stdin.log "output_is_operand stdin"
+
+# classify_stdin_route: !SAME_INODE fails without exact_stdout -> !stdin-chunk.
+pl_cases=$((pl_cases + 1))
+cp big.txt out_io || framework_failure_
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep 777 s1 - \
+  < out_io >> out_io 2> sameino.exp.err
+echo $? > sameino.exp.rc
+mv out_io sameino.exp.out || framework_failure_
+cp big.txt out_io || framework_failure_
+rm -f sameino.log
+env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/sameino.log" \
+  PATH="$(pl_bin_dir shrunk):$PATH" grep 777 s1 - \
+  < out_io >> out_io 2> sameino.got.err
+echo $? > sameino.got.rc
+mv out_io sameino.got.out || framework_failure_
+pl_same sameino.got sameino.exp \
+  || pl_report "stdin !SAME_INODE multi" sameino.got sameino.exp 777 s1 -
+check_log_route stdin-queue sameino.log "stdin !SAME_INODE multi"
+check_log_route '!stdin-chunk' sameino.log "stdin !SAME_INODE multi"
+
+pl_cases=$((pl_cases + 1))
+cp big.txt out_io || framework_failure_
+env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep 777 \
+  < out_io >> out_io 2> sameino1.exp.err
+echo $? > sameino1.exp.rc
+mv out_io sameino1.exp.out || framework_failure_
+cp big.txt out_io || framework_failure_
+rm -f sameino1.log
+env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/sameino1.log" \
+  PATH="$(pl_bin_dir shrunk):$PATH" grep 777 \
+  < out_io >> out_io 2> sameino1.got.err
+echo $? > sameino1.got.rc
+mv out_io sameino1.got.out || framework_failure_
+pl_same sameino1.got sameino1.exp \
+  || pl_report "stdin !SAME_INODE single" sameino1.got sameino1.exp 777
+check_log_route serial sameino1.log "stdin !SAME_INODE single"
+check_log_route '!stdin-chunk' sameino1.log "stdin !SAME_INODE single"
+
+# classify_stdin_route: pre-seeked regular-file stdin (lseek > 0) -> !stdin-chunk.
+for mode in single multi; do
+  pl_cases=$((pl_cases + 1))
+  if test "$mode" = single; then
+    set -- 777
+    want_route=serial
+  else
+    set -- 777 s1 -
+    want_route=stdin-queue
+  fi
+  $PERL -e 'open STDIN, "<", shift or die $!; seek STDIN, 10, 0 or die $!;
+            exec @ARGV or die $!' big.txt \
+    env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep "$@" \
+    > "seek_$mode.exp.out" 2> "seek_$mode.exp.err"
+  echo $? > "seek_$mode.exp.rc"
+  rm -f "seek_$mode.log"
+  $PERL -e 'open STDIN, "<", shift or die $!; seek STDIN, 10, 0 or die $!;
+            exec @ARGV or die $!' big.txt \
+    env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/seek_$mode.log" \
+    PATH="$(pl_bin_dir shrunk):$PATH" grep "$@" \
+    > "seek_$mode.got.out" 2> "seek_$mode.got.err"
+  echo $? > "seek_$mode.got.rc"
+  pl_same "seek_$mode.got" "seek_$mode.exp" \
+    || pl_report "stdin pre-seeked $mode" "seek_$mode.got" "seek_$mode.exp" "$@"
+  check_log_route "$want_route" "seek_$mode.log" "stdin pre-seeked $mode"
+  check_log_route '!stdin-chunk' "seek_$mode.log" "stdin pre-seeked $mode"
+done
+
+# classify_stdin_route: stdout == /dev/null -> !stdin-slice.
+for mode in single multi; do
+  pl_cases=$((pl_cases + 1))
+  if test "$mode" = single; then
+    set -- 777
+    want_route=serial
+  else
+    set -- 777 s1 -
+    want_route=stdin-queue
+  fi
+  pl_with_sig_dfl cat big.txt 2>/dev/null \
+    | env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep "$@" \
+        > /dev/null 2> "devnull_$mode.exp.err"
+  echo $? > "devnull_$mode.exp.rc"
+  : > "devnull_$mode.exp.out"
+  rm -f "devnull_$mode.log"
+  pl_with_sig_dfl cat big.txt 2>/dev/null \
+    | env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/devnull_$mode.log" \
+        PATH="$(pl_bin_dir shrunk):$PATH" grep "$@" \
+        > /dev/null 2> "devnull_$mode.got.err"
+  echo $? > "devnull_$mode.got.rc"
+  : > "devnull_$mode.got.out"
+  pl_same "devnull_$mode.got" "devnull_$mode.exp" \
+    || pl_report "stdin /dev/null $mode" "devnull_$mode.got" "devnull_$mode.exp" "$@"
+  check_log_route "$want_route" "devnull_$mode.log" "stdin /dev/null $mode"
+  check_log_route '!stdin-slice' "devnull_$mode.log" "stdin /dev/null $mode"
+done
+
+# classify_stdin_route: stdout is a PTY -> !stdin-slice (when python3 + pty work).
+if command -v python3 >/dev/null 2>&1; then
+  pl_cases=$((pl_cases + 1))
+  python3 - "$(pl_bin_dir rel)/grep" "$(pl_bin_dir shrunk)/grep" \
+    "$PWD/big.txt" "$PWD/s1" "$PWD/pty_single.log" "$PWD/pty_multi.log" <<'PYEOF'
+import errno, os, pty, select, subprocess, sys, termios, threading
+
+rel_bin, shrunk_bin, big_path, s1_path, log_single, log_multi = sys.argv[1:7]
+
+try:
+    m, s = pty.openpty()
+    os.close(m)
+    os.close(s)
+except OSError:
+    sys.exit(0)
+
+def run_with_pty(binary, args, extra_env):
+    m_fd, s_fd = pty.openpty()
+    attrs = termios.tcgetattr(s_fd)
+    attrs[1] &= ~termios.OPOST
+    termios.tcsetattr(s_fd, termios.TCSANOW, attrs)
+    env = os.environ.copy()
+    env.update(extra_env)
+    with open(big_path, "rb") as f:
+        data = f.read()
+    proc = subprocess.Popen(
+        [binary] + args,
+        stdin=subprocess.PIPE,
+        stdout=s_fd,
+        stderr=subprocess.PIPE,
+        env=env,
+        close_fds=True,
+    )
+    # Keep s_fd open until proc exits and m_fd drains; on macOS closing
+    # the last slave fd can flush unread PTY output before read().
+    chunks = []
+    child_done = threading.Event()
+    def drain():
+        while True:
+            done = child_done.is_set()
+            rlist, _, _ = select.select([m_fd], [], [], 0.05)
+            if rlist:
+                try:
+                    b = os.read(m_fd, 65536)
+                except OSError as e:
+                    if e.errno == errno.EIO:
+                        break
+                    raise
+                if not b:
+                    break
+                chunks.append(b)
+            elif done:
+                break
+    t = threading.Thread(target=drain)
+    t.start()
+    try:
+        proc.stdin.write(data)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    err = proc.stderr.read()
+    proc.stderr.close()
+    rc = proc.wait()
+    child_done.set()
+    t.join(15)
+    os.close(s_fd)
+    os.close(m_fd)
+    return rc, b"".join(chunks), err
+
+for args, log_path, want in [
+    (["777"], log_single, "serial"),
+    (["777", s1_path, "-"], log_multi, "stdin-queue"),
+]:
+    if os.path.exists(log_path):
+        os.unlink(log_path)
+    rc1, out1, err1 = run_with_pty(rel_bin, args, {"GREP_THREADS": "1"})
+    rc2, out2, err2 = run_with_pty(
+        shrunk_bin, args, {"GREP_THREADS": "4", "GREP_ROUTE_LOG": log_path}
+    )
+    if (rc1, out1, err1) != (rc2, out2, err2):
+        sys.stderr.write(
+            f"FAIL [stdin PTY {args}]: mismatch rc=({rc1},{rc2}) "
+            f"out=({len(out1)},{len(out2)}) err=({err1!r},{err2!r})\n"
+        )
+        sys.exit(1)
+    routes = []
+    if os.path.exists(log_path):
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            routes = [line.split("\t", 1)[0] for line in lf if line.strip()]
+    if "stdin-slice" in routes or want not in routes:
+        sys.stderr.write(
+            f"FAIL [stdin PTY {args}]: want {want} and !stdin-slice, got {routes}\n"
+        )
+        sys.exit(1)
+PYEOF
+  if test $? -ne 0; then
+    pl_fail=1
+  fi
+fi
+
+# RLIMIT_NOFILE <= 17 clamps compute_worker_threads to serial (not file-queue).
+if (pl_with_nofile 17 env GREP_THREADS=1 pl_bin/shrunk/grep --version) \
+     >/dev/null 2>&1; then
+  pl_cases=$((pl_cases + 1))
+  env GREP_THREADS=1 PATH="$(pl_bin_dir rel):$PATH" grep 7 s1 s2 \
+    > nofile17.exp.out 2> nofile17.exp.err
+  echo $? > nofile17.exp.rc
+  rm -f nofile17.log
+  pl_with_nofile 17 env GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/nofile17.log" \
+    PATH="$(pl_bin_dir shrunk):$PATH" grep 7 s1 s2 \
+    > nofile17.got.out 2> nofile17.got.err
+  echo $? > nofile17.got.rc
+  pl_same nofile17.got nofile17.exp \
+    || pl_report "RLIMIT_NOFILE=17" nofile17.got nofile17.exp 7 s1 s2
+  check_log_route serial nofile17.log "RLIMIT_NOFILE=17"
+  check_log_route '!file-queue' nofile17.log "RLIMIT_NOFILE=17"
+fi
+
+# Trace lines from worker threads.
+pl_route walk-bin-scan - -r -q -F needle tree tree
+
+# GREP_THREADS=2 on pure-walk runs spawns 1 worker + active main (2 total),
+# and must still take walk-files, walk-dirs, and walk-bin-scan.
+PL_ROUTE_THREADS=2
+pl_route walk-files - -c op ops1 ops2 ops3 ops4 ops5 ops6 ops7 ops8 ops9 \
+  ops10 ops11 ops12 ops13 ops14 ops15 ops16
+pl_route walk-dirs - -r small tree
+pl_route walk-bin-scan - -r -q -F needle tree
+unset PL_ROUTE_THREADS
+
+# Mixed directory/file and missing-directory recursive runs keep full
+# pool_target (is_pure_walk_invocation false branches).
+pl_route walk-dirs - -r op tree s1
+pl_route file-queue - -r op nonexistent_dir_xyz s1
+
+# grep-shrunk: eager_recruit for >= 64 file operands vs 16..63, and
+# WALK_QUIET_RECRUIT_NS recruitment on a non-matching recursive -q walk.
+mkdir eager64 qtree || framework_failure_
+i=0
+while test $i -lt 64; do
+  i=$((i + 1))
+  printf 'alpha %d\n' "$i" > "eager64/f$i" || framework_failure_
+done
+GREP_THREADS=1 grep -c alpha eager64/* > e64.exp || pl_fail=1
+GREP_THREADS=4 pl_bin/shrunk/grep -c alpha eager64/* > e64.got || pl_fail=1
+compare e64.exp e64.got || pl_fail=1
+GREP_THREADS=4 pl_bin/shrunk/grep -q alpha eager64/* || pl_fail=1
+i=0
+while test $i -lt 40; do
+  i=$((i + 1))
+  mkdir "qtree/d$i" || framework_failure_
+  printf 'quiet %d\n' "$i" > "qtree/d$i/f$i" || framework_failure_
+done
+returns_ 1 env GREP_THREADS=4 pl_bin/shrunk/grep -r -q NO_SUCH_TOK qtree \
+  || pl_fail=1
+
+# The log must not take over a closed standard input: grep must still
+# diagnose "-" exactly as GREP_THREADS=1 src/grep does.
+GREP_THREADS=1 grep -c 7 s1 s2 - > closed.exp 2>&1 0<&-
+echo $? >> closed.exp
+rm -f closed.log
+GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/closed.log" pl_bin/shrunk/grep \
+  -c 7 s1 s2 - > closed.out 2>&1 0<&-
+echo $? >> closed.out
+sed "s,pl_bin/shrunk/grep,grep," closed.out > closed.got || framework_failure_
+compare closed.exp closed.got || pl_fail=1
+awk -F '\t' '$1 == "stdin-queue" { f = 1 } END { exit !f }' closed.log || {
+  echo "FAIL: closed standard input not traced as stdin-queue" >&2
+  pl_fail=1
+}
+
+pl_route_coverage $exempt
+
+pl_summary
+Exit $pl_fail

@@ -1,0 +1,426 @@
+#! /bin/sh
+# Test parallel intra-file chunked mmap processing for files >= 2 MiB.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+# Generate 40,000 lines of ~64 bytes each = ~2.56 MiB (exceeding 2 MiB chunk threshold)
+awk 'BEGIN {
+  for (i = 1; i <= 40000; i++) {
+    if (i == 5000 || i == 15000 || i == 25000 || i == 35000)
+      printf "line %06d: MATCH_TARGET_SPECIAL error_code=500\n", i;
+    else if (i % 1000 == 0)
+      printf "line %06d: REGULAR_SPARSE_MARKER tag=ok\n", i;
+    else
+      printf "line %06d: standard filler text payload data block 0123456789\n", i;
+  }
+}' > in_2m || framework_failure_
+
+# 1. Exact match with line numbers (-n) and byte offsets (-b)
+GREP_THREADS=1 grep -n -b 'MATCH_TARGET_SPECIAL' in_2m > exp_nb || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -n -b 'MATCH_TARGET_SPECIAL' in_2m > "out_nb_$t" || fail=1
+  compare exp_nb "out_nb_$t" || fail=1
+done
+
+# 2. Context search (-C 2) across chunk boundaries
+GREP_THREADS=1 grep -n -C 2 'MATCH_TARGET_SPECIAL' in_2m > exp_c2 || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -n -C 2 'MATCH_TARGET_SPECIAL' in_2m > "out_c2_$t" || fail=1
+  compare exp_c2 "out_c2_$t" || fail=1
+done
+
+# 3. Only matching (-o) with regex
+GREP_THREADS=1 grep -o -E 'error_code=[0-9]+' in_2m > exp_o || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -o -E 'error_code=[0-9]+' in_2m > "out_o_$t" || fail=1
+  compare exp_o "out_o_$t" || fail=1
+done
+
+# 4. Max count (-m 2)
+GREP_THREADS=1 grep -m 2 'MATCH_TARGET_SPECIAL' in_2m > exp_m2 || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -m 2 'MATCH_TARGET_SPECIAL' in_2m > "out_m2_$t" || fail=1
+  compare exp_m2 "out_m2_$t" || fail=1
+done
+
+# 5. Invert match count (-v -c)
+GREP_THREADS=1 grep -v -c 'filler' in_2m > exp_vc || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -v -c 'filler' in_2m > "out_vc_$t" || fail=1
+  compare exp_vc "out_vc_$t" || fail=1
+done
+
+# 6. Binary file handling with late NUL byte (> 64 KiB)
+cp in_2m in_bin || framework_failure_
+# Insert NUL byte around byte 100,000
+printf '\0' | dd of=in_bin bs=1 seek=100000 c\onv=notrunc 2>/dev/null || framework_failure_
+
+GREP_THREADS=1 grep 'MATCH_TARGET_SPECIAL' in_bin > exp_bin 2>&1
+rc_exp=$?
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep 'MATCH_TARGET_SPECIAL' in_bin > "out_bin_$t" 2>&1
+  rc_cur=$?
+  test $rc_exp -eq $rc_cur || fail=1
+  compare exp_bin "out_bin_$t" || fail=1
+done
+
+# 7. File >= 2 MiB without a trailing newline
+cp in_2m in_nonl || framework_failure_
+printf "line 40001: MATCH_EOF_NONL final_record" >> in_nonl || framework_failure_
+
+for opt in "-n" "-b" "-c" "-o"; do
+  GREP_THREADS=1 grep $opt 'MATCH_EOF_NONL' in_nonl > "exp_nonl_$opt" || fail=1
+  GREP_THREADS=4 grep $opt 'MATCH_EOF_NONL' in_nonl > "out_nonl_$opt" || fail=1
+  compare "exp_nonl_$opt" "out_nonl_$opt" || fail=1
+done
+
+# 8. File >= 2.5 MiB where the final line is > 1.5 MiB long without a trailing newline
+awk 'BEGIN {
+  for (i = 1; i <= 15000; i++)
+    printf "line %06d: header segment payload\n", i;
+}' > in_huge_line || framework_failure_
+# Append 1.6 MiB continuous characters ending with match without newline
+awk 'BEGIN {
+  for (i = 1; i <= 25000; i++)
+    printf "abcdefghijklmnopqrstuvwxyz0123456789____";
+  printf "TARGET_HUGE_LINE_MATCH";
+}' >> in_huge_line || framework_failure_
+
+for opt in "-n" "-b" "-c" "-o"; do
+  GREP_THREADS=1 grep $opt 'TARGET_HUGE_LINE_MATCH' in_huge_line > "exp_huge_$opt" || fail=1
+  GREP_THREADS=4 grep $opt 'TARGET_HUGE_LINE_MATCH' in_huge_line > "out_huge_$opt" || fail=1
+  compare "exp_huge_$opt" "out_huge_$opt" || fail=1
+done
+
+# 9. safe_dfaexec regression test on >= 2 MiB file
+# EGexecute's prefer-the-DFA heuristic can set END before BEGIN when DFA lookahead
+# lands on a keyword hit across large chunked buffers.
+awk 'BEGIN {
+  for (i = 1; i <= 40000; i++) {
+    printf "void msrs_free_%05d(struct msr __percpu *msrs)\n{\n\tfree_percpu(msrs);\n}\nEXPORT_SYMBOL(msrs_free_%05d);\n", i, i;
+  }
+}' > in_dfa_2m || framework_failure_
+
+dfa_pat='EXPORT_SYMBOL(_GPL)?\([a-z_0-9]+\)'
+GREP_THREADS=1 grep -E "$dfa_pat" in_dfa_2m > exp_dfa || fail=1
+GREP_THREADS=4 grep -E "$dfa_pat" in_dfa_2m > out_dfa_4 || fail=1
+compare exp_dfa out_dfa_4 || fail=1
+
+GREP_THREADS=1 grep -c -E "$dfa_pat" in_dfa_2m > exp_dfa_c || fail=1
+GREP_THREADS=4 grep -c -E "$dfa_pat" in_dfa_2m > out_dfa_c4 || fail=1
+compare exp_dfa_c out_dfa_c4 || fail=1
+
+# make_sized FILE SIZE NL: write SIZE bytes of 100-byte lines.  The first
+# line, the last line, and every line that contains a 2 MiB boundary
+# include MATCH_ALIGN.  The file ends in a newline if and only if NL is 1.
+make_sized ()
+{
+  $PERL -e '
+    my ($file, $size, $nl) = @ARGV;
+    my $mib2 = 2 * 1024 * 1024;
+    my $out = "";
+    for (my $i = 0; length ($out) < $size; $i++) {
+      my $off = length ($out);
+      my $tag = ($i == 0 || int ($off / $mib2) != int (($off + 99) / $mib2))
+                ? "MATCH_ALIGN" : "filler";
+      $out .= sprintf ("%09d %-11s %s\n", $i, $tag, "x" x 77);
+    }
+    $out = substr ($out, 0, $size);
+    substr ($out, -1) = $nl ? "\n" : "z";
+    my $last = rindex ($out, "\n", $size - 2) + 1;
+    substr ($out, $last, 11) = "MATCH_ALIGN" if $size - $last >= 12;
+    open my $fh, ">", $file or die "$file: $!";
+    print $fh $out or die "$file: $!";
+    close $fh or die "$file: $!";
+  ' "$1" "$2" "$3" || framework_failure_
+}
+
+# 10. File sizes at page and 2 MiB boundaries, with and without a final
+#     newline.  The chunked search maps the file at a 2 MiB boundary, so
+#     the sentinel after the last byte lands either in the file's last page
+#     or in the guard page after it, and lines straddle huge page edges.
+for size in 2097151 2097152 2097153 3145728 4194304 4195160 6291455; do
+  for nl in 1 0; do
+    make_sized in_sz "$size" "$nl"
+    for opts in "" "-c" "-n" "-b" "-n -C 1" "-o" "-v -c" "-l"; do
+      GREP_THREADS=1 grep $opts MATCH_ALIGN in_sz > exp_sz || fail=1
+      for t in 3 32; do
+        GREP_THREADS=$t grep $opts MATCH_ALIGN in_sz > out_sz || fail=1
+        compare exp_sz out_sz || {
+          echo "FAIL: size=$size nl=$nl threads=$t opts='$opts'" >&2
+          fail=1
+        }
+      done
+    done
+  done
+done
+
+# 11. On Linux, the file mapping starts at a 2 MiB boundary and asks for
+#     huge pages, and anonymous guard pages that never use huge pages sit
+#     right before and after it.  grep-hooks sleeps before it queues each
+#     chunk, so its mappings can be inspected while it searches the file.
+hooks=$abs_top_builddir/src/grep-hooks
+if test -r /proc/self/smaps && test -x "$hooks" \
+   && test "$(env GREP_DELAY_AT=probe "$hooks" x </dev/null)" = grep-test-hooks
+then
+  make_sized in_layout 5000000 1
+  GREP_DELAY_AT=chunk_enqueue:3000000 GREP_THREADS=4 \
+    "$hooks" -c MATCH_ALIGN in_layout > /dev/null 2>&1 &
+  pid=$!
+  layout=
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    cat /proc/$pid/smaps > layout_smaps 2>/dev/null || break
+    layout=$(awk '
+      /^[0-9a-f]+-[0-9a-f]+ / {
+        n++; split ($1, a, "-"); beg[n] = a[1]; end[n] = a[2]
+        anon[n] = (NF == 5); file[n] = ($0 ~ /\/in_layout$/); next
+      }
+      /^VmFlags:/ { flags[n] = $0 " " }
+      END {
+        for (i = 2; i < n; i++)
+          if (file[i])
+            print beg[i], end[i], end[i-1], beg[i+1], anon[i-1], anon[i+1], \
+                  (flags[i] ~ / hg /), (flags[i-1] ~ / nh /), (flags[i+1] ~ / nh /)
+      }' layout_smaps)
+    test -n "$layout" && break
+  done
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  if test -z "$layout"; then
+    echo "FAIL: the mapping of in_layout was not found" >&2
+    fail=1
+  else
+    set -- $layout
+    test $((0x$1 % 2097152)) -eq 0 || {
+      echo "FAIL: in_layout is mapped at 0x$1, not at a 2 MiB boundary" >&2
+      fail=1
+    }
+    test "$3" = "$1" && test "$5" = 1 && test "$4" = "$2" && test "$6" = 1 || {
+      echo "FAIL: no anonymous guard pages around the mapping: $layout" >&2
+      fail=1
+    }
+    if test -r /sys/kernel/mm/transparent_hugepage/enabled; then
+      test "$7$8$9" = 111 || {
+        echo "FAIL: huge page advice (file, guards) is not $layout" >&2
+        fail=1
+      }
+    fi
+  fi
+fi
+
+# 6. Parallel cached-match -n formatting (4096..262144 matches, no Pass 2).
+GREP_THREADS=1 grep -n 'filler' in_2m > exp_n_dense || fail=1
+for t in 2 4 8 16; do
+  GREP_THREADS=$t grep -n 'filler' in_2m > "out_n_dense_$t" || fail=1
+  compare exp_n_dense "out_n_dense_$t" || fail=1
+done
+if test -x "$hooks"; then
+  rm -f dense_route.log
+  GREP_THREADS=4 GREP_ROUTE_LOG="$PWD/dense_route.log" \
+    "$hooks" -n 'filler' in_2m > out_n_dense_hooks || fail=1
+  compare exp_n_dense out_n_dense_hooks || fail=1
+  awk -F '\t' '$1 == "chunk-lineno" { f = 1 } END { exit !f }' dense_route.log \
+    || { echo "FAIL: dense -n did not emit chunk-lineno" >&2; fail=1; }
+fi
+
+# 7. Single-byte -c / -v -c fast path parity (clean and with late NUL).
+for flags in "-c -F 5" "-v -c -F 5" "-a -v -c -F 5" "-I -v -c -F 5"; do
+  GREP_THREADS=1 grep $flags in_2m > exp_sb || fail=1
+  for t in 2 4 8; do
+    GREP_THREADS=$t grep $flags in_2m > out_sb || fail=1
+    compare exp_sb out_sb || fail=1
+  done
+done
+
+# 8. Serial T=1 mmap parity (early/late NUL, non-zero stdin offset, and
+#    multi-file -C1 group separator preservation).
+$PERL -e '
+  open my $f, "<", "in_2m" or die $!;
+  local $/; my $d = <$f>; close $f;
+  open my $e, ">", "ser_early_nul" or die $!;
+  binmode $e; print $e substr($d, 0, 4096) . "x\0y\n" . $d; close $e;
+  open my $l, ">", "ser_late_nul" or die $!;
+  binmode $l; print $l $d . "x\0y\nMATCH_TARGET_SPECIAL\n"; close $l;
+' || framework_failure_
+for f in in_2m ser_early_nul ser_late_nul; do
+  for flags in "-F MATCH_TARGET_SPECIAL" "-n -F MATCH_TARGET_SPECIAL" \
+               "-c -F MATCH_TARGET_SPECIAL" "-l -F MATCH_TARGET_SPECIAL" \
+               "-L -F MATCH_TARGET_SPECIAL" "-I -F MATCH_TARGET_SPECIAL" \
+               "-a -c -F MATCH_TARGET_SPECIAL" "-C1 -F MATCH_TARGET_SPECIAL" \
+               "-v -c -F 5"; do
+    GREP_THREADS=1 grep $flags "$f" > ser_1.out 2> ser_1.err; r1=$?
+    GREP_THREADS=4 grep $flags "$f" > ser_4.out 2> ser_4.err; r4=$?
+    test "$r1" -eq "$r4" && compare ser_1.out ser_4.out \
+      && compare ser_1.err ser_4.err \
+      || { echo "FAIL: serial mmap parity $flags $f" >&2; fail=1; }
+  done
+done
+# Non-zero seek offset on stdin must stay at that offset.
+(dd bs=200 count=1 >/dev/null 2>&1; GREP_THREADS=1 grep -c filler) \
+  < in_2m > off_1 || fail=1
+(dd bs=200 count=1 >/dev/null 2>&1; GREP_THREADS=4 grep -c filler) \
+  < in_2m > off_4 || fail=1
+compare off_1 off_4 || fail=1
+# Group separator between a preceding file and a serial-mmap file.
+printf 'MATCH_TARGET_SPECIAL\n' > ser_head || framework_failure_
+GREP_THREADS=1 grep -C1 -F MATCH_TARGET_SPECIAL ser_head in_2m > sep_1 || fail=1
+GREP_THREADS=4 grep -C1 -F MATCH_TARGET_SPECIAL ser_head in_2m > sep_4 || fail=1
+compare sep_1 sep_4 || fail=1
+
+# 9. Serial T=1 mmap without trailing newline, line-buffered, -A2 at EOF,
+#    /dev/null output, -I -l/-L, and binary encoding-error notice.
+$PERL -e '
+  open my $f, "<", "in_2m" or die $!;
+  local $/; my $d = <$f>; close $f;
+  open my $n, ">", "ser_nonl" or die $!;
+  print $n $d . "final MATCH_TARGET_SPECIAL no_nl"; close $n;
+  open my $u, ">", "ser_badutf8" or die $!;
+  binmode $u;
+  print $u "MATCH_TARGET_SPECIAL bad \xff\xfe line\n" . $d;
+  close $u;
+  open my $e, ">", "ser_eof_ctx" or die $!;
+  print $e $d . "MATCH_TARGET_SPECIAL eof\nctx1\nctx2\n"; close $e;
+' || framework_failure_
+for flags in "-F MATCH_TARGET_SPECIAL" "-n -F MATCH_TARGET_SPECIAL" \
+             "-b -F MATCH_TARGET_SPECIAL" "-c -F MATCH_TARGET_SPECIAL" \
+             "-v -c -F 5" "-C1 -F MATCH_TARGET_SPECIAL"; do
+  GREP_THREADS=1 grep $flags ser_nonl > sn_1 || fail=1
+  GREP_THREADS=4 grep $flags ser_nonl > sn_4 || fail=1
+  compare sn_1 sn_4 || fail=1
+done
+for spec in \
+  "-n --line-buffered -F MATCH_TARGET_SPECIAL in_2m" \
+  "-A2 -F MATCH_TARGET_SPECIAL ser_eof_ctx" \
+  "-I -l -F MATCH_TARGET_SPECIAL ser_late_nul" \
+  "-I -L -F MATCH_TARGET_SPECIAL ser_late_nul" \
+  "-I -l -F MATCH_TARGET_SPECIAL in_2m" \
+  "-I -L -F MATCH_TARGET_SPECIAL in_2m"; do
+  GREP_THREADS=1 grep $spec > se_1.out 2> se_1.err; r1=$?
+  GREP_THREADS=4 grep $spec > se_4.out 2> se_4.err; r4=$?
+  test "$r1" -eq "$r4" && compare se_1.out se_4.out \
+    && compare se_1.err se_4.err \
+    || { echo "FAIL: serial extra $spec" >&2; fail=1; }
+done
+GREP_THREADS=1 grep -F MATCH_TARGET_SPECIAL in_2m > /dev/null 2> dn_1.err \
+  || fail=1
+compare /dev/null dn_1.err || fail=1
+LC_ALL=C.UTF-8 grep --version >/dev/null 2>&1 && utf8_loc=C.UTF-8 || utf8_loc=
+if test -n "$utf8_loc"; then
+  LC_ALL=$utf8_loc GREP_THREADS=1 grep -F MATCH_TARGET_SPECIAL ser_badutf8 \
+    > bu_1.out 2> bu_1.err; r1=$?
+  LC_ALL=$utf8_loc GREP_THREADS=4 grep -F MATCH_TARGET_SPECIAL ser_badutf8 \
+    > bu_4.out 2> bu_4.err; r4=$?
+  test "$r1" -eq "$r4" && compare bu_1.out bu_4.out \
+    && compare bu_1.err bu_4.err \
+    || { echo "FAIL: serial badutf8 parity" >&2; fail=1; }
+fi
+
+# 10. Serial T=1 mmap >= 16 MiB dense output (non-context early flush and
+#     -C1 context fallback to streaming grep()).
+$PERL -e '
+  open my $fh, ">", "in_17m" or die $!;
+  my $blk = ("MATCH_DENSE " . ("a" x 115) . "\n") x 1024;
+  for (1..144) { print $fh $blk or die $!; }
+  close $fh or die $!;
+' || framework_failure_
+GREP_THREADS=1 grep -F MATCH_DENSE in_17m > d17_1.out || fail=1
+GREP_THREADS=4 grep -F MATCH_DENSE in_17m > d17_4.out || fail=1
+compare d17_1.out d17_4.out || fail=1
+GREP_THREADS=1 grep -C1 -F MATCH_DENSE in_17m > d17c_1.out || fail=1
+GREP_THREADS=4 grep -C1 -F MATCH_DENSE in_17m > d17c_4.out || fail=1
+compare d17c_1.out d17c_4.out || fail=1
+cp in_17m in_17m_nul || framework_failure_
+printf 'x\0y\n' >> in_17m_nul || framework_failure_
+GREP_THREADS=1 grep -F MATCH_DENSE in_17m_nul > d17n_1.out 2> d17n_1.err; r1=$?
+GREP_THREADS=4 grep -F MATCH_DENSE in_17m_nul > d17n_4.out 2> d17n_4.err; r4=$?
+test "$r1" -eq "$r4" && compare d17n_1.out d17n_4.out \
+  && compare d17n_1.err d17n_4.err \
+  || { echo "FAIL: dense 17m late NUL parity" >&2; fail=1; }
+if test -n "$utf8_loc"; then
+  for flags in "-c -F 5" "-v -c -F 5"; do
+    LC_ALL=$utf8_loc GREP_THREADS=1 grep $flags in_2m > sbu_1 || fail=1
+    LC_ALL=$utf8_loc GREP_THREADS=4 grep $flags in_2m > sbu_4 || fail=1
+    compare sbu_1 sbu_4 || { echo "FAIL: utf8 single-byte $flags" >&2; fail=1; }
+  done
+fi
+
+# 11. Serial T=1 mmap -P fatal backtrack-limit fallback (when PCRE2 enabled).
+if printf 'a\n' | grep -Pq 'a' >/dev/null 2>&1; then
+  GREP_THREADS=1 grep -P MATCH_DENSE in_17m > d17p_1.out || fail=1
+  GREP_THREADS=4 grep -P MATCH_DENSE in_17m > d17p_4.out || fail=1
+  compare d17p_1.out d17p_4.out || fail=1
+  $PERL -e '
+    open my $fh, ">", "in_pcre_fatal" or die $!;
+    print $fh "MATCH_PRE_FATAL\n" or die $!;
+    print $fh ("filler line\n" x 190000) or die $!;
+    print $fh ("a" x 60) . "c\n" or die $!;
+    close $fh or die $!;
+  ' || framework_failure_
+  GREP_THREADS=1 grep -P 'MATCH_PRE_FATAL|(a+)+b' in_pcre_fatal \
+    > pf_1.out 2> pf_1.err; r1=$?
+  GREP_THREADS=4 grep -P 'MATCH_PRE_FATAL|(a+)+b' in_pcre_fatal \
+    > pf_4.out 2> pf_4.err; r4=$?
+  test "$r1" -eq "$r4" && compare pf_1.out pf_4.out \
+    && compare pf_1.err pf_4.err \
+    || { echo "FAIL: serial PCRE fatal fallback" >&2; fail=1; }
+fi
+
+# 12. Parallel cached-match -n with -b, -o, --color=always, and invalid UTF-8.
+for flags in "-n -b" "-n -o" "-n --color=always"; do
+  GREP_THREADS=1 grep $flags 'filler' in_2m > cm_1 || fail=1
+  GREP_THREADS=4 grep $flags 'filler' in_2m > cm_4 || fail=1
+  compare cm_1 cm_4 || { echo "FAIL: cached-match $flags" >&2; fail=1; }
+done
+if test -n "$utf8_loc"; then
+  LC_ALL=$utf8_loc GREP_THREADS=1 grep -n 'filler' ser_badutf8 \
+    > cmu_1.out 2> cmu_1.err; r1=$?
+  LC_ALL=$utf8_loc GREP_THREADS=4 grep -n 'filler' ser_badutf8 \
+    > cmu_4.out 2> cmu_4.err; r4=$?
+  test "$r1" -eq "$r4" && compare cmu_1.out cmu_4.out \
+    && compare cmu_1.err cmu_4.err \
+    || { echo "FAIL: cached-match badutf8 parity" >&2; fail=1; }
+fi
+
+# Production CHUNK_MATCH_CAP (262144) batch reservation and overflow parity.
+$PERL -e '
+  open my $fh, ">", "in_270k" or die $!;
+  my $blk = "MATCH_OVERFLOW_\n" x 1000;
+  for (1..270) { print $fh $blk or die $!; }
+  close $fh or die $!;
+' || framework_failure_
+GREP_THREADS=1 grep -n -F MATCH_OVERFLOW_ in_270k > ov_1 || fail=1
+GREP_THREADS=4 grep -n -F MATCH_OVERFLOW_ in_270k > ov_4 || fail=1
+compare ov_1 ov_4 || fail=1
+GREP_THREADS=1 grep -n -F MATCH_DENSE in_17m > ov17_1 || fail=1
+GREP_THREADS=4 grep -n -F MATCH_DENSE in_17m > ov17_4 || fail=1
+compare ov17_1 ov17_4 || fail=1
+
+# 13. Retained mmap eviction via grep-shrunk (MAX_RETAINED_MMAPS = 3).
+shrunk=$abs_top_builddir/src/grep-shrunk
+if test -x "$shrunk"; then
+  $PERL -e '
+    my $blk = ("line " . ("x" x 120) . "\n") x 1200;
+    for my $i (1..5) {
+      open my $fh, ">", "ret_$i" or die $!;
+      print $fh $blk . "MATCH_RET_$i\n" or die $!;
+      close $fh or die $!;
+    }
+  ' || framework_failure_
+  GREP_THREADS=1 "$shrunk" -c MATCH_RET_ ret_1 ret_2 ret_3 ret_4 ret_5 \
+    > ret_1.out || fail=1
+  GREP_THREADS=4 "$shrunk" -c MATCH_RET_ ret_1 ret_2 ret_3 ret_4 ret_5 \
+    > ret_4.out || fail=1
+  compare ret_1.out ret_4.out || fail=1
+  GREP_THREADS=4 "$shrunk" -n -F MATCH_DENSE in_17m > /dev/null || fail=1
+fi
+
+Exit $fail

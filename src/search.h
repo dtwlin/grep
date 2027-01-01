@@ -1,5 +1,6 @@
 /* search.c - searching subroutines using dfa, kwset and regex for grep.
    Copyright 1992, 1998, 2000, 2007, 2009-2026 Free Software Foundation, Inc.
+   Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -52,21 +53,32 @@ extern idx_t wordchar_prev (char const *, char const *, char const *)
 extern ptrdiff_t mb_goback (char const **, idx_t *, char const *, char const *);
 
 /* dfasearch.c */
+extern _Thread_local bool suppress_dfawarn;
 extern void *GEAcompile (char *, idx_t, reg_syntax_t, bool);
 extern ptrdiff_t EGexecute (void *, char const *, idx_t, idx_t *, char const *);
+extern void EGfree (void *);
+extern bool possible_backrefs_in_pattern (char const *, idx_t, bool)
+  _GL_ATTRIBUTE_PURE;
 
 /* kwsearch.c */
 extern void *Fcompile (char *, idx_t, reg_syntax_t, bool);
+extern void *Fclone (void const *);
 extern ptrdiff_t Fexecute (void *, char const *, idx_t, idx_t *, char const *);
+extern void Ffree (void *);
 
 /* pcresearch.c */
 extern void *Pcompile (char *, idx_t, reg_syntax_t, bool);
 extern ptrdiff_t Pexecute (void *, char const *, idx_t, idx_t *, char const *);
 extern void Pprint_version (void);
+#if HAVE_LIBPCRE
+extern void *Pclone (void const *);
+extern void Pfree (void *);
+#endif
 
 /* grep.c */
 extern struct localeinfo localeinfo;
 extern void fgrep_to_grep_pattern (char **, idx_t *);
+extern void *clone_compiled_pattern (void);
 
 /* Return the number of bytes in the character at the start of S, which
    is of size N.  N must be positive.  MBS is the conversion state.
@@ -98,6 +110,8 @@ mb_clen (char const *s, idx_t n, mbstate_t *mbs)
 }
 
 extern char const *input_filename (void);
+extern void grep_fatal_error (char const *fmt, ...)
+  _GL_ATTRIBUTE_FORMAT_PRINTF_STANDARD (1, 2);
 
 _GL_INLINE_HEADER_END
 

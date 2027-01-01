@@ -1,0 +1,1542 @@
+#! /bin/sh
+# Test output-control CLI options, boundaries, and interactions.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+# ----------------------------------------------------------------------
+# Shared fixtures
+# ----------------------------------------------------------------------
+printf 'alpha\nbeta\nalpha beta\ngamma\n' > f1 || framework_failure_
+printf 'delta\nepsilon\n' > f2 || framework_failure_
+: > empty || framework_failure_
+printf 'alpha\n' > single || framework_failure_
+printf 'alpha\nbeta' > no_nl || framework_failure_
+printf 'one\n\nthree\n\nfive\n' > emptylines || framework_failure_
+printf 'ab cd ab ef ab\nxx ab yy\nzz\n' > multi || framework_failure_
+printf 'L1\nMATCH1\nL3\nL4\nL5\nMATCH2\nL7\n' > ctx || framework_failure_
+printf '\0alpha\n' > bin_start || framework_failure_
+printf 'alpha\0beta\n' > bin_mid || framework_failure_
+printf 'alpha\0\n' > bin_end || framework_failure_
+printf 'alpha\n\0' > bin_after || framework_failure_
+printf 'alpha\0alpha\n' > bin_two || framework_failure_
+printf '\0zzzz\n' > bin_nomatch || framework_failure_
+printf 'foo\0bar\n' > bin_span || framework_failure_
+printf '\303\251\nalpha\n' > mb_bytes || framework_failure_
+printf 'first\0second\0third' > zdata || framework_failure_
+printf 'hello\r\nworld\r\n' > crlf || framework_failure_
+printf 'hello\r\n' > pat_cr || framework_failure_
+printf 'alpha\n' > 'special name:file' || framework_failure_
+mkdir dir_sub || framework_failure_
+
+# Build a 100-byte regular file so -T numeric field width is 3 digits.
+printf '123456789\n123456789\n123456789\n123456789\n123456789\n' > pad100 \
+  || framework_failure_
+printf '123456789\n123456789\n123456789\n123456789\nalpha6789\n' >> pad100 \
+  || framework_failure_
+
+cr=$(printf '\r')
+
+check_err_has()
+{
+  grep -F -- "$1" "$2" >/dev/null 2>&1 || fail=1
+}
+
+check_no_arg_reject()
+{
+  returns_ 2 grep "$1=foo" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  test -s err || fail=1
+
+  returns_ 2 grep "$1=" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  test -s err || fail=1
+}
+
+# ----------------------------------------------------------------------
+# 1. Reject unexpected '=arg' on every no_argument long option
+# ----------------------------------------------------------------------
+for opt in \
+  --count \
+  --files-with-matches \
+  --files-without-match \
+  --quiet \
+  --silent \
+  --no-messages \
+  --only-matching \
+  --byte-offset \
+  --line-number \
+  --with-filename \
+  --no-filename \
+  --initial-tab \
+  --null \
+  --line-buffered \
+  --text \
+  --binary
+do
+  check_no_arg_reject "$opt"
+done
+
+# ----------------------------------------------------------------------
+# 2. -c / --count
+# ----------------------------------------------------------------------
+printf '2\n' > exp || framework_failure_
+for opt in -c --count; do
+  grep "$opt" alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated -c / --count
+grep -c -c alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --count --count alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Zero matches prints 0 and exits 1 (both non-matching and empty files).
+printf '0\n' > exp || framework_failure_
+returns_ 1 grep -c alpha f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --count alpha empty > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Stdin count.
+printf '1\n' > exp || framework_failure_
+printf 'alpha\nbeta\n' | grep -c alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Multi-file counts (mixed and all-zero).
+printf 'f1:2\nf2:0\nempty:0\n' > exp || framework_failure_
+grep -c alpha f1 f2 empty > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2:0\nempty:0\n' > exp || framework_failure_
+returns_ 1 grep -c alpha f2 empty > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Binary file under -c counts matches without emitting binary warning.
+# In default binary mode, NUL is zapped to newline, so alpha\0alpha\n is 2.
+printf '2\n' > exp || framework_failure_
+grep -c alpha bin_two > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1\n' > exp || framework_failure_
+grep -a -c alpha bin_two > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '0\n' > exp || framework_failure_
+returns_ 1 grep -I -c alpha bin_two > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -c alpha bin_nomatch > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions with -q, -l, -L, -m, -v, -o, -H, -h, -Z, --label, -T, -n, -b.
+grep -c -q alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -q -c alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\n' > exp || framework_failure_
+grep -c -l alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -l -c alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+grep -c -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -L -c alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1\n' > exp || framework_failure_
+grep -c -m 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -c -m 0 alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n' > exp || framework_failure_
+grep -c -v alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -o -c counts matching lines (2), not match occurrences (4).
+printf '2\n' > exp || framework_failure_
+grep -c -o ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:2\n' > exp || framework_failure_
+grep -c -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n0\n' > exp || framework_failure_
+grep -c -h alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\0002\n' > exp || framework_failure_
+grep -c -H -Z alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'LBL:1\n' > exp || framework_failure_
+printf 'alpha\n' | grep -c -H --label=LBL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -T does not insert a tab in -c output; -n and -b are ignored under -c.
+printf 'f1:2\n' > exp || framework_failure_
+grep -c -H -T alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n' > exp || framework_failure_
+grep -c -n -b alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 3. -l / --files-with-matches
+# ----------------------------------------------------------------------
+printf 'f1\n' > exp || framework_failure_
+for opt in -l --files-with-matches; do
+  grep "$opt" alpha f1 f2 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated -l / --files-with-matches
+grep -l -l alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --files-with-matches --files-with-matches alpha f1 f2 > out 2> err \
+  || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Empty file and no-match boundaries exit 1 with empty stdout.
+returns_ 1 grep -l alpha empty > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --files-with-matches alpha f2 empty > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Stdin prints (standard input).
+printf '(standard input)\n' > exp || framework_failure_
+printf 'alpha\n' | grep -l alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -q overrides -l; -l vs -L last-wins; -l overrides -c/-n/-b/-o.
+grep -l -q alpha f1 f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -q -l alpha f1 f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+grep -l -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\n' > exp || framework_failure_
+grep -L -l alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -l -c -n -b -o alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -h does NOT suppress filename for -l.
+grep -l -h alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -h -l alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -Z, --label, -m 0 vs -m 1, -v with -l.
+printf 'f1\0' > exp || framework_failure_
+grep -l -Z alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'MYIN\n' > exp || framework_failure_
+printf 'alpha\n' | grep -l --label=MYIN alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -l -m 0 alpha f1 f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\n' > exp || framework_failure_
+grep -l -m 1 alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+grep -l -v alpha single f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Binary file under -l prints filename without binary warning on stderr.
+printf 'bin_start\n' > exp || framework_failure_
+grep -l alpha bin_start > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 4. -L / --files-without-match
+# ----------------------------------------------------------------------
+printf 'f2\n' > exp || framework_failure_
+for opt in -L --files-without-match; do
+  grep "$opt" alpha f1 f2 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated -L / --files-without-match
+grep -L -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --files-without-match --files-without-match alpha f1 f2 > out 2> err \
+  || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Critical GNU grep semantic: all files non-matching prints names AND exits 1.
+printf 'f1\nf2\n' > exp || framework_failure_
+returns_ 1 grep -L no_such_pat f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# All files matching outputs nothing and exits 0.
+grep -L alpha f1 single > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Empty file listed by -L with exit 1.
+printf 'empty\n' > exp || framework_failure_
+returns_ 1 grep -L alpha empty > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Stdin non-matching prints (standard input) and exits 1.
+printf '(standard input)\n' > exp || framework_failure_
+returns_ 1 grep -L alpha < f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -q overrides -L, -L overrides -c/-n/-b, -h ignored.
+grep -L -q alpha f1 f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -q -L alpha f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+grep -L -c -n -b alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -L -h alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -h -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -m 0 -L lists every existing file (exit 1) and exits 2 on missing file.
+printf 'f1\nf2\n' > exp || framework_failure_
+returns_ 1 grep -m 0 -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 2 grep -m 0 -L alpha missing_file > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# -Z, --label, -v with -L.
+printf 'f2\0' > exp || framework_failure_
+grep -L -Z alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'NOHIT\n' > exp || framework_failure_
+returns_ 1 grep -L --label=NOHIT alpha < f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'single\n' > exp || framework_failure_
+grep -L -v alpha single f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 5. -q / --quiet / --silent
+# ----------------------------------------------------------------------
+for opt in -q --quiet --silent; do
+  grep "$opt" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+
+  returns_ 1 grep "$opt" alpha f2 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated forms and empty file.
+grep -q --quiet --silent alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -q alpha empty > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Match before error: exits 0 immediately without opening later missing file.
+grep -q alpha f1 missing_file > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Error before match: diagnoses missing file on stderr, yet exits 0 on match.
+grep -q alpha missing_file f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Error with no match: exits 2 with diagnostic on stderr.
+returns_ 2 grep -q alpha missing_file f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Interactions: -q overrides -c/-l/-L/-n/-b/-o/-H, and combines with -s.
+grep -q -c -l -L -n -b -o -H alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -q -s alpha missing_file f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 2 grep -q -s alpha missing_file f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 2 grep --silent -s alpha missing_file f2 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Binary file with -q / --quiet / --silent: silent exit 0 (no binary notice).
+for opt in -q --quiet --silent; do
+  grep "$opt" alpha bin_start > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# ----------------------------------------------------------------------
+# 6. -s / --no-messages
+# ----------------------------------------------------------------------
+# Without -s, missing file writes to stderr; with -s/--no-messages, silent.
+returns_ 2 grep alpha missing_file > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+for opt in -s --no-messages; do
+  returns_ 2 grep "$opt" alpha missing_file > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated -s / --no-messages.
+returns_ 2 grep -s --no-messages alpha missing_file > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Unreadable file (skip permission check when running as root).
+if test "$(id -u)" -ne 0; then
+  printf 'alpha\n' > unreadable || framework_failure_
+  chmod 000 unreadable || framework_failure_
+
+  returns_ 2 grep alpha unreadable > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  test -s err || fail=1
+
+  returns_ 2 grep -s alpha unreadable > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+
+  returns_ 2 grep --no-messages alpha unreadable > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+
+  chmod 644 unreadable || framework_failure_
+fi
+
+# Directory with -d read: -s suppresses error diagnostic, still exits 2.
+returns_ 2 grep -d read alpha dir_sub > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep -s -d read alpha dir_sub > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Binary file default mode: -s does NOT suppress 'binary file matches'.
+grep -s alpha bin_start > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+grep --no-messages alpha bin_start > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+# Interactions with -l, -L, -c alongside a missing file.
+printf 'f1\n' > exp || framework_failure_
+returns_ 2 grep -s -l alpha missing_file f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+returns_ 2 grep -s -L alpha missing_file f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:2\n' > exp || framework_failure_
+returns_ 2 grep -s -c alpha missing_file f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 7. -o / --only-matching
+# ----------------------------------------------------------------------
+printf 'ab\nab\nab\nab\n' > exp || framework_failure_
+for opt in -o --only-matching; do
+  grep "$opt" ab multi > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Repeated -o / --only-matching.
+grep -o --only-matching ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Zero-length / empty matches print nothing and exit 0.
+printf 'abc\n' | grep -o '' > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'aaa\n' > exp || framework_failure_
+printf 'baaab\n' | grep -o 'a*' > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'bbb\n' | grep -o 'a*' > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# -o -m 1 stops after 1 matching line (printing all 3 matches on line 1).
+printf 'ab\nab\nab\n' > exp || framework_failure_
+grep -o -m 1 ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -o -v prints nothing and exits 0 when non-matching lines exist.
+grep -o -v alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -o -v alpha single > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -b (per-match offsets), -n, -H, -T, -c, -A/-B/-C, -v -C 1.
+printf '0:ab\n6:ab\n12:ab\n18:ab\n' > exp || framework_failure_
+grep -o -b ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:ab\n1:ab\n1:ab\n2:ab\n' > exp || framework_failure_
+grep -o -n ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'multi:ab\nmulti:ab\nmulti:ab\nmulti:ab\n' > exp || framework_failure_
+grep -o -H ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 1:\tab\n 1:\tab\n 1:\tab\n 2:\tab\n' > exp || framework_failure_
+grep -o -T -n ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -o with -A/-B/-C: no warning, suppresses context lines while emitting '--'.
+printf 'MATCH1\n--\nMATCH2\n' > exp || framework_failure_
+for ctxopt in '-C 1' '-A 1' '-B 1'; do
+  grep -o $ctxopt 'MATCH[12]' ctx > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# -o -v -C 1 prints matching parts of context lines (with '-' separator for -n).
+printf 'MATCH1\nMATCH2\n' > exp || framework_failure_
+grep -o -v -C 1 'MATCH[12]' ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2-MATCH1\n6-MATCH2\n' > exp || framework_failure_
+grep -o -v -n -C 1 'MATCH[12]' ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 8. -m / --max-count
+# ----------------------------------------------------------------------
+# All 4 argument forms directly: -m1, -m 1, --max-count=1, --max-count 1.
+printf 'alpha\n' > exp || framework_failure_
+grep -m1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -m 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --max-count=1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --max-count 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Missing required argument -> exit 2.
+returns_ 2 grep -m > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --max-count > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Malformed values -> exit 2 with diagnostic.
+for bad in abc '' 1x 1.5; do
+  returns_ 2 grep -m "$bad" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has 'invalid max count' err
+
+  returns_ 2 grep "--max-count=$bad" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has 'invalid max count' err
+done
+
+returns_ 2 grep --max-count abc alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'invalid max count' err
+
+returns_ 2 grep -mabc alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'invalid max count' err
+
+# -m 0 short-circuits without opening files (even missing files).
+returns_ 1 grep -m 0 alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -m 0 alpha missing_file > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Boundaries: leading '+', count > total matches, positive overflow clamping.
+printf 'alpha\nalpha beta\n' > exp || framework_failure_
+grep -m +2 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -m 99 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -m 99999999999999999999999999 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Negative values (including -1, INTMAX_MIN, and huge negative overflow)
+# normalize to INTMAX_MAX (infinity): match all lines without signed overflow,
+# work consistently with -v / -v -c, and keep the input==output infloop guard.
+for neg in -1 -2 -9223372036854775808 -99999999999999999999999999; do
+  grep -m "$neg" alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf 'delta\nepsilon\n' > exp || framework_failure_
+grep -m -1 -v alpha f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'beta\ngamma\n' > exp || framework_failure_
+grep -m -1 -v alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n' > exp || framework_failure_
+grep -m -1 -v -c alpha f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Negative -m does not bypass the input-is-also-output infloop guard.
+cp single self_in || framework_failure_
+returns_ 2 grep -m -1 alpha self_in >> self_in 2> err || fail=1
+check_err_has 'input file is also the output' err
+
+cp single self_in || framework_failure_
+returns_ 2 grep -m -1 alpha < self_in >> self_in 2> err || fail=1
+check_err_has 'input file is also the output' err
+
+# Overriding finite -m back to unlimited (-1) and vice versa.
+printf 'alpha\nalpha beta\n' > exp || framework_failure_
+grep -m 1 -m -1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -m -1 -m 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated overriding: last -m / --max-count wins.
+printf 'alpha\nalpha beta\n' > exp || framework_failure_
+grep -m 1 -m 2 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --max-count=1 --max-count=2 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -m 2 -m 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --max-count=2 --max-count=1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Seekable stdin position is left right after the NUM-th matching line.
+printf 'beta\nalpha beta\ngamma\n' > exp || framework_failure_
+rm -f err
+(grep -m 1 beta 2> err && cat 2>> err) < f1 > out || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -v, -A/-B/-C (trailing -A context still printed), multi-file.
+printf 'beta\n' > exp || framework_failure_
+grep -m 1 -v alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'MATCH1\nL3\nL4\n' > exp || framework_failure_
+grep -m 1 -A 2 MATCH ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'L1\nMATCH1\n' > exp || framework_failure_
+grep -m 1 -B 1 MATCH ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'L1\nMATCH1\nL3\n' > exp || framework_failure_
+grep -m 1 -C 1 MATCH ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:alpha\nsingle:alpha\n' > exp || framework_failure_
+grep -m 1 alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 9. -b / --byte-offset
+# ----------------------------------------------------------------------
+printf '0:alpha\n11:alpha beta\n' > exp || framework_failure_
+for opt in -b --byte-offset; do
+  grep "$opt" alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep -b --byte-offset alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Boundaries: empty lines, no trailing newline at EOF, multi-file reset.
+printf '4:\n11:\n' > exp || framework_failure_
+grep -b '^$' emptylines > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '6:beta\n' > exp || framework_failure_
+grep -b beta no_nl > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Multi-byte UTF-8 sequence advances byte offset by raw byte count (2 + 1 = 3).
+printf '3:alpha\n' > exp || framework_failure_
+grep -b alpha mb_bytes > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:0:alpha\nf1:11:alpha beta\nsingle:0:alpha\n' > exp \
+  || framework_failure_
+grep -b alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -n (line before byte), -H, -T, -z, -C 1.
+printf '1:0:alpha\n3:11:alpha beta\n' > exp || framework_failure_
+grep -b -n alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -n -b alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:0:alpha\nf1:11:alpha beta\n' > exp || framework_failure_
+grep -b -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 0:\talpha\n11:\talpha beta\n' > exp || framework_failure_
+grep -b -T alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '6:second\00013:third\000' > exp || framework_failure_
+grep -b -z -E 'second|third' zdata > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '0-L1\n3:MATCH1\n10-L3\n' > exp || framework_failure_
+grep -b -C 1 MATCH1 ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 10. -n / --line-number
+# ----------------------------------------------------------------------
+printf '1:alpha\n3:alpha beta\n' > exp || framework_failure_
+for opt in -n --line-number; do
+  grep "$opt" alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep -n --line-number alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Boundaries: empty lines, no trailing newline, single-line file, multi-file.
+printf '2:\n4:\n' > exp || framework_failure_
+grep -n '^$' emptylines > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2:beta\n' > exp || framework_failure_
+grep -n beta no_nl > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:alpha\n' > exp || framework_failure_
+grep -n alpha single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:1:alpha\nf1:3:alpha beta\nsingle:1:alpha\n' > exp \
+  || framework_failure_
+grep -n alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -H, -h, -T, -C 1, -z.
+printf 'f1:1:alpha\nf1:3:alpha beta\n' > exp || framework_failure_
+grep -n -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:alpha\n3:alpha beta\n1:alpha\n' > exp || framework_failure_
+grep -n -h alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 1:\talpha\n 3:\talpha beta\n' > exp || framework_failure_
+grep -n -T alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1-L1\n2:MATCH1\n3-L3\n' > exp || framework_failure_
+grep -n -C 1 MATCH1 ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2:second\000' > exp || framework_failure_
+grep -n -z second zdata > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 11. -H / --with-filename & -h / --no-filename
+# ----------------------------------------------------------------------
+printf 'f1:alpha\nf1:alpha beta\n' > exp || framework_failure_
+for opt in -H --with-filename; do
+  grep "$opt" alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf 'alpha\nalpha beta\nalpha\n' > exp || framework_failure_
+for opt in -h --no-filename; do
+  grep "$opt" alpha f1 single > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Stdin with -H prints (standard input).
+printf '(standard input):alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Overriding chains (last wins).
+printf 'alpha\nalpha beta\nalpha\n' > exp || framework_failure_
+grep -H -h alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --with-filename --no-filename alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:alpha\nf1:alpha beta\n' > exp || framework_failure_
+grep -h -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -H -h -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --no-filename --with-filename alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -h -Z emits NO filename and NO NUL; -H -n -b -T.
+printf 'alpha\nalpha beta\nalpha\n' > exp || framework_failure_
+grep -h -Z alpha f1 single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1: 1: 0:\talpha\nf1: 3:11:\talpha beta\n' > exp || framework_failure_
+grep -H -n -b -T alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 12. --label
+# ----------------------------------------------------------------------
+printf 'MYLABEL:alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H --label=MYLABEL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' | grep -H --label MYLABEL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Missing required argument -> exit 2.
+returns_ 2 grep --label > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Empty label, special chars, repeated override, ignored on named file.
+printf ':alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H --label= alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' | grep -H --label '' alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a:b c:alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H --label='a:b c' alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'second:alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H --label=first --label=second alpha \
+  > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:alpha\nf1:alpha beta\n' > exp || framework_failure_
+grep -H --label=IGNORED alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Explicit '-' operand uses --label alongside named file.
+printf 'STDIN:alpha\nsingle:alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep --label=STDIN alpha - single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -h, -Z, -T, binary stdin notice.
+printf 'alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -h --label=LBL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'LBL\0alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H -Z --label=LBL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'LBL:\talpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -H -T --label=LBL alpha > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\0\n' | grep --label=BINLBL alpha > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'BINLBL: binary file matches' err
+
+# ----------------------------------------------------------------------
+# 13. -T / --initial-tab
+# ----------------------------------------------------------------------
+printf 'f1:\talpha\nf1:\talpha beta\n' > exp || framework_failure_
+for opt in -T --initial-tab; do
+  grep "$opt" -H alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep -T --initial-tab -H alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# No prefix on single file -> NO tab inserted.
+printf 'alpha\nalpha beta\n' > exp || framework_failure_
+grep -T alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Empty matching line with prefix -> padded prefix, NO trailing tab.
+printf ' 2:\n 4:\n' > exp || framework_failure_
+grep -T -n '^$' emptylines > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Exact padding width scales with file size (1-digit, 2-digit, 3-digit).
+printf '1:\talpha\n' > exp || framework_failure_
+grep -T -n alpha single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 1:\tone\n 3:\tthree\n 5:\tfive\n' > exp || framework_failure_
+grep -T -n -E 'one|three|five' emptylines > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 10: 90:\talpha6789\n' > exp || framework_failure_
+grep -T -n -b alpha pad100 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Piped stdin cannot use st_size, so -T pads to INTMAX_MAX digit width (> 9).
+printf 'alpha\n' | grep -T -n alpha > out 2> err || fail=1
+compare /dev/null err || fail=1
+grep -E "^         +1:$(printf '\t')alpha\$" out >/dev/null || fail=1
+
+# Interactions: -Z, -C 1.
+printf 'f1\0\talpha\nf1\0\talpha beta\n' > exp || framework_failure_
+grep -T -H -Z alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf ' 1-\tL1\n 2:\tMATCH1\n 3-\tL3\n' > exp || framework_failure_
+grep -T -n -C 1 MATCH1 ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 14. -Z / --null
+# ----------------------------------------------------------------------
+printf 'single\0alpha\n' > exp || framework_failure_
+for opt in -Z --null; do
+  grep "$opt" -H alpha single > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep -Z --null -H alpha single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Filename containing space and colon.
+printf 'special name:file\0alpha\n' > exp || framework_failure_
+grep -H -Z alpha 'special name:file' > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions: -n -b, -C 1 (replaces both ':' and '-' after filename), -z.
+printf 'single\0001:0:alpha\n' > exp || framework_failure_
+grep -H -Z -n -b alpha single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'ctx\0L1\nctx\0MATCH1\nctx\0L3\n' > exp || framework_failure_
+grep -H -Z -C 1 MATCH1 ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'ctx\0001-L1\nctx\0002:MATCH1\nctx\0003-L3\n' > exp \
+  || framework_failure_
+grep -H -Z -n -C 1 MATCH1 ctx > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'zdata\0second\0' > exp || framework_failure_
+grep -H -Z -z second zdata > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 15. --line-buffered
+# ----------------------------------------------------------------------
+printf 'alpha\nalpha beta\n' > exp || framework_failure_
+grep --line-buffered alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --line-buffered --line-buffered alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactive open-pipe flush test: matching lines must arrive while stdin
+# remains open.
+if command -v python3 >/dev/null 2>&1; then
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'EOF' || fail=1
+import os
+import select
+import subprocess
+import sys
+
+p = subprocess.Popen(
+    ['grep', '--line-buffered', 'alpha'],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    p.stdin.write(b'alpha one\n')
+    p.stdin.flush()
+    r, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r, 'first line was not flushed while stdin stayed open'
+    line1 = p.stdout.readline()
+    assert line1 == b'alpha one\n', f'unexpected line1: {line1!r}'
+
+    p.stdin.write(b'ignore me\nalpha two\n')
+    p.stdin.flush()
+    r, _, _ = select.select([p.stdout], [], [], 5.0)
+    assert r, 'second line was not flushed while stdin stayed open'
+    line2 = p.stdout.readline()
+    assert line2 == b'alpha two\n', f'unexpected line2: {line2!r}'
+
+    p.stdin.close()
+    rest = p.stdout.read()
+    err = p.stderr.read()
+    rc = p.wait()
+    assert rest == b'', f'unexpected trailing stdout: {rest!r}'
+    assert err == b'', f'unexpected stderr: {err!r}'
+    assert rc == 0, f'unexpected exit status: {rc}'
+finally:
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+EOF
+fi
+
+# Interactions: -c, -l, -L, -n, -o, -H.
+printf '2\n' > exp || framework_failure_
+grep --line-buffered -c alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\n' > exp || framework_failure_
+grep --line-buffered -l alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f2\n' > exp || framework_failure_
+grep --line-buffered -L alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:alpha\n3:alpha beta\n' > exp || framework_failure_
+grep --line-buffered -n alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'ab\nab\nab\nab\n' > exp || framework_failure_
+grep --line-buffered -o ab multi > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'single:alpha\n' > exp || framework_failure_
+grep --line-buffered -H alpha single > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 16. -a / --text, -I, --binary-files
+# ----------------------------------------------------------------------
+# Normal usage for all forms: -a, --text, -I, --binary-files=<type> & space.
+for opt in -a --text --binary-files=text; do
+  grep "$opt" alpha bin_mid > out 2> err || fail=1
+  compare bin_mid out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep --binary-files text alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+for opt in -I --binary-files=without-match; do
+  returns_ 1 grep "$opt" alpha bin_mid > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+returns_ 1 grep --binary-files without-match alpha bin_mid > out 2> err \
+  || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep --binary-files=binary alpha bin_mid > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+grep --binary-files binary alpha bin_mid > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+# Invalid/malformed --binary-files arguments -> exit 2.
+returns_ 2 grep --binary-files > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+for bad in bogus '' TEXT tex without; do
+  returns_ 2 grep "--binary-files=$bad" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has 'unknown binary-files type' err
+done
+
+returns_ 2 grep --binary-files bogus alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'unknown binary-files type' err
+
+# -I takes no argument and still matches normal text files.
+grep -I alpha single > out 2> err || fail=1
+compare single out || fail=1
+compare /dev/null err || fail=1
+
+# Boundaries: NUL at start, middle, end of line, and after newline at EOF.
+for bfile in bin_start bin_mid bin_end; do
+  grep alpha "$bfile" > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  check_err_has 'binary file matches' err
+
+  grep -a alpha "$bfile" > out 2> err || fail=1
+  compare "$bfile" out || fail=1
+  compare /dev/null err || fail=1
+
+  returns_ 1 grep -I alpha "$bfile" > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep alpha bin_after > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+printf 'alpha\n' > exp || framework_failure_
+grep -a alpha bin_after > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -I alpha bin_after > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Non-matching binary file exits 1 with empty stderr (no binary notice).
+returns_ 1 grep alpha bin_nomatch > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Pattern spanning NUL matches under -a, not under default binary mode.
+returns_ 1 grep 'foo.*bar' bin_span > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -a 'foo.*bar' bin_span > out 2> err || fail=1
+compare bin_span out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated forms and last-wins override chains.
+grep -a -a alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -I -I alpha bin_mid > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -a -I alpha bin_mid > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -I -a alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -a --binary-files=without-match alpha bin_mid \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -I --binary-files=text alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+grep --binary-files=text --binary-files=binary alpha bin_mid \
+  > out 2> err || fail=1
+compare /dev/null out || fail=1
+check_err_has 'binary file matches' err
+
+grep --binary-files=without-match --text alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+# -I interactions with -c, -v, -L, -l on binary file.
+printf '0\n' > exp || framework_failure_
+returns_ 1 grep -I -c alpha bin_start > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -I -v zzzz bin_start > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+printf 'bin_start\n' > exp || framework_failure_
+returns_ 1 grep -I -L alpha bin_start > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -I -l alpha bin_start > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# -a interactions with -n, -b, -o, -z.
+printf '1:alpha\0beta\n' > exp || framework_failure_
+grep -a -n alpha bin_mid > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '0:alpha\0beta\n' > exp || framework_failure_
+grep -a -b alpha bin_mid > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'beta\n' > exp || framework_failure_
+grep -a -o beta bin_mid > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'second\0' > exp || framework_failure_
+grep -a -z second zdata > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 17. -U / --binary
+# ----------------------------------------------------------------------
+printf 'hello\r\n' > exp || framework_failure_
+for opt in -U --binary; do
+  grep "$opt" hello crlf > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+grep -U --binary hello crlf > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# On POSIX, -U is accepted as a no-op and CR bytes are preserved verbatim.
+returns_ 1 grep -U -E 'hello$' crlf > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep -U -E "hello${cr}\$" crlf > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep --binary -x hello crlf > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+grep --binary -x "hello${cr}" crlf > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -U -F -x -f pat_cr crlf > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Interactions with -a and -I.
+grep -U -a alpha bin_mid > out 2> err || fail=1
+compare bin_mid out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep -U -I alpha bin_mid > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# ----------------------------------------------------------------------
+# 18. GREP_THREADS=1 vs GREP_THREADS=4 parity across multi-file outputs
+# ----------------------------------------------------------------------
+printf 'L1\nalpha one\nL3\nalpha two\n' > p1 || framework_failure_
+printf 'beta\ngamma\n' > p2 || framework_failure_
+printf 'alpha first alpha second\nother\n' > p3 || framework_failure_
+printf 'alpha\0binary\n' > p4 || framework_failure_
+
+check_thread_parity()
+{
+  exp_rc=$1
+  err_mode=$2
+  shift 2
+  rc1=0
+  GREP_THREADS=1 grep "$@" > out1 2> err1 || rc1=$?
+  rc4=0
+  GREP_THREADS=4 grep "$@" > out4 2> err4 || rc4=$?
+  test "$rc1" -eq "$exp_rc" || fail=1
+  test "$rc1" -eq "$rc4" || fail=1
+  compare out1 out4 || fail=1
+  compare err1 err4 || fail=1
+  if test "$err_mode" = empty; then
+    compare /dev/null err1 || fail=1
+  else
+    test -s err1 || fail=1
+  fi
+}
+
+check_thread_parity 0 empty -c alpha p1 p2 p3 p4
+check_thread_parity 0 empty -l alpha p1 p2 p3 p4
+check_thread_parity 0 empty -L alpha p1 p2 p3 p4
+check_thread_parity 0 nonempty -m 1 alpha p1 p2 p3 p4
+check_thread_parity 0 empty -m 1 alpha p1 p2 p3
+check_thread_parity 0 empty -n -b alpha p1 p2 p3
+check_thread_parity 0 empty -o -b -n alpha p1 p2 p3
+check_thread_parity 0 empty -Z -H -C 1 alpha p1 p2 p3
+check_thread_parity 0 empty -T -H -n alpha p1 p2 p3
+printf 'p1: 2:\talpha one\np1: 4:\talpha two\n' > exp || framework_failure_
+printf 'p3: 1:\talpha first alpha second\n' >> exp || framework_failure_
+compare exp out1 || fail=1
+
+check_thread_parity 0 empty -a -c alpha p1 p4
+printf 'p1:2\np4:1\n' > exp || framework_failure_
+compare exp out1 || fail=1
+
+check_thread_parity 0 empty -I -L alpha p1 p4
+printf 'p4\n' > exp || framework_failure_
+compare exp out1 || fail=1
+
+check_thread_parity 0 empty -q alpha p1 p2 p3
+compare /dev/null out1 || fail=1
+check_thread_parity 0 nonempty -q alpha missing_file p1
+compare /dev/null out1 || fail=1
+check_thread_parity 0 empty -q alpha p1 missing_file
+compare /dev/null out1 || fail=1
+check_thread_parity 2 empty -s -c alpha missing_file p1 p2
+
+# --line-buffered parity: multi-file, regular-file stdin, and piped stdin.
+check_thread_parity 0 empty --line-buffered -n alpha p1 p2 p3
+printf 'p1:2:alpha one\np1:4:alpha two\n' > exp || framework_failure_
+printf 'p3:1:alpha first alpha second\n' >> exp || framework_failure_
+compare exp out1 || fail=1
+check_thread_parity 0 empty --line-buffered -c alpha p1 p2 p3 p4
+
+printf '2:alpha one\n4:alpha two\n' > exp || framework_failure_
+GREP_THREADS=1 grep --line-buffered -n alpha < p1 > out1 2> err1 || fail=1
+GREP_THREADS=4 grep --line-buffered -n alpha < p1 > out4 2> err4 || fail=1
+compare exp out1 || fail=1
+compare out1 out4 || fail=1
+compare /dev/null err1 || fail=1
+compare err1 err4 || fail=1
+
+cat p1 | GREP_THREADS=1 grep --line-buffered -n alpha > out1 2> err1 || fail=1
+cat p1 | GREP_THREADS=4 grep --line-buffered -n alpha > out4 2> err4 || fail=1
+compare exp out1 || fail=1
+compare out1 out4 || fail=1
+compare /dev/null err1 || fail=1
+compare err1 err4 || fail=1
+
+Exit $fail

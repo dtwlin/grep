@@ -1,0 +1,1023 @@
+#! /bin/sh
+# Test CLI parsing, meta options (--help, -V, -u), --, -, getopt rules,
+# POSIXLY_CORRECT, and GREP_THREADS.
+#
+# Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+#
+# Copying and distribution of this file, with or without modification,
+# are permitted in any medium without royalty provided the copyright
+# notice and this notice are preserved.
+
+. "${srcdir=.}/init.sh"; path_prepend_ ../src
+
+fail=0
+
+# Check that FILE contains literal substring SUBSTR.
+assert_has ()
+{
+  grep -F -- "$2" "$1" < /dev/null > /dev/null || {
+    echo "FAIL: expected '$2' in $1" >&2
+    fail=1
+  }
+}
+
+# Check that FILE does not contain literal substring SUBSTR.
+assert_not_has ()
+{
+  returns_ 1 grep -F -- "$2" "$1" < /dev/null > /dev/null || {
+    echo "FAIL: unexpected '$2' in $1" >&2
+    fail=1
+  }
+}
+
+# Compare GREP_THREADS=1 vs GREP_THREADS=4 on exit code, stdout, and stderr,
+# and verify the expected exit status EXP_RC.
+# Usage: check_thread_parity EXP_RC IN_MODE ARGS...
+#   IN_MODE: none (uses /dev/null), file:PATH (redirects < PATH),
+#            pipe:PATH (pipes cat PATH | grep).
+check_thread_parity ()
+{
+  ctp_exp_rc=$1
+  ctp_mode=$2
+  shift 2
+  printf '%s\n' "$ctp_exp_rc" > ctp_exp.rc || framework_failure_
+  for ctp_t in 1 4; do
+    case $ctp_mode in
+      none)
+        GREP_THREADS=$ctp_t grep "$@" < /dev/null \
+          > "ctp_${ctp_t}.out" 2> "ctp_${ctp_t}.err"
+        echo $? > "ctp_${ctp_t}.rc"
+        ;;
+      file:*)
+        ctp_in=${ctp_mode#file:}
+        GREP_THREADS=$ctp_t grep "$@" < "$ctp_in" \
+          > "ctp_${ctp_t}.out" 2> "ctp_${ctp_t}.err"
+        echo $? > "ctp_${ctp_t}.rc"
+        ;;
+      pipe:*)
+        ctp_in=${ctp_mode#pipe:}
+        cat "$ctp_in" | GREP_THREADS=$ctp_t grep "$@" \
+          > "ctp_${ctp_t}.out" 2> "ctp_${ctp_t}.err"
+        echo $? > "ctp_${ctp_t}.rc"
+        ;;
+      *)
+        framework_failure_
+        ;;
+    esac
+  done
+  compare ctp_exp.rc ctp_1.rc || fail=1
+  compare ctp_1.rc ctp_4.rc || fail=1
+  compare ctp_1.out ctp_4.out || fail=1
+  compare ctp_1.err ctp_4.err || fail=1
+}
+
+# Compact self-contained fixtures.
+cat <<'EOF' > f1 || framework_failure_
+alpha
+beta
+Alpha
+-pat
+--
+-e
+-u
+-V
+--help
+a-b
+a.b
+axb
+EOF
+
+cat <<'EOF' > f2 || framework_failure_
+gamma
+alpha
+BETA
+EOF
+
+cat <<'EOF' > f3 || framework_failure_
+delta
+epsilon
+EOF
+
+cat <<'EOF' > fin || framework_failure_
+in_zero
+alpha
+alpha_two
+beta
+EOF
+
+printf 'alpha\n' > patfile || framework_failure_
+
+cat <<'EOF' > ./-file || framework_failure_
+dash_line
+-pat
+alpha
+EOF
+
+cat <<'EOF' > ./- || framework_failure_
+minus_file
+alpha
+EOF
+
+cat <<'EOF' > ./-- || framework_failure_
+double_dash_file
+alpha
+--
+EOF
+
+cat <<'EOF' > ./-i || framework_failure_
+dash_i_file
+alpha
+ALPHA
+EOF
+
+mkdir -p tree/sub || framework_failure_
+printf 'alpha\nplain\n' > tree/a.txt || framework_failure_
+printf 'nothing\nhere\n' > tree/b.txt || framework_failure_
+printf 'nested alpha\nsecond\n' > tree/sub/c.txt || framework_failure_
+
+# =====================================================================
+# 1. --help (no_argument)
+# =====================================================================
+
+# (a) Normal valid usage: exits 0, key sections on stdout, empty stderr.
+grep --help > help_out 2> err || fail=1
+compare /dev/null err || fail=1
+assert_has help_out 'Usage:'
+assert_has help_out 'Pattern selection and interpretation:'
+assert_has help_out 'Miscellaneous:'
+assert_has help_out 'Output control:'
+assert_has help_out 'Context control:'
+assert_has help_out '--help'
+assert_has help_out '--version'
+
+# (b) Invalid/malformed argument: unexpected '=arg' exits 2.
+returns_ 2 grep --help=foo > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+assert_has err 'argument'
+
+returns_ 2 grep --help= > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+
+# (c) Boundaries: with pattern and nonexistent file still exits 0; repeated.
+grep --help alpha no_such_file > out 2> err || fail=1
+compare help_out out || fail=1
+compare /dev/null err || fail=1
+
+grep --help --help > out 2> err || fail=1
+compare help_out out || fail=1
+compare /dev/null err || fail=1
+
+if test -w /dev/full && test -c /dev/full; then
+  returns_ 2 grep --help > /dev/full 2> err || fail=1
+  test -s err || fail=1
+fi
+
+# Baseline -V output for interaction comparisons below.
+grep -V > ver_out 2> err || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: -V/--version wins over --help in both orders.
+for pair in '-V --help' '--help -V' '--version --help' '--help --version'; do
+  grep $pair > out 2> err || fail=1
+  compare ver_out out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# Invalid option before or after --help exits 2.
+for args in '-j --help' '--help -j' \
+            '--no-such-opt --help' '--help --no-such-opt'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'Usage:'
+done
+
+# Conflicting matchers with --help die during option parsing (exit 2).
+returns_ 2 grep -E -F --help > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'conflicting matchers'
+
+returns_ 2 grep --help -E -F > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'conflicting matchers'
+
+# Invalid option argument or missing -f file with --help exits 2.
+returns_ 2 grep -m bogus --help > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --help -m bogus > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep -f no_such_pat --help > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+returns_ 2 grep --help -f no_such_pat > out 2> err || fail=1
+compare /dev/null out || fail=1
+test -s err || fail=1
+
+# Valid non-conflicting options combined with --help still print help.
+grep -i -n --help > out 2> err || fail=1
+compare help_out out || fail=1
+compare /dev/null err || fail=1
+
+grep -E -E --help > out 2> err || fail=1
+compare help_out out || fail=1
+compare /dev/null err || fail=1
+
+for args in '--help --color=bogus' '--color=bogus --help'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'unknown --color argument'
+done
+
+# --help after -- is treated as a literal pattern, not an option.
+printf -- '--help\n' > exp || framework_failure_
+grep -- --help f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# =====================================================================
+# 2. -V / --version (no_argument)
+# =====================================================================
+
+# (a) Normal valid usage: both -V and --version produce identical output.
+assert_has ver_out 'grep'
+assert_has ver_out 'Copyright'
+assert_has ver_out 'Supercharged grep'
+assert_has ver_out 'up to '
+assert_has ver_out 'thread'
+
+grep --version > out 2> err || fail=1
+compare ver_out out || fail=1
+compare /dev/null err || fail=1
+
+# (b) Invalid/malformed argument: --version=arg exits 2.
+returns_ 2 grep --version=foo > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+assert_has err 'argument'
+
+returns_ 2 grep --version= > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+
+# (c) Boundaries: repeated, with missing file, GREP_THREADS reflection,
+#     and /dev/full write error.
+for args in '-V -V' '--version --version' '-V --version' '--version -V' \
+            '-V alpha no_such_file' '--version alpha no_such_file'; do
+  grep $args > out 2> err || fail=1
+  compare ver_out out || fail=1
+  compare /dev/null err || fail=1
+done
+
+GREP_THREADS=1 grep -V > ver_t1 2> err || fail=1
+compare /dev/null err || fail=1
+assert_has ver_t1 '(up to 1 thread, '
+
+GREP_THREADS=1 grep --version > out 2> err || fail=1
+compare ver_t1 out || fail=1
+compare /dev/null err || fail=1
+
+GREP_THREADS=4 grep -V > ver_t4 2> err || fail=1
+compare /dev/null err || fail=1
+assert_has ver_t4 '(up to 4 threads, '
+
+GREP_THREADS=4 grep --version > out 2> err || fail=1
+compare ver_t4 out || fail=1
+compare /dev/null err || fail=1
+
+if test -w /dev/full && test -c /dev/full; then
+  returns_ 2 grep -V > /dev/full 2> err || fail=1
+  test -s err || fail=1
+  returns_ 2 grep --version > /dev/full 2> err || fail=1
+  test -s err || fail=1
+fi
+
+# (d) Interactions: invalid --color=bogus aborts during option parsing (exit 2).
+for args in '-V --color=bogus' '--color=bogus -V' \
+            '--version --color=bogus' '--color=bogus --version'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'unknown --color argument'
+done
+
+# Invalid option before/after -V or --version exits 2.
+for args in '-j -V' '-V -j' \
+            '--no-such-opt --version' '--version --no-such-opt'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'Usage:'
+done
+
+# Conflicting matchers before/after -V die during option parsing (exit 2).
+returns_ 2 grep -E -F -V > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'conflicting matchers'
+
+returns_ 2 grep -V -E -F > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'conflicting matchers'
+
+# Bundled or combined with valid flags.
+for args in '-iV' '-Vi' '-n --version'; do
+  grep $args > out 2> err || fail=1
+  compare ver_out out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# -V after -- is treated as a literal pattern.
+printf -- '-V\n' > exp || framework_failure_
+grep -- -V f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# =====================================================================
+# 3. Removed option -u (rejected by getopt_long just like -j)
+# =====================================================================
+# Both --unix-byte-offsets and 'u' in short_options[] are removed, so -u
+# reports 'invalid option' + Usage: and exits 2, identical to -j.
+
+# (a)/(b) Direct -u emits 'invalid option' and Usage:, matching -j.
+returns_ 2 grep -u alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+assert_has err 'invalid option'
+
+# Explicit parity check against unknown short option -j.
+returns_ 2 grep -j alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+assert_has err 'invalid option'
+
+# Explicit check against removed long option --unix-byte-offsets.
+returns_ 2 grep --unix-byte-offsets alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+assert_has err 'unrecognized option'
+
+# (c) Boundaries: bundled, alone, repeated, and literal after --.
+for args in '-iu alpha f1' '-ui alpha f1' '-u' '-u -u alpha f1'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'Usage:'
+  assert_has err 'invalid option'
+done
+
+printf -- '-u\n' > exp || framework_failure_
+grep -- -u f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: invalid -u aborts during option parsing before
+#     show_version or show_help can run, in both orders.
+for args in '-u -V' '-V -u' '-u --version' '--version -u' \
+            '-u --help' '--help -u'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'Usage:'
+  assert_has err 'invalid option'
+done
+
+# =====================================================================
+# 4. End-of-options --
+# =====================================================================
+
+# (a) Normal valid usage: dash-prefixed pattern and dash-prefixed file.
+printf -- '-pat\n' > exp || framework_failure_
+grep -- -pat f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -e alpha -- -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-pat\n' > exp || framework_failure_
+grep -- -pat -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (b) Invalid/malformed: missing pattern, bad option before --, bad file.
+returns_ 2 grep -- > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+
+returns_ 2 grep -i -- > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+
+returns_ 2 grep -j -- alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'invalid option'
+
+returns_ 2 grep -e alpha -- -no-such-file > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err '-no-such-file'
+assert_not_has err 'invalid option'
+
+# (c) Boundaries: literal -- pattern, literal -e pattern, file named --,
+#     multiple --, empty pattern, stdin operand, option-like operand after --.
+printf -- '--\n--help\n' > exp || framework_failure_
+grep -- -- f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-e\n' > exp || framework_failure_
+grep -- -e f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -e alpha -- -- > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -- alpha -- > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '--\n' > exp || framework_failure_
+grep -- -- -- > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -- '' f3 > out 2> err || fail=1
+compare f3 out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\nalpha_two\n' > exp || framework_failure_
+grep -e alpha -- < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-pat\n' > exp || framework_failure_
+grep -- -pat - < f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Even without POSIXLY_CORRECT, -i after -- is a filename, not an option.
+printf 'alpha\n' > exp || framework_failure_
+grep -- alpha -i > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: -- with -e, -f, -F, -G, -i, -H, -h, POSIXLY_CORRECT.
+printf -- '-pat\n' > exp || framework_failure_
+grep -e -pat -- -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -f patfile -- -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a.b\n' > exp || framework_failure_
+grep -F -- a.b f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a-b\na.b\naxb\n' > exp || framework_failure_
+grep -G -- a.b f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-pat\n' > exp || framework_failure_
+grep -i -- -PAT f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-file:alpha\n' > exp || framework_failure_
+grep -H -e alpha -- -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '--:alpha\n' > exp || framework_failure_
+grep -H -e alpha -- -- > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\nalpha\n' > exp || framework_failure_
+grep -h -e alpha -- -file f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-pat\n' > exp || framework_failure_
+POSIXLY_CORRECT=1 grep -- -pat -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+POSIXLY_CORRECT=1 grep -i -- -PAT -file > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# =====================================================================
+# 5. Standard input operand -
+# =====================================================================
+
+# (a) Normal valid usage: single -, mixed with named files, implicit stdin.
+printf 'alpha\nalpha_two\n' > exp || framework_failure_
+grep alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep alpha < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+cat <<'EOF' > exp || framework_failure_
+f1:alpha
+(standard input):alpha
+(standard input):alpha_two
+f2:alpha
+EOF
+grep alpha f1 - f2 < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# (b) Operand-position and error handling with -.
+# Bare 'grep -' uses '-' as literal pattern on implicit stdin.
+cat <<'EOF' > exp || framework_failure_
+-pat
+--
+-e
+-u
+-V
+--help
+a-b
+EOF
+grep - < f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep - - < f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+returns_ 1 grep - < f3 > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Missing file mixed with - still searches stdin and exits 2.
+printf '(standard input):alpha\n(standard input):alpha_two\n' > exp \
+  || framework_failure_
+returns_ 2 grep alpha no_such_file - < fin > out 2> err || fail=1
+compare exp out || fail=1
+assert_has err 'no_such_file'
+
+# (c) Boundaries: literal ./- file, repeated - -, -f - -, empty stdin.
+# Redirect f3 (no 'alpha') on stdin to prove ./- reads the file, not stdin.
+printf 'alpha\n' > exp || framework_failure_
+grep alpha ./- < f3 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf './-:alpha\n' > exp || framework_failure_
+grep -H alpha ./- < f3 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+cat <<'EOF' > exp || framework_failure_
+(standard input):alpha
+(standard input):alpha_two
+./-:alpha
+EOF
+grep alpha - ./- < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Repeated '-': first consumes stdin to EOF, second reads EOF.
+printf '(standard input):alpha\n(standard input):alpha_two\n' > exp \
+  || framework_failure_
+grep alpha - - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+cat fin | grep alpha - - > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# '-f - -': -f - consumes stdin for patterns during option parsing,
+# leaving EOF for operand '-'.
+returns_ 1 grep -f - - < fin > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+cat fin | returns_ 1 grep -f - - > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# Contrast '-f - f1': patterns from stdin, data from named file.
+printf 'alpha\n' > exp || framework_failure_
+printf 'alpha\n' | grep -f - f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Empty stdin with '-'.
+returns_ 1 grep alpha - < /dev/null > out 2> err || fail=1
+compare /dev/null out || fail=1
+compare /dev/null err || fail=1
+
+# (d) Interactions: - with --label, -H, -h, -l, -L, -c, -Z, -m.
+printf 'STDIN_TAG:alpha\nSTDIN_TAG:alpha_two\n' > exp || framework_failure_
+grep -H --label=STDIN_TAG alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+cat <<'EOF' > exp || framework_failure_
+f1:alpha
+STDIN_TAG:alpha
+STDIN_TAG:alpha_two
+EOF
+grep --label=STDIN_TAG alpha f1 - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input):alpha\n(standard input):alpha_two\n' > exp \
+  || framework_failure_
+grep -H alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\nalpha\nalpha_two\n' > exp || framework_failure_
+grep -h alpha f1 - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input)\n' > exp || framework_failure_
+grep -l alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'MYIN\n' > exp || framework_failure_
+grep -l --label=MYIN alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -L exits 1 when no file matched, 0 when another file matched.
+printf '(standard input)\n' > exp || framework_failure_
+returns_ 1 grep -L alpha - < f3 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -L alpha f1 - < f3 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n' > exp || framework_failure_
+grep -c alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:1\n(standard input):2\n' > exp || framework_failure_
+grep -c alpha f1 - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input)\0alpha\n(standard input)\0alpha_two\n' > exp \
+  || framework_failure_
+grep -H -Z alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '(standard input)\0' > exp || framework_failure_
+grep -l -Z alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep -m 1 alpha - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Seekable regular-file stdin with -m 1 and two '-' operands: first '-'
+# stops after 'alpha' and seeks back, so second '-' reads 'alpha_two'.
+printf '(standard input):alpha\n(standard input):alpha_two\n' > exp \
+  || framework_failure_
+grep -m 1 alpha - - < fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# =====================================================================
+# 6. General getopt_long / CLI parsing rules
+# =====================================================================
+
+# 6.1 Missing pattern -> exit 2 with Usage:.
+for args in '' '-i' '-H -n' '--ignore-case --line-number' '--'; do
+  returns_ 2 grep $args > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'Usage:'
+done
+
+# 6.2 Unknown short and long options -> exit 2 with diagnostic + Usage:.
+for opt in '-j' '-@' '-K'; do
+  returns_ 2 grep "$opt" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'invalid option'
+  assert_has err 'Usage:'
+done
+
+for opt in '--no-such-option' '--no-such-option=1'; do
+  returns_ 2 grep "$opt" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'unrecognized option'
+  assert_has err 'Usage:'
+done
+
+returns_ 2 grep --=foo alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'ambiguous'
+assert_has err 'Usage:'
+
+# 6.3 Ambiguous long option prefixes vs exact matches vs shared-value aliases.
+for opt in '--files' '--ex' '--co' '--no' '--line'; do
+  returns_ 2 grep "$opt" alpha f1 > out 2> err || fail=1
+  compare /dev/null out || fail=1
+  assert_has err 'ambiguous'
+  assert_has err 'Usage:'
+done
+
+# Exact matches that prefix longer options must NOT be ambiguous.
+printf 'alpha\n' > exp || framework_failure_
+grep --file=patfile f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --file patfile f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:alpha\n' > exp || framework_failure_
+grep --exclude=f2 alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1\0alpha\n' > exp || framework_failure_
+grep -H --null alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Prefixes shared only by true aliases (identical has_arg, flag, and val)
+# are accepted unambiguously by GNU getopt_long: --col (--color/--colour)
+# and --fixed (--fixed-regexp/--fixed-strings).
+printf 'alpha\n' > exp || framework_failure_
+grep --col=never alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '\033[01;31m\033[Kalpha\033[m\033[K\n' > exp || framework_failure_
+grep --col=always alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'a.b\n' > exp || framework_failure_
+grep --fixed a.b f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# 6.4 Unambiguous GNU long option prefix abbreviations.
+printf 'alpha\nAlpha\n' > exp || framework_failure_
+grep --ign alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'epsilon\n' > exp || framework_failure_
+grep --inv delta f3 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --ver > out 2> err || fail=1
+compare ver_out out || fail=1
+compare /dev/null err || fail=1
+
+grep --hel > out 2> err || fail=1
+compare help_out out || fail=1
+compare /dev/null err || fail=1
+
+printf '1\n' > exp || framework_failure_
+grep --coun alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\n' > exp || framework_failure_
+grep --max-c=1 alpha fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep --max-c 1 alpha fin > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:alpha\n' > exp || framework_failure_
+grep --line-n alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'f1:alpha\n' > exp || framework_failure_
+grep --with alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf 'alpha\nalpha\n' > exp || framework_failure_
+grep --no-f alpha f1 f2 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# 6.5 Short option bundling.
+printf '1:alpha\n3:Alpha\n' > exp || framework_failure_
+grep -inw alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '1:alpha\n' > exp || framework_failure_
+grep -inm1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -inm 1 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# -e inside a bundle consumes the remainder of the token as its pattern.
+printf 'alpha\nAlpha\n' > exp || framework_failure_
+grep -iealpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf -- '-pat\n' > exp || framework_failure_
+grep -ie-pat f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Digit context bundled with short flags.
+cat <<'EOF' > exp || framework_failure_
+1:alpha
+2-beta
+3:Alpha
+4--pat
+5---
+EOF
+grep -2in alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+grep -in2 alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+cat <<'EOF' > exp || framework_failure_
+1:alpha
+2-beta
+3:Alpha
+4--pat
+EOF
+grep -i1n alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Invalid option or missing required argument inside a bundle exits 2.
+returns_ 2 grep -inj alpha f1 > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'invalid option'
+assert_has err 'Usage:'
+
+returns_ 2 grep -im > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err 'Usage:'
+
+# 6.6 POSIXLY_CORRECT option permutation behavior.
+# Default (unset): options after non-option operands are permuted.
+printf '1:alpha\n3:Alpha\n' > exp || framework_failure_
+grep alpha f1 -i -n > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+printf '2\n' > exp || framework_failure_
+grep alpha f1 --ignore-case --count > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# With POSIXLY_CORRECT=1: options after first non-option are filenames.
+printf 'f1:alpha\n-i:alpha\n' > exp || framework_failure_
+POSIXLY_CORRECT=1 grep alpha f1 -i > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+POSIXLY_CORRECT=1 grep -e alpha f1 -i > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# Missing option-like trailing operand under POSIXLY_CORRECT=1 exits 2.
+printf 'f1:alpha\n' > exp || framework_failure_
+returns_ 2 env POSIXLY_CORRECT=1 grep alpha f1 -n > out 2> err || fail=1
+compare exp out || fail=1
+assert_has err '-n'
+
+returns_ 2 env POSIXLY_CORRECT=1 grep alpha -V > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err '-V'
+
+returns_ 2 env POSIXLY_CORRECT=1 grep alpha --help > out 2> err || fail=1
+compare /dev/null out || fail=1
+assert_has err '--help'
+
+# Options before the pattern still work under POSIXLY_CORRECT=1.
+printf '1:alpha\n3:Alpha\n' > exp || framework_failure_
+POSIXLY_CORRECT=1 grep -i -n alpha f1 > out 2> err || fail=1
+compare exp out || fail=1
+compare /dev/null err || fail=1
+
+# =====================================================================
+# 7. Fork-specific GREP_THREADS environment variable
+# =====================================================================
+
+# (a) Valid values reflected in -V and accepted on multi-file search.
+GREP_THREADS=2 grep -V > ver_t2 2> err || fail=1
+compare /dev/null err || fail=1
+assert_has ver_t2 '(up to 2 threads, '
+
+# strtol accepts leading whitespace and leading '+'.
+for val in '+4' '  4'; do
+  GREP_THREADS=$val grep -V > out 2> err || fail=1
+  compare ver_t4 out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf 'f1:alpha\nf2:alpha\n' > exp || framework_failure_
+for val in 1 2 4; do
+  GREP_THREADS=$val grep alpha f1 f2 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# (b) Invalid/malformed values fall back cleanly to default CPU count.
+for val in '' '0' '-1' '-5' '-99999999999999999999999' \
+           'abc' '2abc' '0x4' '4 '; do
+  GREP_THREADS=$val grep -V > out 2> err || fail=1
+  compare ver_out out || fail=1
+  compare /dev/null err || fail=1
+
+  GREP_THREADS=$val grep alpha f1 f2 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# (c) Boundaries: 1 (serial), 256 (max allowed), and clamping above 256
+#     (including positive strtol overflow saturating to LONG_MAX -> 256).
+GREP_THREADS=256 grep -V > ver_256 2> err || fail=1
+compare /dev/null err || fail=1
+assert_has ver_256 '(up to 256 threads, '
+
+for val in 257 1000 99999999999999999999999; do
+  GREP_THREADS=$val grep -V > out 2> err || fail=1
+  compare ver_256 out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf 'alpha\n' > exp || framework_failure_
+for val in 256 999; do
+  GREP_THREADS=$val grep alpha f1 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+printf 'f1:alpha\nf2:alpha\n' > exp || framework_failure_
+for val in 256 999; do
+  GREP_THREADS=$val grep alpha f1 f2 f3 > out 2> err || fail=1
+  compare exp out || fail=1
+  compare /dev/null err || fail=1
+done
+
+# (d) Interactions: GREP_THREADS=1 vs GREP_THREADS=4 parity across
+#     multi-file, -r, stdin, error-file, and output modes.
+check_thread_parity 0 none alpha f1 f2 f3
+check_thread_parity 1 none NO_SUCH_MATCH f1 f2 f3
+check_thread_parity 0 none -r alpha tree
+check_thread_parity 0 none -r -n alpha tree
+check_thread_parity 0 none -r -c alpha tree
+check_thread_parity 0 none -r -l alpha tree
+check_thread_parity 0 none -r -L alpha tree
+check_thread_parity 0 file:fin alpha f1 - f2
+check_thread_parity 0 pipe:fin alpha f1 - f2
+check_thread_parity 0 file:fin alpha - -
+check_thread_parity 0 file:fin -m 1 alpha - -
+check_thread_parity 0 file:fin -H --label=PAR alpha -
+check_thread_parity 2 none alpha f1 no_such_file f2
+check_thread_parity 0 none -c alpha f1 f2 f3
+check_thread_parity 0 none -l alpha f1 f2 f3
+check_thread_parity 0 none -L alpha f1 f2 f3
+check_thread_parity 1 none -L NO_SUCH_MATCH f1 f2 f3
+check_thread_parity 0 none -n alpha f1 f2 f3
+check_thread_parity 0 none -Z -l alpha f1 f2 f3
+check_thread_parity 0 none -q alpha f1 f2 f3
+check_thread_parity 1 none -q NO_SUCH_MATCH f1 f2 f3
+check_thread_parity 0 none -q alpha no_such_file f1
+check_thread_parity 0 none -q alpha f1 no_such_file
+check_thread_parity 2 none -q alpha no_such_file f3
+
+Exit $fail
