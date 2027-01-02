@@ -496,8 +496,11 @@ fillbuf (idx_t save, struct stat *st, idx_t readsize)
         }
       bufoffset += fillsize;
 
-      if (((fillsize == 0) | !skip_nuls) || !all_zeros (readbuf, fillsize))
+      if (((fillsize == 0) | !skip_nuls) || save != 0
+          || !all_zeros (readbuf, fillsize))
         break;
+      if (out_byte)
+        totalcc = add_count (totalcc, fillsize);
       totalnl = add_count (totalnl, fillsize);
 
       if (SEEK_DATA != SEEK_SET && !seek_data_failed)
@@ -512,6 +515,8 @@ fillbuf (idx_t save, struct stat *st, idx_t readsize)
             seek_data_failed = true;
           else
             {
+              if (out_byte)
+                totalcc = add_count (totalcc, data_start - bufoffset);
               totalnl = add_count (totalnl, data_start - bufoffset);
               bufoffset = data_start;
             }
@@ -1234,7 +1239,8 @@ grep_mmap_serial (int fd, struct stat *st, bool *ineof, intmax_t *count_out)
   outleft = max_count;
   after_last_match = 0;
   pending = 0;
-  skip_nuls = skip_empty_lines && !eolbyte;
+  skip_nuls = (skip_empty_lines && !eolbyte
+               && (out_quiet || (out_before < 0 && out_after < 0)));
   encoding_error_output = false;
   offset_width = compute_offset_width (st);
   bufoffset = st->st_size;
@@ -1523,7 +1529,8 @@ grep (int fd, struct stat *st, bool *ineof)
   outleft = max_count;
   after_last_match = 0;
   pending = 0;
-  skip_nuls = skip_empty_lines && !eol;
+  skip_nuls = (skip_empty_lines && !eol
+               && (out_quiet || (out_before < 0 && out_after < 0)));
   encoding_error_output = false;
 
   nlines = 0;
