@@ -263,7 +263,19 @@ EXTRA_DIST =					\
   spencer1.awk					\
   spencer1.tests				\
   spencer1-locale.awk				\
-  system-oracle.py
+  system-oracle.py				\
+  system_oracle/__init__.py			\
+  system_oracle/harness.py			\
+  system_oracle/oracles.py			\
+  system_oracle/test_cli_options.py		\
+  system_oracle/test_core_literals.py		\
+  system_oracle/test_io_cli.py			\
+  system_oracle/test_output_context.py		\
+  system_oracle/test_regex_backref.py		\
+  system_oracle/test_regex_pcre2.py		\
+  system_oracle/test_regex_posix.py		\
+  system_oracle/test_stream_and_chunked.py	\
+  system_oracle/test_unicode_binary.py
 
 # Default to a nonzero value.  Environment overrides.
 # https://udrepper.livejournal.com/11429.html
